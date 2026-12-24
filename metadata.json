@@ -1,0 +1,6 @@
+{
+  "name": "STAR VICE",
+  "description": "THE FUTURE OF ROCKSTAR NEWS — Autonomous AI-powered Rockstar Games, GTA VI, GTA Online, and Red Dead Redemption editorial news & fact-checking platform.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
