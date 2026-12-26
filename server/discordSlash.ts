@@ -21,7 +21,7 @@ import {
   recordAndAnnounceBotUpdate,
   setGuildUpdatesChannel,
 } from './discordCapabilities';
-import { listLearnedSkills, deleteLearnedSkillById } from './db';
+import { listLearnedSkills, deleteLearnedSkillById, redactPrivateEmails } from './db';
 
 export interface SlashCommandMeta {
   name: string;
@@ -30,18 +30,23 @@ export interface SlashCommandMeta {
 }
 
 export const BOT_GAME_TYPES = [
+  'hub',
+  'mafia',
+  'spyfall',
+  'connect4',
   'xo',
   'rps',
+  'hangman',
+  'scramble',
+  'flags',
+  'math_blitz',
+  'emoji_quiz',
+  'memory_cards',
+  'blackjack',
   'trivia',
   'truth_or_dare',
   'would_you_rather',
   'guess_number',
-  'hangman',
-  'scramble',
-  'math_blitz',
-  'memory_cards',
-  'connect4',
-  'spyfall',
 ];
 
 export const BOT_SLASH_DEFINITIONS = [
@@ -262,7 +267,14 @@ export async function handleSlashCommandInteraction(interaction: ChatInputComman
         channel: interaction.channel ?? null,
         mentionedUserIds: [],
       });
-      await interaction.editReply(agentRes.replyText || 'Done.');
+      await interaction.editReply({
+        content: redactPrivateEmails(agentRes.replyText || 'Done.'),
+        ...(agentRes.embeds && agentRes.embeds.length > 0 ? { embeds: agentRes.embeds.slice(0, 10) } : {}),
+        ...(agentRes.components && agentRes.components.length > 0 ? { components: agentRes.components.slice(0, 5) } : {}),
+        ...(agentRes.allowedMentionUserIds && agentRes.allowedMentionUserIds.length > 0
+          ? { allowedMentions: { users: agentRes.allowedMentionUserIds } }
+          : { allowedMentions: { parse: [] } }),
+      });
     } catch (err) {
       await interaction.editReply(`❌ Error executing request: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -438,7 +450,14 @@ export async function handleSlashCommandInteraction(interaction: ChatInputComman
       channel: interaction.channel ?? null,
       mentionedUserIds: [],
     });
-    await interaction.editReply(agentRes.replyText || 'Command executed successfully.');
+    await interaction.editReply({
+      content: redactPrivateEmails(agentRes.replyText || 'Command executed successfully.'),
+      ...(agentRes.embeds && agentRes.embeds.length > 0 ? { embeds: agentRes.embeds.slice(0, 10) } : {}),
+      ...(agentRes.components && agentRes.components.length > 0 ? { components: agentRes.components.slice(0, 5) } : {}),
+      ...(agentRes.allowedMentionUserIds && agentRes.allowedMentionUserIds.length > 0
+        ? { allowedMentions: { users: agentRes.allowedMentionUserIds } }
+        : { allowedMentions: { parse: [] } }),
+    });
   } catch (err) {
     await interaction.editReply(`❌ Command error: ${err instanceof Error ? err.message : String(err)}`);
   }

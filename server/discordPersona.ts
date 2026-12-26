@@ -397,13 +397,24 @@ export function saveConversationTurnToDb(
   userText: string,
   botText: string
 ): void {
-  const now = new Date().toISOString();
-  const stmt = db.prepare(
-    `INSERT INTO discord_long_term_log (scope_id, user_id, role, content, created_at)
-     VALUES (?, ?, ?, ?, ?)`
-  );
-  stmt.run(scopeId, userId, 'user', userText.slice(0, 600), now);
-  stmt.run(scopeId, userId, 'bot', botText.slice(0, 600), now);
+  try {
+    const now = new Date().toISOString();
+    const stmt = db.prepare(
+      `INSERT INTO discord_long_term_log (scope_id, user_id, role, content, created_at)
+       VALUES (?, ?, ?, ?, ?)`
+    );
+    stmt.run(scopeId, userId, 'user', userText.slice(0, 600), now);
+    stmt.run(scopeId, userId, 'bot', botText.slice(0, 600), now);
+    // Keep long-term log lean and indexed cleanly (trim beyond 6,000 rows occasionally)
+    if (Math.random() < 0.05) {
+      db.prepare(
+        `DELETE FROM discord_long_term_log
+         WHERE id < (SELECT COALESCE(MAX(id), 0) - 6000 FROM discord_long_term_log)`
+      ).run();
+    }
+  } catch (err) {
+    console.warn('[Persona DB] saveConversationTurnToDb skipped:', err instanceof Error ? err.message : err);
+  }
 }
 
 export function getRecentConversationFromDb(
@@ -411,14 +422,19 @@ export function getRecentConversationFromDb(
   userId: string,
   limit = 8
 ): Array<{ role: string; content: string; created_at: string }> {
-  const rows = db
-    .prepare(
-      `SELECT role, content, created_at FROM discord_long_term_log
-       WHERE scope_id = ? AND user_id = ?
-       ORDER BY id DESC LIMIT ?`
-    )
-    .all(scopeId, userId, limit) as Array<{ role: string; content: string; created_at: string }>;
-  return rows.reverse();
+  try {
+    const rows = db
+      .prepare(
+        `SELECT role, content, created_at FROM discord_long_term_log
+         WHERE scope_id = ? AND user_id = ?
+         ORDER BY id DESC LIMIT ?`
+      )
+      .all(scopeId, userId, limit) as Array<{ role: string; content: string; created_at: string }>;
+    return rows.reverse();
+  } catch (err) {
+    console.warn('[Persona DB] getRecentConversationFromDb skipped:', err instanceof Error ? err.message : err);
+    return [];
+  }
 }
 
 export function searchLongTermLog(
@@ -427,14 +443,19 @@ export function searchLongTermLog(
   keyword: string,
   limit = 10
 ): Array<{ role: string; content: string; created_at: string }> {
-  const like = `%${keyword.trim()}%`;
-  return db
-    .prepare(
-      `SELECT role, content, created_at FROM discord_long_term_log
-       WHERE scope_id = ? AND user_id = ? AND content LIKE ?
-       ORDER BY id DESC LIMIT ?`
-    )
-    .all(scopeId, userId, like, limit) as Array<{ role: string; content: string; created_at: string }>;
+  try {
+    const like = `%${keyword.trim()}%`;
+    return db
+      .prepare(
+        `SELECT role, content, created_at FROM discord_long_term_log
+         WHERE scope_id = ? AND user_id = ? AND content LIKE ?
+         ORDER BY id DESC LIMIT ?`
+      )
+      .all(scopeId, userId, like, limit) as Array<{ role: string; content: string; created_at: string }>;
+  } catch (err) {
+    console.warn('[Persona DB] searchLongTermLog skipped:', err instanceof Error ? err.message : err);
+    return [];
+  }
 }
 
 // ==========================================
@@ -530,14 +551,19 @@ export function getRecentGlobalConversationFromDb(
   userId: string,
   limit = 10
 ): Array<{ scope_id: string; role: string; content: string; created_at: string }> {
-  const rows = db
-    .prepare(
-      `SELECT scope_id, role, content, created_at FROM discord_long_term_log
-       WHERE user_id = ?
-       ORDER BY id DESC LIMIT ?`
-    )
-    .all(userId, limit) as Array<{ scope_id: string; role: string; content: string; created_at: string }>;
-  return rows.reverse();
+  try {
+    const rows = db
+      .prepare(
+        `SELECT scope_id, role, content, created_at FROM discord_long_term_log
+         WHERE user_id = ?
+         ORDER BY id DESC LIMIT ?`
+      )
+      .all(userId, limit) as Array<{ scope_id: string; role: string; content: string; created_at: string }>;
+    return rows.reverse();
+  } catch (err) {
+    console.warn('[Persona DB] getRecentGlobalConversationFromDb skipped:', err instanceof Error ? err.message : err);
+    return [];
+  }
 }
 
 export function searchGlobalLongTermLog(
@@ -545,14 +571,19 @@ export function searchGlobalLongTermLog(
   keyword: string,
   limit = 12
 ): Array<{ scope_id: string; role: string; content: string; created_at: string }> {
-  const like = `%${keyword.trim()}%`;
-  return db
-    .prepare(
-      `SELECT scope_id, role, content, created_at FROM discord_long_term_log
-       WHERE user_id = ? AND content LIKE ?
-       ORDER BY id DESC LIMIT ?`
-    )
-    .all(userId, like, limit) as Array<{ scope_id: string; role: string; content: string; created_at: string }>;
+  try {
+    const like = `%${keyword.trim()}%`;
+    return db
+      .prepare(
+        `SELECT scope_id, role, content, created_at FROM discord_long_term_log
+         WHERE user_id = ? AND content LIKE ?
+         ORDER BY id DESC LIMIT ?`
+      )
+      .all(userId, like, limit) as Array<{ scope_id: string; role: string; content: string; created_at: string }>;
+  } catch (err) {
+    console.warn('[Persona DB] searchGlobalLongTermLog skipped:', err instanceof Error ? err.message : err);
+    return [];
+  }
 }
 
 export function listUserRoutinesGlobal(ownerUserId: string): UserRoutineRow[] {

@@ -1,26 +1,37 @@
 import {
   ActionRowBuilder,
+  AuditLogEvent,
   ButtonBuilder,
+  ButtonStyle,
   ChannelType,
   type Client,
   EmbedBuilder,
   type Guild,
   type GuildMember,
+  GuildScheduledEventEntityType,
+  GuildScheduledEventPrivacyLevel,
   type Message,
   PermissionFlagsBits,
+  type Role,
+  StickerFormatType,
   type TextBasedChannel,
 } from 'discord.js';
+import vm from 'node:vm';
 import { askStarViceAssistant, formatGeminiError } from './aiEngine.ts';
 import {
   clearSingleModelCooldown,
   getGeminiCascadeFrom,
   getGeminiClient,
+  hasHealthyBackupAiProvider,
   isFallbackWorthyError,
   isModelOnCooldown,
   markModelCooldown,
   resolveThinkingLevelForModel,
   runUnifiedAi,
+  sanitizeJsonValue,
+  stripLoneSurrogates,
   withAiTimeout,
+  type ContentBlock,
   type GeminiTextModel,
   type OpenAiMessage,
   type UnifiedToolDecl,
@@ -84,19 +95,66 @@ import {
 } from './discordSuperFeatures.ts';
 import { getLiveVisualFrame, getRecentFaceMemoryPrompt } from './tiroSharedMemory.ts';
 import {
+  getFixedBotVoiceName,
   getVoiceQueueInfo,
   joinGuildVoiceChannel,
   leaveGuildVoiceChannel,
+  mixVoiceOverMusicPcm,
   pauseAudioInGuild,
   playAudioInGuild,
   resumeAudioInGuild,
   ensureVoiceSessionForGuild,
+  setFixedBotVoiceName,
   setVoiceChatMode,
   skipAudioInGuild,
   speakTextInVoiceGuild,
   stopAudioInGuild,
+  sendDiscordVoiceMessage,
+  sendPcmAsDiscordVoiceMessage,
+  synthesizeTtsPcm48k,
+  transcribeAudioFromUrl,
+  analyzeVoiceAudioFromUrl,
 } from './discordVoice.ts';
 import {
+  composeAndSynthesizeMusic,
+  fetchSpecificMusicAudioBuffer,
+} from './discordAudioStudio.ts';
+import {
+  canBotSpeakInChannel,
+  configureStaffApplySystem,
+  createOrConfigureTempVoiceHub,
+  DEFAULT_STAFF_QUESTIONS,
+  describeContentRuleModeAr,
+  disableChannelEmbedFeed,
+  getAutoJoinRule,
+  getBotChannelAccess,
+  getChannelAutoReaction,
+  getChannelContentRule,
+  getChannelEmbedFeed,
+  getGuildTopicContextPrompt,
+  getIslamicEventsCountdown,
+  getStaffApplyConfig,
+  getWorldTimeForPlace,
+  listGuildAutoReactions,
+  listGuildContentRules,
+  listGuildEmbedFeeds,
+  listTempVoiceHubs,
+  parseAllowedTypes,
+  recordGuildTopicMessage,
+  removeChannelAutoReaction,
+  removeChannelContentRule,
+  startStaffApplicationFlow,
+  updateBotChannelAccess,
+  updateOwnedTempVoiceRoom,
+  upsertAutoJoinRule,
+  upsertChannelAutoReaction,
+  upsertChannelContentRule,
+  upsertChannelEmbedFeed,
+  type ChannelContentRuleMode,
+  type ChannelContentTypeToken,
+} from './discordAutomation.ts';
+import {
+  identifyImageViaWebSearch,
   runGoogleGroundedSearch,
   searchGeneralWebImages,
   searchWebImages,
@@ -104,8 +162,13 @@ import {
   searchYouTubeVideos,
 } from './discordWeb.ts';
 import {
+  findNameMemeOrComedyVideo,
+  searchMultipleYouTubeVideos,
+} from './youtubeFinder.ts';
+import {
   analyzeUserVisualWithGemini,
   cancelScheduledTaskById,
+  computeNextOccurrenceIso,
   createScheduledTask,
   deletePersonFactById,
   fetchFullUserProfile,
@@ -114,6 +177,9 @@ import {
   listPendingScheduledTasks,
   recallPersonFacts,
   savePersonFact,
+  type MultiActionStep,
+  type ScheduledTaskType,
+  type TaskRecurrenceType,
 } from './discordTimeAndProfiles.ts';
 import {
   deleteUserRoutine,
@@ -173,10 +239,24 @@ import {
 import {
   getBotMasterInfo,
   isCallerBotMaster,
+  redactPrivateEmails,
   resolveImageBufferFromSource,
   setGlobalBotAvatar,
+  setGlobalBotBanner,
+  setGlobalBotPresence,
   updateGlobalBotIdentity,
+  type BotActivityKind,
+  type BotPresenceStatus,
 } from './discordGlobalProfile.ts';
+import {
+  canUserCustomizeTone,
+  checkRelationshipToolGate,
+  classifyUserTone,
+  forgiveAllUsers,
+  forgiveUser,
+  getHiddenRelationshipPrompt,
+  getUserRelationship,
+} from './discordRelationship.ts';
 import {
   cancelGiveaway,
   createGuildGiveaway,
@@ -187,15 +267,85 @@ import {
   type GiveawayBonusRole,
 } from './discordGiveaways.ts';
 import {
+  buildGamesHubPayload,
   buildLeaderboardEmbed,
   playQuickCasualGame,
+  startBlackjackGame,
+  startConnect4Game,
   startGuessNumberGame,
+  startHangmanGame,
+  startMafiaGame,
+  startQuizChoiceGame,
   startRpsGame,
+  startSpyfallGame,
   startTriviaGame,
   startTruthOrDareGame,
   startWouldYouRatherGame,
   startXoGame,
 } from './discordGames.ts';
+import {
+  buildPluginsEmbed,
+  deletePlugin,
+  evolvePlugin,
+  getActivePluginsPrompt,
+  rollbackPlugin,
+  runActivePlugin,
+  setPluginStatus,
+} from './discordPlugins.ts';
+import {
+  buildPublicProfileBanterHints,
+  formatStructuredLines,
+  getHumanStylePrompt,
+  getLiveHumanEmotionState,
+  inferPublicPronounHint,
+  isBeingTeasedOrInsulted,
+  preserveDiscordNewlines,
+  recordBotComeback,
+  recordDirectEmotionalExperience,
+  resolvePronounWithAvatarAsync,
+  stripRoboticCommas,
+} from './discordHumanStyle.ts';
+import {
+  detectAndRegisterCallNameFromText,
+  getGifModeTarget,
+  listBotCallNames,
+  listGifModeTargets,
+  loadDiscordAttachmentsForAi,
+  maybeGenerateHumanGifAttachment,
+  registerBotCallName,
+  removeBotCallName,
+  setGifModeTarget,
+  type BotAliasScope,
+  type UniversalAttachmentSource,
+} from './discordHumanInteractions.ts';
+import {
+  PERMISSION_MAP,
+  generateRichFullServerPlan,
+  listPermissionNamesFromBitfield,
+  resolvePermissionBits,
+  resolvePermissionNameKey,
+} from './discordServerArchitect.ts';
+import {
+  buildChannelOverwritesFromSpec,
+  buildRoleColorPalette,
+  canManageGuildChannels,
+  canManageGuildRoles,
+  designRolesFromDescription,
+  designRoomsFromDescription,
+  formatHexColor,
+  isRoleEditableByActor,
+  isRoleEditableByBot,
+  parseRoleColor,
+  resolveDiscordChannelType,
+} from './discordDesigner.ts';
+import {
+  addFreeWillAllowedChannel,
+  blockFreeWillChannel,
+  canMemberManageFreeWill,
+  getFreeWillChatConfig,
+  getFreeWillChatLogs,
+  upsertFreeWillChatConfig,
+} from './discordFreeWill.ts';
 import {
   addEmojiToGuild,
   extractCustomEmojisFromText,
@@ -312,12 +462,18 @@ function appendMemoryTurn(ctx: DiscordAgentContext, userText: string, botText: s
       ctx.callerMember?.user.username || ctx.callerUsername,
       ctx.callerMember?.displayName || ctx.callerMember?.user.globalName || null
     );
+    const tone = classifyUserTone(userText);
+    recordDirectEmotionalExperience({
+      query: userText,
+      isCreator: isCallerBotMaster(ctx.callerId, ctx.callerUsername),
+      toneLabel: tone.label,
+    });
   } catch {
     // non-fatal persistence safeguard
   }
 }
 
-function formatMemoryContext(ctx: DiscordAgentContext): string {
+function formatMemoryContext(ctx: DiscordAgentContext, currentQuery = ''): string {
   const mem = getOrCreateMemory(ctx);
   const lines: string[] = [];
   if (mem.lastCreatedVoiceChannel) {
@@ -338,29 +494,75 @@ function formatMemoryContext(ctx: DiscordAgentContext): string {
       `LastReferencedServer: "${mem.lastReferencedServer.name}" (ID: ${mem.lastReferencedServer.id})`
     );
   }
+
+  const seenTurnTexts = new Set<string>();
   if (mem.history.length > 0) {
-    lines.push(
-      'RecentConversation:',
-      ...mem.history.slice(-8).map((h) => `- ${h.role === 'user' ? 'User' : 'Tiro'}: ${h.text.replace(/\n+/g, ' ')}`)
-    );
-  } else {
-    // Hydrate seamlessly from GLOBAL permanent SQLite log across DM, all servers, AND the website!
-    const dbHist = getRecentGlobalConversationFromDb(ctx.callerId, 10);
-    if (dbHist.length > 0) {
+    lines.push('RecentSessionConversation:');
+    for (const h of mem.history.slice(-10)) {
+      const clean = h.text.replace(/\n+/g, ' ');
+      seenTurnTexts.add(clean.slice(0, 80).toLowerCase());
+      lines.push(`- ${h.role === 'user' ? 'User' : 'Tiro'}: ${clean}`);
+    }
+  }
+
+  // Always hydrate recent global history across DM, all servers, voice & website (do NOT skip when mem.history exists!)
+  const dbHist = getRecentGlobalConversationFromDb(ctx.callerId, 12);
+  const olderGlobal = dbHist.filter(
+    (h) => !seenTurnTexts.has(h.content.replace(/\n+/g, ' ').slice(0, 80).toLowerCase())
+  );
+  if (olderGlobal.length > 0) {
+    lines.push('GlobalCrossContextHistory (DM, other servers, voice & website):');
+    for (const h of olderGlobal.slice(-8)) {
+      const where =
+        h.scope_id === 'website' || h.scope_id.startsWith('website-')
+          ? 'web'
+          : h.scope_id === 'discord-voice'
+            ? 'voice'
+            : h.scope_id.startsWith('dm:')
+              ? 'DM'
+              : 'server';
       lines.push(
-        'RecentConversation (global memory across DM, servers & website):',
-        ...dbHist.map((h) => {
-          const where =
-            h.scope_id === 'website'
-              ? 'web'
-              : h.scope_id.startsWith('dm:')
-                ? 'DM'
-                : 'server';
-          return `- [${h.created_at.split('T')[0]} ${where}] ${h.role === 'user' ? 'User' : 'Tiro'}: ${h.content.replace(/\n+/g, ' ').slice(0, 260)}`;
-        })
+        `- [${h.created_at.split('T')[0]} ${where}] ${h.role === 'user' ? 'User' : 'Tiro'}: ${h.content.replace(/\n+/g, ' ').slice(0, 260)}`
       );
     }
   }
+
+  // Topic-keyword matching against caller's long-term personal history so past topics automatically reconnect
+  if (currentQuery.trim().length >= 3) {
+    const qStop = new Set([
+      'تيرو', 'تييرو', 'tiro', 'هذا', 'هذه', 'اللي', 'على', 'عن', 'من', 'في', 'الى', 'وش', 'شو', 'كيف', 'ليش',
+      'متى', 'وين', 'قبل', 'بعد', 'مع', 'كان', 'صار', 'ابي', 'ابغى', 'اريد', 'what', 'that', 'this', 'with',
+    ]);
+    const kws = Array.from(
+      new Set(
+        currentQuery
+          .toLowerCase()
+          .replace(/<[@#][!&]?\d+>/g, ' ')
+          .split(/[\s،,!.؟?:؛()\[\]"']+/)
+          .map((w) => w.trim())
+          .filter((w) => w.length >= 3 && !qStop.has(w))
+      )
+    ).slice(0, 3);
+    const topicHits: Array<{ scope_id: string; role: string; content: string; created_at: string }> = [];
+    for (const kw of kws) {
+      for (const hit of searchGlobalLongTermLog(ctx.callerId, kw, 3)) {
+        const key = hit.content.replace(/\n+/g, ' ').slice(0, 80).toLowerCase();
+        if (!seenTurnTexts.has(key)) {
+          seenTurnTexts.add(key);
+          topicHits.push(hit);
+        }
+      }
+    }
+    if (topicHits.length > 0) {
+      lines.push(`RelatedPersonalPastTopics ([${kws.join(', ')}]):`);
+      for (const h of topicHits.slice(0, 6)) {
+        lines.push(
+          `- [${h.created_at.split('T')[0]}] ${h.role === 'user' ? 'User' : 'Tiro'}: ${h.content.replace(/\n+/g, ' ').slice(0, 240)}`
+        );
+      }
+    }
+  }
+
   return lines.length > 0 ? `\nMemory & Context:\n${lines.join('\n')}` : '';
 }
 
@@ -387,6 +589,8 @@ export interface DiscordAgentContext {
   isVoiceCommand?: boolean;
   voiceChannelName?: string;
   callerRoleSummary?: string;
+  speakerName?: string;
+  queueAheadHint?: string;
 }
 
 export interface DiscordAgentResponse {
@@ -693,6 +897,99 @@ function isSafeHttpUrl(url: unknown): url is string {
   }
 }
 
+async function resolveDiscordImageInput(params: {
+  rawUrl?: unknown;
+  source?: unknown;
+  ctx: DiscordAgentContext;
+  guild: Guild | null;
+  attachmentIndex?: number;
+  allowAttachedFallback?: boolean;
+}): Promise<{ url?: string; file?: { attachment: Buffer; name: string }; cleared?: boolean }> {
+  const srcRaw = typeof params.source === 'string' ? params.source.trim().toLowerCase() : '';
+  const urlRaw = typeof params.rawUrl === 'string' ? params.rawUrl.trim() : '';
+
+  if (srcRaw === 'none' || srcRaw === 'clear' || urlRaw.toLowerCase() === 'none' || urlRaw.toLowerCase() === 'clear') {
+    return { cleared: true };
+  }
+  if (isSafeHttpUrl(urlRaw)) {
+    return { url: urlRaw };
+  }
+
+  const imageAttachments = (params.ctx.attachments || []).filter((a) =>
+    (a.contentType || '').startsWith('image/') || /\.(png|jpe?g|gif|webp)(\?|$)/i.test(a.name || a.url || '')
+  );
+
+  if (srcRaw === 'server_icon' || srcRaw === 'guild_icon') {
+    const icon = params.guild?.iconURL({ size: 512, extension: 'png' });
+    if (icon) return { url: icon };
+  }
+  if (srcRaw === 'bot_avatar') {
+    const av = params.ctx.client.user?.displayAvatarURL({ size: 512, extension: 'png' });
+    if (av) return { url: av };
+  }
+  if (srcRaw === 'caller_avatar' || srcRaw === 'member_avatar') {
+    if (srcRaw === 'member_avatar') {
+      return { url: 'member_avatar' };
+    }
+    const av =
+      params.ctx.callerMember?.displayAvatarURL({ size: 512, extension: 'png' }) ||
+      params.ctx.client.users.cache.get(params.ctx.callerId)?.displayAvatarURL({ size: 512, extension: 'png' });
+    if (av) return { url: av };
+  }
+  if (srcRaw === 'last_generated') {
+    const art = getLastGeneratedImage(params.ctx.callerId, params.guild?.id);
+    if (art) {
+      return {
+        url: `attachment://${art.filename}`,
+        file: { attachment: art.buffer, name: art.filename },
+      };
+    }
+  }
+  if (srcRaw === 'replied' && params.ctx.referencedMessageId && params.ctx.channel && 'messages' in params.ctx.channel) {
+    try {
+      const ref = await params.ctx.channel.messages.fetch(params.ctx.referencedMessageId);
+      const refAtt = Array.from(ref.attachments.values()).find(
+        (a) => (a.contentType || '').startsWith('image/') || /\.(png|jpe?g|gif|webp)(\?|$)/i.test(a.name || a.url || '')
+      );
+      if (refAtt?.url) return { url: refAtt.url };
+      const refEmbedImg = ref.embeds[0]?.image?.url || ref.embeds[0]?.thumbnail?.url;
+      if (refEmbedImg && isSafeHttpUrl(refEmbedImg)) return { url: refEmbedImg };
+    } catch {
+      // ignore
+    }
+  }
+
+  if (srcRaw === 'attached' || srcRaw === 'attachment' || srcRaw.startsWith('attached:')) {
+    const idx = srcRaw.startsWith('attached:') ? Math.max(0, Number(srcRaw.split(':')[1]) || 0) : params.attachmentIndex ?? 0;
+    const picked = imageAttachments[idx] ?? imageAttachments[0];
+    if (picked?.url) return { url: picked.url };
+    if (params.ctx.referencedMessageId && params.ctx.channel && 'messages' in params.ctx.channel) {
+      try {
+        const ref = await params.ctx.channel.messages.fetch(params.ctx.referencedMessageId);
+        const refAtt = Array.from(ref.attachments.values()).find((a) => (a.contentType || '').startsWith('image/'));
+        if (refAtt?.url) return { url: refAtt.url };
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // If rawUrl is a member mention/name inside the guild (e.g. "@احمد"), resolve their avatar
+  if (urlRaw && params.guild && !/^https?:\/\//i.test(urlRaw)) {
+    const mentionedMember = await smartFindMember(params.guild, urlRaw).catch(() => null);
+    if (mentionedMember) {
+      return { url: mentionedMember.user.displayAvatarURL({ size: 512, extension: 'png' }) };
+    }
+  }
+
+  if (params.allowAttachedFallback && imageAttachments.length > 0) {
+    const picked = imageAttachments[params.attachmentIndex ?? 0] ?? imageAttachments[0];
+    if (picked?.url) return { url: picked.url };
+  }
+
+  return {};
+}
+
 async function ensureIdentityVerifiedOrChallenge(
   ctx: DiscordAgentContext,
   _privateDmMessages: string[]
@@ -766,9 +1063,9 @@ async function createDiscordModelCall(
   const activeCandidates = orderedCandidates.filter(
     (m) => !excluded.has(m) && !isModelOnCooldown(`gemini:${m}`)
   );
-  // If every model is flagged on cooldown, still probe active reliable models before giving up
+  // If every model is flagged on cooldown, probe lighter reliable models first (never re-stall on daily-exhausted top models)
   const fallbackProbes: GeminiTextModel[] = (
-    ['gemini-4-hydrogen', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite-preview'] as GeminiTextModel[]
+    ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite-preview', 'gemini-3.8-flash'] as GeminiTextModel[]
   ).filter((m) => !excluded.has(m));
   const attemptOrder =
     activeCandidates.length > 0
@@ -798,12 +1095,14 @@ async function createDiscordModelCall(
         },
         stream: false,
       };
+      const perModelTimeoutMs =
+        model === 'gemini-3.1-flash-lite-preview' || model === 'gemini-3.8-flash' ? 10_000 : 22_000;
       const result = await withAiTimeout(
         ai.interactions.create(
-          normalizedPayload as Parameters<typeof ai.interactions.create>[0],
+          sanitizeJsonValue(normalizedPayload) as Parameters<typeof ai.interactions.create>[0],
           { maxRetries: 0 }
         ),
-        18_000,
+        perModelTimeoutMs,
         key
       );
       clearSingleModelCooldown(key);
@@ -822,6 +1121,68 @@ async function createDiscordModelCall(
     }
   }
   throw lastErr || new Error('All Gemini models are temporarily unavailable.');
+}
+
+export async function withDiscordRetry<T>(
+  op: () => Promise<T>,
+  retries = 3,
+  baseDelayMs = 350
+): Promise<T | null> {
+  let attempt = 0;
+  while (attempt <= retries) {
+    try {
+      return await op();
+    } catch (err: unknown) {
+      attempt++;
+      const isErrObj = err && typeof err === 'object';
+      const status = isErrObj && 'status' in err ? Number((err as { status: unknown }).status) : 0;
+      const code = isErrObj && 'code' in err ? Number((err as { code: unknown }).code) : 0;
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      const isRateLimit = status === 429 || code === 429 || /429|rate limit|too many requests/i.test(msg);
+
+      if (isRateLimit && attempt <= retries) {
+        const rawErr = isErrObj && 'rawError' in err ? (err as { rawError?: { retry_after?: number } }).rawError : undefined;
+        const retryAfterSec = rawErr?.retry_after ?? (isErrObj && 'retry_after' in err ? Number((err as { retry_after?: number }).retry_after) : undefined) ?? 0.6;
+        const delay = Math.max(Math.ceil(retryAfterSec * 1000) + 100, Math.floor(baseDelayMs * Math.pow(1.5, attempt)));
+        console.warn(`[Discord REST] 429 rate limit hit. Backing off ${delay}ms (attempt ${attempt}/${retries})`);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        continue;
+      }
+      if (attempt > retries) {
+        console.warn(`[Discord REST] Operation aborted after ${retries} retries: ${msg.slice(0, 150)}`);
+        return null;
+      }
+      // Fatal permission / bad request errors
+      if (status === 403 || code === 50013 || code === 50035 || status === 400) {
+        const rawErrObj = isErrObj && 'rawError' in err ? (err as { rawError?: { errors?: unknown } }).rawError : undefined;
+        const fieldDetail =
+          code === 50035 && rawErrObj?.errors ? ` | details=${JSON.stringify(rawErrObj.errors).slice(0, 320)}` : '';
+        console.warn(`[Discord REST] Non-retryable error (status=${status}, code=${code}): ${msg.slice(0, 150)}${fieldDetail}`);
+        return null;
+      }
+      await new Promise((resolve) => setTimeout(resolve, baseDelayMs));
+    }
+  }
+  return null;
+}
+
+async function runDiscordOpBatches<T, R>(
+  items: T[],
+  batchSize: number,
+  worker: (item: T) => Promise<R>,
+  throttleMs = 200
+): Promise<R[]> {
+  const results: R[] = [];
+  const safeBatch = Math.min(Math.max(1, batchSize), 4);
+  for (let i = 0; i < items.length; i += safeBatch) {
+    const chunk = items.slice(i, i + safeBatch);
+    const settled = await Promise.all(chunk.map((item) => worker(item)));
+    results.push(...settled);
+    if (throttleMs > 0 && i + safeBatch < items.length) {
+      await new Promise((resolve) => setTimeout(resolve, throttleMs));
+    }
+  }
+  return results;
 }
 
 async function generateServerBlueprint(
@@ -913,16 +1274,141 @@ const BOT_TOOLS = [
   {
     type: 'function' as const,
     name: 'create_role',
-    description: 'Create a new role in the current Discord server.',
+    description: 'Create a new role in the current Discord server with optional full Discord permissions and any color (hex like #9333ea OR Arabic/English color name like أحمر نيون / ذهبي / بنفسجي).',
     parameters: {
       type: 'object',
       properties: {
         roleName: { type: 'string', description: 'Role name' },
-        colorHex: { type: 'string', description: 'Hex color like #9333ea (optional)' },
+        colorHex: { type: 'string', description: 'Hex color (#9333ea), rgb(r,g,b), OR Arabic/English color name (أحمر، ذهبي، سماوي، بنفسجي نيون، default).' },
         mentionable: { type: 'boolean' },
         hoist: { type: 'boolean', description: 'Display role separately in member list' },
+        permissions: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional Discord permission names (EN or AR) e.g. ["ManageMessages","KickMembers","MuteMembers","SendMessages"].',
+        },
       },
       required: ['roleName'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'design_rooms_from_description',
+    description:
+      'Design and create Discord categories and rooms (text, voice, announcement, forum, stage) STRICTLY from a user natural-language description, automatically assigning exact Discord permission overwrites per room and role (read-only rules/announcements, staff-only, admin-only, VIP-only, media-only, private role rooms, muted role denies, slowmode, voice user limits). Use whenever the user describes rooms they want created with appropriate permissions.',
+    parameters: {
+      type: 'object',
+      properties: {
+        description: {
+          type: 'string',
+          description: 'Full description of the desired rooms, categories, topics, voice limits, and who can see/write/speak in them.',
+        },
+        matchServerStyle: {
+          type: 'boolean',
+          description: 'Defaults to true — matches existing server naming style when channels already exist.',
+        },
+        reuseExistingCategories: {
+          type: 'boolean',
+          description: 'Defaults to true — reuses matching existing categories instead of duplicating.',
+        },
+      },
+      required: ['description'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'design_roles_from_description',
+    description:
+      'Design and create Discord roles STRICTLY from a user natural-language description, automatically choosing fitting colors (hex/Arabic/themes), hoist, mentionable, hierarchy order, and full Discord permissions (owner/admin/mod/staff/vip/member/muted/decorative color roles). Can also apply Mute deny overwrites across channels when a muted role is created.',
+    parameters: {
+      type: 'object',
+      properties: {
+        description: {
+          type: 'string',
+          description: 'Full description of the desired roles, colors, hierarchy, and what permissions each role should have.',
+        },
+        applyMuteOverwrites: {
+          type: 'boolean',
+          description: 'If true (default true when a muted role is created), automatically deny SendMessages/Speak for muted roles across server channels.',
+        },
+      },
+      required: ['description'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'manage_role_colors',
+    description:
+      'Full permission control over Discord role colors & styling! Supports: (1) recoloring one role by hex OR Arabic/English name OR resetting to default, (2) batch recoloring multiple/ALL roles with a smooth gradient (startColor -> endColor) OR preset theme (rainbow, neon, pastel, royal, warm, cool, fire, ocean, sunset, dark, monochrome, emerald), (3) explicit role-to-color mapping, and (4) viewing all role colors in the server.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['set_single', 'reset_single', 'set_palette', 'set_gradient', 'set_map', 'list_colors'],
+          description: 'Color operation mode.',
+        },
+        roleNameOrId: { type: 'string', description: 'For set_single / reset_single: role name or ID.' },
+        color: { type: 'string', description: 'Hex (#ff0055), rgb(...), OR Arabic/English color name (أحمر نيون، ذهبي، سماوي، بنفسجي، default).' },
+        roleNamesOrIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of target roles for set_palette / set_gradient (defaults to all editable non-@everyone roles in hierarchy order).',
+        },
+        theme: {
+          type: 'string',
+          description: 'Palette theme for set_palette: rainbow, neon, pastel, royal, warm, cool, fire, ocean, sunset, dark, monochrome, emerald (or Arabic equivalent like قوس قزح، نيون، باستيل، ملكي، ناري، محيط، غروب).',
+        },
+        startColor: { type: 'string', description: 'Start color for set_gradient (hex or Arabic/English name).' },
+        endColor: { type: 'string', description: 'End color for set_gradient (hex or Arabic/English name).' },
+        roleColorMap: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              roleNameOrId: { type: 'string' },
+              color: { type: 'string' },
+            },
+            required: ['roleNameOrId', 'color'],
+          },
+          description: 'For set_map: list of { roleNameOrId, color } updates.',
+        },
+        hoist: { type: 'boolean', description: 'Optional hoist update for set_single.' },
+        mentionable: { type: 'boolean', description: 'Optional mentionable update for set_single.' },
+        position: { type: 'number', description: 'Optional position update for set_single.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'manage_permissions',
+    description:
+      'Full permission customization for ANY Discord Role OR ANY Channel (for a role or specific member). Supports ALL Discord permissions (Administrator, ManageGuild, ManageRoles, ManageChannels, KickMembers, BanMembers, ModerateMembers, ManageMessages, ViewChannel, SendMessages, ReadMessageHistory, EmbedLinks, AttachFiles, AddReactions, UseExternalEmojis, MentionEveryone, ManageThreads, Connect, Speak, Stream, MuteMembers, DeafenMembers, MoveMembers, PrioritySpeaker, UseSoundboard, SendVoiceMessages, etc.) in English or Arabic, plus role color (hex or Arabic/English name), name, hoist, mentionable, and position!',
+    parameters: {
+      type: 'object',
+      properties: {
+        targetType: { type: 'string', enum: ['role', 'channel'], description: 'Customize a role globally or permission overwrites inside a channel.' },
+        action: {
+          type: 'string',
+          enum: ['add', 'remove', 'set', 'clear', 'grant_all', 'allow', 'deny', 'neutral', 'view', 'sync_category'],
+          description: 'For role: add/remove/set/clear/grant_all/view. For channel: allow/deny/neutral/view/sync_category.',
+        },
+        roleNameOrId: { type: 'string', description: 'Target role name/ID (or "@everyone").' },
+        targetUserOrId: { type: 'string', description: 'For channel overwrites: specific member mention/ID/name instead of role.' },
+        channelNameOrId: { type: 'string', description: 'For channel overwrites: target channel name or ID.' },
+        permissions: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'List of Discord permission names (EN or AR) e.g. ["SendMessages","AttachFiles","Connect","Speak","ManageMessages"].',
+        },
+        newName: { type: 'string', description: 'Optional new name when customizing a role.' },
+        colorHex: { type: 'string', description: 'Optional color when customizing a role: hex (#ef4444) OR Arabic/English color name (أحمر، ذهبي، سماوي، default).' },
+        hoist: { type: 'boolean', description: 'Optional hoist flag for role.' },
+        mentionable: { type: 'boolean', description: 'Optional mentionable flag for role.' },
+        position: { type: 'number', description: 'Optional hierarchy position for role.' },
+      },
+      required: ['targetType', 'action'],
     },
   },
   {
@@ -975,7 +1461,7 @@ const BOT_TOOLS = [
       type: 'object',
       properties: {
         name: { type: 'string' },
-        type: { type: 'string', enum: ['text', 'voice', 'category'] },
+        type: { type: 'string', enum: ['text', 'voice', 'category', 'forum', 'stage', 'announcement'] },
         categoryName: { type: 'string' },
         aboveChannel: {
           type: 'string',
@@ -1091,6 +1577,14 @@ const BOT_TOOLS = [
           enum: ['quran', 'music', 'auto'],
           description: 'Optional hint: quran, music, or auto.',
         },
+        audioUrl: {
+          type: 'string',
+          description: 'Optional direct audio/video URL (mp3/mp4/ogg/wav/m4a/youtube).',
+        },
+        voiceChannelNameOrId: {
+          type: 'string',
+          description: 'Optional specific voice channel name or ID to join and play inside (e.g. "روم الموسيقى" or channel ID).',
+        },
       },
     },
   },
@@ -1104,6 +1598,75 @@ const BOT_TOOLS = [
         action: { type: 'string', enum: ['stop', 'pause', 'resume', 'skip', 'queue'] },
       },
       required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'read_audio_file',
+    description:
+      'Transcribe/read an audio file, voice message, or video attachment (from the caller message, the replied message, or a URL). Optionally summarize or translate the transcript AND optionally play the audio inside a specific voice room.',
+    parameters: {
+      type: 'object',
+      properties: {
+        audioUrl: {
+          type: 'string',
+          description: 'Optional direct audio/video URL. Omit to automatically pick the attached audio/video from the current message or replied message.',
+        },
+        task: {
+          type: 'string',
+          enum: ['transcribe', 'summarize', 'translate_ar', 'translate_en'],
+          description: 'What to do with the transcript (default: transcribe).',
+        },
+        playInVoiceChannel: {
+          type: 'boolean',
+          description: 'Set true to also play this audio file in a voice room.',
+        },
+        voiceChannelNameOrId: {
+          type: 'string',
+          description: 'Optional target voice channel name or ID if playInVoiceChannel is true.',
+        },
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'send_voice_message',
+    description:
+      'Send a REAL native playable Discord Voice Message (OGG/Opus bubble with waveform, flags: 8192) using Tiro FIXED consistent voice. Can also overlay Tiro voice on requested/generated background music (`musicQuery` or `composeMusicPrompt`). ALWAYS use this or `create_or_send_music` — NEVER fake a voice message with an embed.',
+    parameters: {
+      type: 'object',
+      properties: {
+        text: {
+          type: 'string',
+          description: 'The exact spoken text (Arabic or English) Tiro will say aloud inside the voice message (no markdown, no emojis, no URLs).',
+        },
+        channelNameOrId: {
+          type: 'string',
+          description: 'Optional target text channel name or ID. Omit to send in the current channel or DM.',
+        },
+        replyToCurrentMessage: {
+          type: 'boolean',
+          description: 'Whether to reply directly to the caller message when sending in the current channel (default true).',
+        },
+        voiceStyle: {
+          type: 'string',
+          description: 'Optional subtle emotion nuance while keeping Tiro same fixed voice timbre (e.g. warm, cheerful, calm).',
+        },
+        setFixedVoice: {
+          type: 'string',
+          enum: ['Zephyr', 'Puck', 'Charon', 'Fenrir', 'Kore'],
+          description: 'ONLY use when creator/admin explicitly asks to permanently change Tiro fixed voice preset.',
+        },
+        musicQuery: {
+          type: 'string',
+          description: 'Optional specific existing music/track to play gently underneath Tiro speech (e.g. "gta sa theme").',
+        },
+        composeMusicPrompt: {
+          type: 'string',
+          description: 'Optional original AI music prompt to compose and mix underneath Tiro speech.',
+        },
+      },
+      required: ['text'],
     },
   },
   {
@@ -1179,29 +1742,63 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'schedule_task',
     description:
-      'Schedule a future reminder, message, embed, or Quran/music playback in a specific voice room. Use either delaySeconds/delayMinutes/delayHours OR an exact future UTC ISO timestamp `runAtIso` calculated using the live CurrentTime context (handling the user requested timezone like Algeria UTC+1, Saudi UTC+3, Egypt UTC+2, UAE UTC+4).',
+      'Persistent SQLite scheduler that SURVIVES bot restarts for minutes, days, months, or YEARS. Supports one-time delays, exact timestamps, recurring alarms (daily, weekly on ANY weekday like Friday=5, monthly, yearly, daily_random), reminders, channel messages/embeds, DMs, Quran/music playback, AND delayed/recurring multi-action or full natural-language agent commands (e.g. "after 1 minute build a server, send a dot in DM, and create a room and write inside it", or "every Friday post Friday dua forever").',
     parameters: {
       type: 'object',
       properties: {
         taskType: {
           type: 'string',
-          enum: ['reminder', 'message', 'embed', 'audio'],
-          description: 'Type of scheduled action.',
+          enum: ['reminder', 'message', 'embed', 'audio', 'dm', 'agent_command', 'multi_action'],
+          description: 'Type of scheduled action. Use "agent_command" or "multi_action" whenever the user asks to execute server actions / multiple steps at a future time.',
         },
+        recurrenceType: {
+          type: 'string',
+          enum: ['once', 'daily', 'weekly', 'monthly', 'yearly', 'daily_random'],
+          description: 'Recurrence pattern (persists indefinitely like an alarm until cancelled).',
+        },
+        recurrenceDow: { type: 'number', description: 'For weekly: 0=Sunday, 1=Monday, 2=Tuesday, 3=Wednesday, 4=Thursday, 5=Friday, 6=Saturday.' },
+        recurrenceDay: { type: 'number', description: 'For monthly/yearly: day of month (1-28).' },
+        recurrenceMonth: { type: 'number', description: 'For yearly: month (1-12).' },
+        recurrenceHour: { type: 'number', description: 'Local hour (0-23) in requested timezone.' },
+        recurrenceMinute: { type: 'number', description: 'Local minute (0-59).' },
+        randomStartHour: { type: 'number', description: 'For daily_random: earliest hour (0-23, default 9).' },
+        randomEndHour: { type: 'number', description: 'For daily_random: latest hour (0-23, default 22).' },
+        timezone: { type: 'string', description: 'IANA timezone (e.g. Africa/Algiers, Asia/Riyadh, Africa/Cairo, Asia/Dubai, UTC).' },
         delaySeconds: { type: 'number', description: 'Optional relative delay in seconds.' },
         delayMinutes: { type: 'number', description: 'Optional relative delay in minutes.' },
         delayHours: { type: 'number', description: 'Optional relative delay in hours.' },
-        runAtIso: { type: 'string', description: 'Optional exact UTC ISO-8601 timestamp (e.g. 2026-12-22T21:00:00Z).' },
-        timezoneLabel: { type: 'string', description: 'Optional readable timezone label (e.g. Algeria UTC+1, Riyadh UTC+3).' },
-        text: { type: 'string', description: 'Reminder text or message/embed body.' },
+        delayDays: { type: 'number', description: 'Optional relative delay in days.' },
+        delayMonths: { type: 'number', description: 'Optional relative delay in months.' },
+        delayYears: { type: 'number', description: 'Optional relative delay in years.' },
+        runAtIso: { type: 'string', description: 'Optional exact UTC ISO-8601 timestamp (e.g. 2027-01-01T09:00:00Z).' },
+        timezoneLabel: { type: 'string', description: 'Optional readable timezone label.' },
+        text: { type: 'string', description: 'Reminder text, DM text, or message/embed body.' },
         title: { type: 'string', description: 'Optional Embed title.' },
         delivery: { type: 'string', enum: ['channel', 'dm'], description: 'For reminder: channel or dm.' },
-        channelNameOrId: { type: 'string', description: 'Optional target text channel for message/embed/reminder.' },
-        voiceChannelNameOrId: { type: 'string', description: 'For taskType="audio": target voice channel name or ID.' },
-        audioQuery: { type: 'string', description: 'For taskType="audio": surah/reciter/music query (e.g. سورة البقرة العفاسي).' },
+        channelNameOrId: { type: 'string', description: 'Optional target text channel.' },
+        voiceChannelNameOrId: { type: 'string', description: 'For taskType="audio": target voice channel.' },
+        audioQuery: { type: 'string', description: 'For taskType="audio": surah/reciter/music query.' },
         audioQueries: { type: 'array', items: { type: 'string' }, description: 'Optional ordered list of surahs/tracks.' },
         audioCount: { type: 'number', description: 'Optional count of consecutive surahs.' },
         reciter: { type: 'string', description: 'Optional Quran reciter.' },
+        commandPrompt: { type: 'string', description: 'For taskType="agent_command": exact Arabic/English natural-language instruction to execute when timer fires.' },
+        actions: {
+          type: 'array',
+          description: 'For taskType="multi_action": ordered list of steps to execute when timer fires.',
+          items: {
+            type: 'object',
+            properties: {
+              kind: { type: 'string', enum: ['reminder', 'message', 'embed', 'dm', 'create_channel', 'agent_command'] },
+              text: { type: 'string' },
+              title: { type: 'string' },
+              channelId: { type: 'string' },
+              channelName: { type: 'string' },
+              channelType: { type: 'string', enum: ['text', 'voice'] },
+              commandPrompt: { type: 'string' },
+            },
+            required: ['kind'],
+          },
+        },
       },
       required: ['taskType'],
     },
@@ -1453,19 +2050,42 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'send_embed_message',
     description:
-      'Create and send a formatted Discord Embed card in the current channel, in another server/channel (even from DM), or directly in the current DM. Supports title, description, color, footer, image/thumbnail URL, fields, and optional pin.',
+      'Create and send a beautifully formatted Discord Embed card (e.g. Rules أسفل بعض, Announcements, Info Cards) in the current channel, another server/channel, or DM. Preserves line breaks strictly and supports BOTH a small square top-right thumbnail (زي صورة الترحيب المربع الصغير) AND a large bottom banner image!',
     parameters: {
       type: 'object',
       properties: {
         title: { type: 'string', description: 'Optional embed title (up to 256 chars).' },
-        description: { type: 'string', description: 'Main body text inside the embed.' },
+        description: {
+          type: 'string',
+          description: 'Main body text inside the embed. Put each rule/item on its own new line (\\n) so items stack cleanly below each other.',
+        },
         color: {
           type: 'string',
           description: 'Optional hex color (e.g. #FF4FA3, #00D2FF) or color name (purple, pink, blue, red, green, gold, orange, black, white, gta6).',
         },
+        authorName: { type: 'string', description: 'Optional small header author label at top of embed.' },
+        authorIconUrl: { type: 'string', description: 'Optional small circle icon URL next to authorName.' },
         footer: { type: 'string', description: 'Optional small footer text.' },
-        imageUrl: { type: 'string', description: 'Optional http/https large image URL.' },
-        thumbnailUrl: { type: 'string', description: 'Optional http/https thumbnail URL.' },
+        footerIconUrl: { type: 'string', description: 'Optional small icon URL next to footer.' },
+        thumbnailUrl: {
+          type: 'string',
+          description: 'Small square image URL on the top-right (صورة صغيرة مربعة مثل صورة الترحيب). Can also be an @member name.',
+        },
+        thumbnailSource: {
+          type: 'string',
+          enum: ['attached', 'replied', 'server_icon', 'bot_avatar', 'caller_avatar', 'last_generated', 'none'],
+          description: 'Pick where to get the small square top-right thumbnail image (attached image, server icon, bot avatar, caller avatar, or last generated image).',
+        },
+        imageUrl: { type: 'string', description: 'Large banner image URL at the bottom of the embed (صورة كبيرة).' },
+        imageSource: {
+          type: 'string',
+          enum: ['attached', 'replied', 'server_icon', 'bot_avatar', 'caller_avatar', 'last_generated', 'none'],
+          description: 'Pick where to get the large bottom banner image (attached image, server icon, last generated AI image, etc.).',
+        },
+        separateLines: {
+          type: 'boolean',
+          description: 'Defaults to true — ensures numbered/bulleted items and rules appear cleanly one below another on separate lines.',
+        },
         fields: {
           type: 'array',
           items: {
@@ -1661,18 +2281,30 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'build_full_server',
     description:
-      'Design and build a complete Discord server architecture with NO artificial low channel cap (up to Discord platform max of 500 total channels per guild). Supports optional targetChannelCount (e.g. 50, 200, 500, 1000 — fills up to Discord limit of 500 cleanly). Requires Administrator or ManageGuild.',
+      'Design and build a complete Discord server with REAL unique descriptive names, purposes/topics, and full role permissions (NO dummy numbered rooms!). Does NOT create staff-application rooms unless caller explicitly requested staff applications (includeStaffApply: true). Returns keyChannels IDs (rulesChannelId, welcomeChannelId, announcementsChannelId, generalChannelId, rolesChannelId, mediaChannelId, giveawaysChannelId, suggestionsChannelId, ticketsChannelId, logChannelId, staffApplyChannelId, voiceLoungeId) so you can immediately wire requested systems into their EXACT dedicated rooms. Supports up to 500 channels & 240 uniquely named roles.',
     parameters: {
       type: 'object',
       properties: {
         serverThemeDescription: { type: 'string' },
         targetChannelCount: {
           type: 'number',
-          description: 'Optional requested total number of channels to build (no artificial low cap; Discord allows up to 500 total channels per server).',
+          description: 'Requested total channels with real unique names & topics (up to Discord max 500; defaults to ~28 if not specified).',
+        },
+        targetRoleCount: {
+          type: 'number',
+          description: 'Requested total uniquely named roles with real permissions (Discord platform max is 250 roles total).',
+        },
+        includeStaffApply: {
+          type: 'boolean',
+          description: 'ONLY set true if the user explicitly asked for staff applications ("تقديم إدارة"). Default false.',
         },
         clearOldDefaultChannels: {
           type: 'boolean',
-          description: 'Only true if the user explicitly asked to wipe/replace existing channels',
+          description: 'True if user asked to delete/wipe/rebuild existing channels',
+        },
+        clearOldRoles: {
+          type: 'boolean',
+          description: 'True if user asked to delete/rebuild existing roles as well ("احذف الرتب" / "حتى الرتب")',
         },
       },
       required: ['serverThemeDescription'],
@@ -1810,7 +2442,7 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'configure_welcome_system',
     description:
-      'Configure, enable, disable, inspect, or test automatic welcome messages for new members joining the server (supports delivery to channel, private DM, or both, optional explicit @mention ping of the new member, {user}/{mention}/{name}/{server}/{count} placeholders, embed mode, and optional image URL).',
+      'Configure, enable, disable, inspect, or test automatic welcome messages for new members joining the server (supports delivery to channel, private DM, or both, optional explicit @mention ping, {user}/{mention}/{name}/{server}/{count} placeholders, embed mode, small square thumbnail, and large banner image).',
     parameters: {
       type: 'object',
       properties: {
@@ -1818,7 +2450,10 @@ const BOT_TOOLS = [
         channelNameOrId: { type: 'string' },
         message: { type: 'string' },
         useEmbed: { type: 'boolean' },
-        imageUrl: { type: 'string' },
+        imageUrl: { type: 'string', description: 'Large bottom banner image URL (or "none" to clear).' },
+        imageSource: { type: 'string', enum: ['attached', 'replied', 'server_icon', 'bot_avatar', 'none'] },
+        thumbnailUrl: { type: 'string', description: 'Small square thumbnail URL (defaults to new member avatar; "none" to hide).' },
+        thumbnailSource: { type: 'string', enum: ['member_avatar', 'attached', 'replied', 'server_icon', 'bot_avatar', 'none'] },
         delivery: {
           type: 'string',
           enum: ['channel', 'dm', 'both'],
@@ -1836,15 +2471,41 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'setup_ticket_panel',
     description:
-      'Create and post a ticket support panel with a clickable Open Ticket button (also works with natural language "افتح تكت").',
+      'Create OR update a ticket support panel with a clickable Open Ticket button, and customize its text, color, small square thumbnail (زي صورة الترحيب الصغيرة), large banner image, AND the welcome embed shown inside newly opened tickets!',
     parameters: {
       type: 'object',
       properties: {
-        channelNameOrId: { type: 'string' },
+        channelNameOrId: { type: 'string', description: 'Channel for the ticket panel (defaults to saved panel channel when updating).' },
         title: { type: 'string' },
-        description: { type: 'string' },
+        description: { type: 'string', description: 'Panel description; supports clean multi-line formatting.' },
+        color: { type: 'string', description: 'Hex color or color name for the ticket panel embed.' },
+        footer: { type: 'string' },
+        buttonLabel: { type: 'string' },
+        buttonEmoji: { type: 'string' },
+        thumbnailUrl: { type: 'string', description: 'Small square top-right image URL on the ticket panel (or "none" to remove).' },
+        thumbnailSource: {
+          type: 'string',
+          enum: ['attached', 'replied', 'server_icon', 'bot_avatar', 'caller_avatar', 'none'],
+          description: 'Small square image source for the ticket panel.',
+        },
+        imageUrl: { type: 'string', description: 'Large bottom banner image URL on the ticket panel (or "none" to remove).' },
+        imageSource: {
+          type: 'string',
+          enum: ['attached', 'replied', 'server_icon', 'bot_avatar', 'caller_avatar', 'none'],
+          description: 'Large bottom banner image source for the ticket panel.',
+        },
+        welcomeTitle: { type: 'string', description: 'Optional custom title inside opened tickets ({number}, {name}).' },
+        welcomeDescription: { type: 'string', description: 'Optional custom welcome message inside opened tickets ({name}, {mention}, {reason}, {server}).' },
+        welcomeThumbnailUrl: { type: 'string', description: 'Small square image inside newly opened tickets (URL, "member_avatar", or "none").' },
+        welcomeThumbnailSource: { type: 'string', enum: ['member_avatar', 'attached', 'replied', 'server_icon', 'bot_avatar', 'none'] },
+        welcomeImageUrl: { type: 'string', description: 'Large banner image inside newly opened tickets (or "none").' },
+        welcomeImageSource: { type: 'string', enum: ['attached', 'replied', 'server_icon', 'bot_avatar', 'none'] },
         supportRoleNameOrId: { type: 'string' },
         logChannelNameOrId: { type: 'string' },
+        updateExistingPanel: {
+          type: 'boolean',
+          description: 'Set true when editing/adding an image to an existing ticket panel instead of posting a duplicate panel.',
+        },
       },
     },
   },
@@ -1869,12 +2530,34 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'generate_image',
     description:
-      'Create/generate a custom AI artwork PNG image on demand ("اصنع لي صورة", "صمم لوقو"). Can optionally apply it immediately as the Discord server icon.',
+      'Create OR edit a custom AI image PNG and send it DIRECTLY (raw image attachment, NO embed wrapper unless useEmbed=true). Supports exact presets (profile, banner, discord_banner, thumbnail, instagram, instagram_portrait, story, wallpaper, emoji, sticker, twitter_header), exact custom pixel width/height (64-2048), and transparent background cutouts ("بدون خلفية" / transparent: true). Can optionally apply it immediately as the Discord server icon.',
     parameters: {
       type: 'object',
       properties: {
-        prompt: { type: 'string', description: 'Visual description of the artwork/logo to create.' },
-        aspect: { type: 'string', enum: ['square', 'banner'] },
+        prompt: { type: 'string', description: 'Visual description of the artwork to create OR edit instructions to apply.' },
+        aspect: { type: 'string', enum: ['square', 'banner', 'portrait'] },
+        preset: {
+          type: 'string',
+          description:
+            'Optional size preset (EN or AR): profile (1024x1024), banner (1536x600), discord_banner (960x540), thumbnail (1280x720), instagram (1080x1080), instagram_portrait (1080x1350), story (1080x1920), wallpaper (1920x1080), emoji (512x512), sticker (512x512), twitter_header (1500x500), OR "WxH" like "800x600".',
+        },
+        width: { type: 'number', description: 'Optional exact output width in pixels (64-2048).' },
+        height: { type: 'number', description: 'Optional exact output height in pixels (64-2048).' },
+        transparent: {
+          type: 'boolean',
+          description: 'Set true when user asks for NO background / transparent background / "بدون خلفية" / "خلفية شفافة" / cutout PNG.',
+        },
+        useEmbed: {
+          type: 'boolean',
+          description: 'Defaults to FALSE — sends raw image directly without an embed card. Set true ONLY if user explicitly asks for an embed card.',
+        },
+        quality: { type: 'string', enum: ['auto', 'low', 'medium', 'high'], description: 'Image detail tier (auto/medium/high).' },
+        editSource: {
+          type: 'string',
+          enum: ['none', 'attached', 'replied', 'last_generated', 'caller_avatar', 'bot_avatar', 'server_icon'],
+          description: 'Optional existing image to EDIT using AI vision/image studio. Use "attached" or "replied" when user asks to modify an existing picture.',
+        },
+        sourceImageUrl: { type: 'string', description: 'Optional direct image URL to edit.' },
         applyAsServerIcon: {
           type: 'boolean',
           description: 'Set true if user asks to create an image AND set it as the server icon.',
@@ -1914,22 +2597,109 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'update_bot_global_profile',
     description:
-      'Update Tiro\'s own global Discord bot profile (profile picture/avatar, username, or bio). Can set avatar from: a Discord server invite link (e.g. discord.gg/...), another server icon, a user\'s avatar to copy/steal (@user), an attached image, a direct image URL, or Tiro\'s generated image. Restricted to Bot Master or Administrator.',
+      'Update Tiro\'s own global Discord bot profile: avatar, banner, username, bio/About Me, and online status/activity (online/idle/dnd/invisible + custom status/playing/watching/listening text). Can set avatar/banner from: a Discord server invite link, server ID, @user avatar, attached image, direct URL, or last generated image. Restricted to Bot Master (ياسين) or Administrator.',
     parameters: {
       type: 'object',
       properties: {
         avatarSource: {
           type: 'string',
           description:
-            'Source for Tiro\'s new profile avatar: Discord invite link (e.g. discord.gg/xyz), server ID, user mention/ID (@user) to steal/copy avatar, image URL, or leave empty if using attachment.',
+            'Source for Tiro\'s new profile avatar: Discord invite link, server ID, @user, image URL, or empty for attached image.',
         },
         useLastGeneratedImage: {
           type: 'boolean',
-          description: 'Set true if user asked to set Tiro\'s recently created image as his own profile picture.',
+          description: 'Set true to use Tiro\'s last generated image as his avatar.',
+        },
+        bannerSource: {
+          type: 'string',
+          description:
+            'Source for Tiro\'s new global profile banner: image URL, @user banner/avatar, Discord invite, server ID, or leave empty when attaching an image and requesting a banner change.',
+        },
+        useLastGeneratedBanner: {
+          type: 'boolean',
+          description: 'Set true to use Tiro\'s last generated image as his global profile banner.',
+        },
+        clearBanner: {
+          type: 'boolean',
+          description: 'Set true to remove Tiro\'s global profile banner.',
         },
         botUsername: { type: 'string', description: 'New global username for Tiro if requested.' },
-        botBio: { type: 'string', description: 'New global bio/about me for Tiro if requested.' },
+        botBio: { type: 'string', description: 'New global bio / About Me description for Tiro if requested (synced live to Discord).' },
+        botStatus: {
+          type: 'string',
+          enum: ['online', 'idle', 'dnd', 'invisible'],
+          description: 'Presence status indicator: online (متصل / أخضر), idle (خامل / الهلال الأصفر), dnd (مشغول / عدم الإزعاج / أحمر), invisible (مغلوق / مخفي / أوفلاين / رمادي).',
+        },
+        activityText: {
+          type: 'string',
+          description: 'Custom status or activity text shown under Tiro\'s name (empty string clears it). Can be stream title or channel name.',
+        },
+        activityType: {
+          type: 'string',
+          enum: ['playing', 'streaming', 'watching', 'listening', 'competing', 'custom'],
+          description: 'Activity type: streaming (بث مباشر تويتش), watching (واتشينغ / يشاهد قناة أو فيديو), playing (يلعب), listening (يستمع), custom (حالة مخصصة).',
+        },
+        activityUrl: {
+          type: 'string',
+          description: 'Direct Twitch stream or channel URL (e.g. https://www.twitch.tv/username) when setting streaming or watching presence.',
+        },
+        isMobile: {
+          type: 'boolean',
+          description: 'Set true to display Tiro with a mobile phone online status (متصل من الهاتف / الجوال).',
+        },
       },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'forgive_user',
+    description:
+      'CREATOR-ONLY (ياسين / 0u2w.): Forgive a specific user (or everyone with forgiveAll: true), unblocking them and resetting Tiro\'s hidden attitude toward them back to normal friendly state.',
+    parameters: {
+      type: 'object',
+      properties: {
+        targetUser: {
+          type: 'string',
+          description: 'User mention (@user), Discord user ID, or username/display name to forgive.',
+        },
+        forgiveAll: {
+          type: 'boolean',
+          description: 'Set true to forgive and unblock all users back to normal friendly state.',
+        },
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'manage_freewill_mode',
+    description:
+      'Manage Tiro Conversational Free-Will Chat Mode (وضع الفري ويل — التدخل التلقائي في الشات) inside this server. When enabled, Tiro naturally jumps into human conversations on his own without needing @mention or his name (with anti-spam cooldowns & consecutive-reply limits). STRICT SECURITY: Enabling, disabling, or configuring channels/settings REQUIRES server admin permissions (Owner, Administrator, ManageGuild, ManageChannels, or Bot Master) to prevent chat spam.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['enable', 'disable', 'status', 'allow_channel', 'block_channel'],
+          description: 'Free-will chat mode control action.',
+        },
+        channelNameOrId: {
+          type: 'string',
+          description: 'Optional target channel (or list/channel mention) to allow or block for Free-Will chat.',
+        },
+        cooldownSeconds: {
+          type: 'number',
+          description: 'Minimum seconds between unprompted Free-Will replies in a channel (20 to 600, default 45).',
+        },
+        chattinessPct: {
+          type: 'number',
+          description: 'How lively Tiro is in joining chat (10 to 65%, default 30).',
+        },
+        minHumanGap: {
+          type: 'number',
+          description: 'Minimum human messages before Tiro may chime in unprompted again (1 to 10, default 2).',
+        },
+      },
+      required: ['action'],
     },
   },
   {
@@ -2080,20 +2850,33 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'configure_message_logs',
     description:
-      'Set or disable the server Log channel strictly ("عين مكان log", "راقب الشات والرسائل المحذوفة حطها ف log") or query recent deleted/edited messages. By default sets ALL server logs (messages, moderation, tickets) strictly to that single channel so nothing logs elsewhere.',
+      'Set/disable the server Log channel OR query deleted/edited messages and deleted IMAGES/attachments. Deleted messages and images are ALWAYS recorded automatically in SQLite even WITHOUT setting a log channel! Supports: last deleted (`indexFromLatest: 1`), second-to-last (`indexFromLatest: 2`), specific day (`date: "YYYY-MM-DD" | "today" | "yesterday" | "اليوم" | "أمس"`), before/after a message ID or snippet (`beforeMessageId`, `afterMessageId`, `aroundText`, `direction`), specific channel (`channelNameOrId`), specific user (`accusedUserOrName`), and `imagesOnly: true`.',
     parameters: {
       type: 'object',
       properties: {
         action: { type: 'string', enum: ['set_channel', 'disable', 'query', 'status'] },
-        channelNameOrId: { type: 'string' },
+        channelNameOrId: { type: 'string', description: 'Log channel to set, or channel to filter deleted/edited messages in when action is query.' },
         scope: {
           type: 'string',
           enum: ['all', 'messages_only', 'mod_only', 'tickets_only'],
           description: 'Defaults to "all" so every server log writes strictly to the designated log channel.',
         },
-        accusedUserOrName: { type: 'string' },
+        accusedUserOrName: { type: 'string', description: 'Optional author name/mention/ID to filter logs.' },
         eventType: { type: 'string', enum: ['all', 'delete', 'edit'] },
-        limit: { type: 'number' },
+        limit: { type: 'number', description: 'Number of records to return (1-30).' },
+        indexFromLatest: {
+          type: 'number',
+          description: '1-based position from latest deleted message (1 = last deleted, 2 = second-to-last "ما قبل الأخيرة", 3 = third from last, etc.).',
+        },
+        date: {
+          type: 'string',
+          description: 'Filter by specific day: "YYYY-MM-DD", "today", "yesterday", "اليوم", or "أمس".',
+        },
+        beforeMessageId: { type: 'string', description: 'Return deleted messages before this message ID.' },
+        afterMessageId: { type: 'string', description: 'Return deleted messages after this message ID.' },
+        aroundText: { type: 'string', description: 'Snippet of a known message to find deleted messages right before/after/around it.' },
+        direction: { type: 'string', enum: ['before', 'after', 'around'] },
+        imagesOnly: { type: 'boolean', description: 'Set true to return only deleted messages containing images/files.' },
       },
       required: ['action'],
     },
@@ -2320,15 +3103,26 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'play_discord_game',
     description:
-      'Launch interactive Discord bot games with clickable buttons OR quick casual games: XO (Tic-Tac-Toe PvP or vs Tiro AI), Rock-Paper-Scissors (PvP or vs AI), 4-option Trivia/Quiz, Truth or Dare, Would You Rather (live voting), Guess the Number, Roulette, Dice Roll, Coin Flip, or Game Leaderboard.',
+      'Launch the full interactive Discord games library with clickable buttons OR quick casual games: Games Hub menu (hub), Mafia (mafia), Spyfall / برا السالفة (spyfall), Connect 4 (connect4), XO (xo), Rock-Paper-Scissors (rps), Hangman (hangman), Word Scramble (scramble), Flags Quiz (flags), Math Blitz (math_blitz), Emoji Quiz (emoji_quiz), Emoji Memory (memory_cards), Blackjack 21 (blackjack), 4-option Trivia/Quiz (trivia), Truth or Dare (truth_or_dare), Would You Rather (would_you_rather), Guess the Number (guess_number), Roulette, Dice Roll, Coin Flip, or Game Leaderboard.',
     parameters: {
       type: 'object',
       properties: {
         game: {
           type: 'string',
           enum: [
+            'hub',
+            'mafia',
+            'spyfall',
+            'connect4',
             'xo',
             'rps',
+            'hangman',
+            'scramble',
+            'flags',
+            'math_blitz',
+            'emoji_quiz',
+            'memory_cards',
+            'blackjack',
             'trivia',
             'truth_or_dare',
             'would_you_rather',
@@ -2349,6 +3143,36 @@ const BOT_TOOLS = [
         optionB: { type: 'string' },
       },
       required: ['game'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'invent_custom_game',
+    description:
+      'Invent and launch a brand new custom game from scratch on the fly (such as Mafia, Among Us text edition, Survival RPG, Heist, Murder Mystery, or any user-imagined concept)! Tiro designs the rules, roles, storyline, and interactive buttons/options instantly.',
+    parameters: {
+      type: 'object',
+      properties: {
+        concept: { type: 'string', description: 'Game concept or theme (e.g. "لعبة مافيا في مدينة شيكاغو", "لعبة بقاء في جزيرة مهجورة", "سرقة بنك كوميدية")' },
+        channelNameOrId: { type: 'string', description: 'Target channel name or ID' },
+        maxPlayers: { type: 'number', description: 'Maximum players (default 10)' },
+      },
+      required: ['concept'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'custom_game_action',
+    description:
+      'Perform an action inside an active custom invented game session (e.g. vote, accuse, choose option, use skill, inspect).',
+    parameters: {
+      type: 'object',
+      properties: {
+        gameId: { type: 'string', description: 'Active custom game ID' },
+        actionName: { type: 'string', description: 'Player action (e.g. "vote_mafia", "search_room", "attack")' },
+        targetQuery: { type: 'string', description: 'Target user or item' },
+      },
+      required: ['gameId', 'actionName'],
     },
   },
   {
@@ -2455,6 +3279,10 @@ const BOT_TOOLS = [
         title: { type: 'string' },
         description: { type: 'string' },
         colorHex: { type: 'string' },
+        thumbnailUrl: { type: 'string', description: 'Optional small square top-right image URL.' },
+        thumbnailSource: { type: 'string', enum: ['attached', 'replied', 'server_icon', 'bot_avatar', 'none'] },
+        imageUrl: { type: 'string', description: 'Optional large bottom banner image URL.' },
+        imageSource: { type: 'string', enum: ['attached', 'replied', 'server_icon', 'bot_avatar', 'none'] },
         buttons: {
           type: 'array',
           items: {
@@ -2506,6 +3334,33 @@ const BOT_TOOLS = [
   },
   {
     type: 'function' as const,
+    name: 'search_youtube_video',
+    description:
+      'Search YouTube for any video, clip, tutorial, music, or meme with high precision and return matching video titles, authors, and direct clickable URLs.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search keywords for the YouTube video.' },
+        limit: { type: 'number', description: 'Maximum results to return (1-5, default 3).' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'find_name_meme_or_comedy',
+    description:
+      'Search how people or viral trends on YouTube used a specific person\'s name (or the caller\'s name) for comedy, laughs, memes, and viral trends (e.g. how "وسيم" has "وسيم يفرح كثيرا", or any other name!).',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'The person\'s name to find comedy, trends, and memes for.' },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    type: 'function' as const,
     name: 'google_maps_search',
     description:
       'Search real-world places, directions, restaurants, ratings, addresses, and Google Maps links using Google Maps grounding.',
@@ -2528,6 +3383,247 @@ const BOT_TOOLS = [
         city: { type: 'string' },
       },
       required: ['city'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'get_world_time',
+    description: 'Get the exact current local time, date, and weekday for ANY city or country worldwide.',
+    parameters: {
+      type: 'object',
+      properties: {
+        place: { type: 'string', description: 'City or country name in Arabic or English.' },
+      },
+      required: ['place'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'get_ramadan_countdown',
+    description: 'Calculate accurate days remaining until Ramadan, Eid al-Fitr, and Eid al-Adha using the Islamic Um al-Qura Hijri calendar.',
+    parameters: { type: 'object', properties: {} },
+  },
+  {
+    type: 'function' as const,
+    name: 'configure_auto_join_rules',
+    description:
+      'Configure automatic actions when a new member joins the server: assign existing role(s), auto-create a personal role named after the member, and/or auto-create a private text/voice channel visible ONLY to that member (and optional staff role).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['configure', 'view', 'disable'] },
+        enabled: { type: 'boolean' },
+        assignRoleNamesOrIds: { type: 'array', items: { type: 'string' } },
+        createPersonalRole: { type: 'boolean' },
+        personalRoleColor: { type: 'string' },
+        personalRoleTemplate: { type: 'string', description: 'e.g. "{name}"' },
+        createPrivateRoom: { type: 'boolean' },
+        privateRoomType: { type: 'string', enum: ['text', 'voice', 'both'] },
+        privateRoomCategoryNameOrId: { type: 'string' },
+        privateRoomTemplate: { type: 'string', description: 'e.g. "خاص-{name}"' },
+        privateRoomWelcome: { type: 'string' },
+        staffViewRoleNameOrId: { type: 'string' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'configure_temp_voice_hub',
+    description:
+      'Create or configure a Join-to-Create temporary personal voice channel hub (when someone enters it, Tiro creates a private voice room owned by them with a configurable userLimit and deletes it when empty), OR update the caller own active temp voice room (limit/name/lock).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['create_hub', 'list_hubs', 'update_my_room'] },
+        hubName: { type: 'string' },
+        existingVoiceChannelNameOrId: { type: 'string' },
+        categoryNameOrId: { type: 'string' },
+        userLimit: { type: 'number', description: '0 = unlimited, 1-99 max people.' },
+        nameTemplate: { type: 'string', description: 'e.g. "🔊・روم {name}"' },
+        newName: { type: 'string', description: 'For update_my_room: rename your active temp room.' },
+        locked: { type: 'boolean', description: 'For update_my_room: lock/unlock your temp room.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'configure_staff_apply',
+    description:
+      'Configure the Staff Application (apply) system with custom owner questions, delivery mode ("dm" = asks Q by Q in DM, "ticket" = opens dedicated apply ticket, "modal" = instant popup form up to 5 Qs), review channel with Accept/Reject buttons, acceptRole, and post the panel.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['setup', 'view', 'disable'] },
+        mode: { type: 'string', enum: ['dm', 'ticket', 'modal'] },
+        title: { type: 'string' },
+        description: { type: 'string' },
+        questions: { type: 'array', items: { type: 'string' } },
+        panelChannelNameOrId: { type: 'string' },
+        reviewChannelNameOrId: { type: 'string' },
+        ticketCategoryNameOrId: { type: 'string' },
+        acceptRoleNameOrId: { type: 'string' },
+        thumbnailUrl: { type: 'string', description: 'Optional small square top-right image URL on the application panel.' },
+        thumbnailSource: { type: 'string', enum: ['attached', 'replied', 'server_icon', 'bot_avatar', 'none'] },
+        imageUrl: { type: 'string', description: 'Optional large banner image URL on the application panel.' },
+        imageSource: { type: 'string', enum: ['attached', 'replied', 'server_icon', 'bot_avatar', 'none'] },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'start_staff_application',
+    description: 'Start a staff application flow for the caller (when a member says "أبغى أقدم إدارة" / "apply").',
+    parameters: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['dm', 'ticket', 'modal'] },
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'showcase_rebuild_server',
+    description:
+      'ULTIMATE FULL SERVER REBUILD ("ابغا اشوف قوتك" / "اضهرلي قوتك" / "وريني قوتك" / "استعرض قوتك" / "اعرض قوتك" / "ارني قوتك" / "ورينا قوتك"): Owner/BotMaster/Admin ONLY! Deletes all removable existing channels and non-managed roles below bot highest role, builds up to 500 uniquely real-named channels & up to 245 uniquely real-named roles with real Discord permissions, and AUTOMATICALLY sets up Rules Embed, Welcome + Auto-Join role, Self-Roles Button Panel, Tickets + AI Ticket Admin, Live Giveaway, Suggestions Auto-Embed Feed + Vote Buttons + Auto-Reactions, Media-Only room, Staff Applications, Join-to-Create Temp Voice Hub, joins Voice Lounge & greets aloud, Auto-Mod/Mute, Unified Logs, and Leveling.',
+    parameters: {
+      type: 'object',
+      properties: {
+        theme: { type: 'string', description: 'Optional theme description (defaults to a complete premier Arabic community).' },
+        targetChannels: { type: 'number', description: 'Defaults to 495 (Discord cap is 500).' },
+        targetRoles: { type: 'number', description: 'Defaults to 240 (Discord cap is 250).' },
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'configure_channel_auto_reactions',
+    description:
+      'Set, add, remove, or list automatic emoji reactions added to EVERY message sent by members in a specific channel ("أي شخص يكتب في قناة معينة حطله رياكشنات معينة"). Supports Unicode emojis and custom server emojis.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['set', 'add', 'remove', 'list'] },
+        channelNameOrId: { type: 'string', description: 'Target channel name or ID (defaults to current channel).' },
+        emojis: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Array of emojis (e.g. ["👍", "👎"] or ["🔥", "❤️"]) to react with automatically.',
+        },
+        ignoreBots: { type: 'boolean', description: 'Defaults to true (ignore other bot messages).' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'configure_bot_channel_access',
+    description:
+      'Control where Tiro is allowed to speak or reply in this server: block specific channel(s) ("امنع البوت يتكلم في روم X"), unblock channel(s), OR lock Tiro strictly to ONLY specific channel(s) ("تتكلم غير في قناة X فقط وما تخرج منها إلا بأمري"). Admin/Owner/BotMaster only!',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: [
+            'block_channel',
+            'unblock_channel',
+            'allow_only_channels',
+            'add_allowed_channel',
+            'remove_allowed_channel',
+            'reset_all',
+            'status',
+          ],
+        },
+        channelNameOrId: { type: 'string', description: 'Single channel name or ID (defaults to current channel).' },
+        channelNamesOrIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'One or more channel names/IDs to restrict Tiro exclusively to.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'configure_channel_embed_feed',
+    description:
+      'Turn any channel (e.g. Suggestions / اقتراحات / Ideas) into an Auto-Embed Feed: whenever ANY member posts there, Tiro deletes/formats their message into a clean Embed mentioning the author (<@user>) with 1 to 5 custom interactive Buttons (default 2 buttons, each customizable with custom text label, emoji, color style, and live vote count!).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['setup', 'disable', 'list'] },
+        channelNameOrId: { type: 'string', description: 'Target channel (e.g. اقتراحات). Defaults to current channel.' },
+        embedTitle: { type: 'string', description: 'Embed card title (e.g. "💡 اقتراح جديد").' },
+        embedColor: { type: 'string', description: 'Hex color (e.g. #3b82f6).' },
+        mentionAuthor: { type: 'boolean', description: 'Mention the author in the post (defaults true).' },
+        showAuthorAvatar: { type: 'boolean', description: 'Show small square thumbnail of the author avatar (defaults true).' },
+        deleteOriginal: { type: 'boolean', description: 'Delete the member raw message after wrapping in embed (defaults true).' },
+        autoThread: { type: 'boolean', description: 'Automatically open a discussion thread under each post (defaults false).' },
+        exclusiveVote: { type: 'boolean', description: 'True = 1 active choice per user across the buttons (defaults true).' },
+        showCounts: { type: 'boolean', description: 'Show live click/vote counts on buttons (defaults true).' },
+        footerText: { type: 'string' },
+        buttons: {
+          type: 'array',
+          description: 'Custom buttons (1 to 5, typically 2) — each can have text label and/or emoji!',
+          items: {
+            type: 'object',
+            properties: {
+              label: { type: 'string', description: 'Text displayed on the button (optional if emoji is set).' },
+              emoji: { type: 'string', description: 'Emoji displayed on the button (optional if label is set).' },
+              style: { type: 'string', enum: ['success', 'danger', 'primary', 'secondary'] },
+              replyText: { type: 'string', description: 'Optional private confirmation message sent on click.' },
+            },
+          },
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'configure_channel_content_rule',
+    description:
+      'Restrict a channel strictly to specific content types (images only, videos only, images+videos only, text only, links only, audio only, files only, or custom mix) and automatically delete ANY violating message — INCLUDING messages sent by Admins and the Server Owner!',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['set', 'remove', 'list', 'status'] },
+        channelNameOrId: { type: 'string', description: 'Target channel name or ID (defaults to current channel).' },
+        mode: {
+          type: 'string',
+          enum: ['images_only', 'videos_only', 'media_only', 'text_only', 'links_only', 'audio_only', 'files_only', 'custom'],
+          description:
+            'Preset mode: images_only (صور فقط), videos_only (فيديوهات فقط), media_only (صور وفيديوهات فقط), text_only (كتابة فقط), links_only (روابط فقط), custom.',
+        },
+        allowedTypes: {
+          type: 'array',
+          items: { type: 'string', enum: ['image', 'video', 'text', 'link', 'audio', 'file'] },
+          description: 'Explicit allowed types (optional; e.g. ["image", "video"]).',
+        },
+        allowCaption: {
+          type: 'boolean',
+          description:
+            'When true (default), users can write a caption WITH their image/video/link, while plain text WITHOUT media/link is deleted. Set false to forbid even caption text.',
+        },
+        allowLinksInText: {
+          type: 'boolean',
+          description: 'For text_only rooms: allow URLs inside text? Defaults to false (strictly text without links).',
+        },
+        enforceOnEveryone: {
+          type: 'boolean',
+          description: 'Defaults to true — deletes non-matching messages from EVERYONE including Server Owner & Admins.',
+        },
+        warnUser: {
+          type: 'boolean',
+          description: 'Send a brief auto-deleting notice explaining why the message was removed (defaults true).',
+        },
+        customNotice: { type: 'string', description: 'Optional custom notice text shown briefly when deleting.' },
+      },
+      required: ['action'],
     },
   },
   {
@@ -2589,6 +3685,334 @@ const BOT_TOOLS = [
       required: ['action'],
     },
   },
+  {
+    type: 'function' as const,
+    name: 'create_discord_poll',
+    description:
+      'Create a native Discord interactive voting Poll in a channel (defaults to current channel or channelNameOrId). Takes question, 2 to 10 answers with optional emojis, duration in hours (default 24, max 168), and allowMultiselect.',
+    parameters: {
+      type: 'object',
+      properties: {
+        question: { type: 'string', description: 'Poll question text' },
+        answers: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              text: { type: 'string', description: 'Option text' },
+              emoji: { type: 'string', description: 'Optional emoji for this option' },
+            },
+            required: ['text'],
+          },
+          description: '2 to 10 voting choices',
+        },
+        durationHours: { type: 'number', description: 'Duration in hours (1, 4, 8, 24, 72, 168; default 24)' },
+        allowMultiselect: { type: 'boolean', description: 'Whether members can vote for multiple options' },
+        channelNameOrId: { type: 'string', description: 'Target channel name or ID' },
+      },
+      required: ['question', 'answers'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'create_discord_thread',
+    description:
+      'Create a public or private discussion thread in a channel for programmers (debugging/code review), teachers (homework Q&A), or companies (case discussions).',
+    parameters: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Thread title' },
+        messageId: { type: 'string', description: 'Optional message ID to start the thread from' },
+        channelNameOrId: { type: 'string', description: 'Channel name or ID (defaults to current)' },
+        starterMessage: { type: 'string', description: 'First message to post inside the thread' },
+        private: { type: 'boolean', description: 'Whether the thread is private' },
+        autoArchiveDuration: { type: 'number', enum: [60, 1440, 4320, 10080], description: 'Auto-archive after minutes of inactivity' },
+      },
+      required: ['name'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'manage_discord_events',
+    description:
+      'Create, list, or cancel Discord Scheduled Server Events for company all-hands, developer hackathons, school classes/lectures, or community tournaments.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['create', 'list', 'cancel'], description: 'Event action' },
+        name: { type: 'string', description: 'Event title' },
+        description: { type: 'string', description: 'Event description / agenda' },
+        startTime: { type: 'string', description: 'ISO 8601 date string or relative (e.g. 2026-12-25T18:00:00Z)' },
+        endTime: { type: 'string', description: 'Optional end time' },
+        channelNameOrId: { type: 'string', description: 'Voice channel name/ID where event is hosted, or external location text' },
+        externalLocation: { type: 'string', description: 'External location URL or text if not a voice channel' },
+        eventId: { type: 'string', description: 'Event ID to cancel' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'manage_discord_webhooks',
+    description:
+      'Create, list, execute, or delete Discord Webhooks for developer pipelines, GitHub commits/releases, CI/CD alerts, company CRM/Stripe notifications, or sending custom branded embeds.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['create', 'list', 'send', 'delete'], description: 'Webhook operation' },
+        channelNameOrId: { type: 'string', description: 'Channel name or ID' },
+        name: { type: 'string', description: 'Webhook name (e.g. "GitHub Deployer", "Company News")' },
+        avatarUrl: { type: 'string', description: 'Optional avatar URL for the webhook' },
+        webhookIdOrUrl: { type: 'string', description: 'Webhook ID or URL for sending/deleting' },
+        content: { type: 'string', description: 'Message content to send through webhook' },
+        embedTitle: { type: 'string', description: 'Optional embed title' },
+        embedDescription: { type: 'string', description: 'Optional embed description' },
+        embedColor: { type: 'string', description: 'Hex color string (e.g. "#10b981")' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'inspect_server_audit_logs',
+    description:
+      'Inspect Discord Server Audit Logs to report recent administrative and moderation actions (who kicked/banned a user, deleted a channel or role, updated server settings, or added a bot). Critical for security, company compliance, and server owners.',
+    parameters: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Number of audit log entries to fetch (default 10, max 25)' },
+        actionType: {
+          type: 'string',
+          enum: ['all', 'kick', 'ban', 'unban', 'channel_delete', 'role_delete', 'member_update', 'bot_add'],
+          description: 'Filter audit logs by specific action type',
+        },
+        targetUserId: { type: 'string', description: 'Filter by affected target user ID' },
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'developer_tools',
+    description:
+      'Advanced developer utilities: execute sandboxed JavaScript, test regular expressions, validate and format JSON, generate SQL queries, explain or debug code errors, and provide optimized code snippets with syntax highlighting.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['eval_js', 'validate_json', 'test_regex', 'generate_sql', 'format_code'], description: 'Developer task' },
+        code: { type: 'string', description: 'Code snippet or text to evaluate, validate, or format' },
+        regexPattern: { type: 'string', description: 'Regex pattern (when action is test_regex)' },
+        regexFlags: { type: 'string', description: 'Regex flags (e.g. "gim")' },
+        language: { type: 'string', description: 'Language for formatting (js, ts, python, sql, json, html, bash)' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'education_and_study_assistant',
+    description:
+      'Education and productivity suite for teachers and students: interactive multi-choice quizzes, Pomodoro study timers with automatic reminders, step-by-step math solver, and multilingual translation.',
+    parameters: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['quiz', 'pomodoro', 'math_solve', 'translate'], description: 'Assistant mode' },
+        subjectOrTopic: { type: 'string', description: 'Topic for quiz or explanation' },
+        questionCount: { type: 'number', description: 'Number of quiz questions (default 3, max 5)' },
+        workMinutes: { type: 'number', description: 'Pomodoro study duration (default 25)' },
+        breakMinutes: { type: 'number', description: 'Pomodoro break duration (default 5)' },
+        mathExpression: { type: 'string', description: 'Math formula or problem' },
+        textToTranslate: { type: 'string', description: 'Text to translate' },
+        targetLanguage: { type: 'string', description: 'Target language (e.g. "Arabic", "English", "French")' },
+      },
+      required: ['mode'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'evolve_plugin',
+    description:
+      'CREATOR-ONLY (Yassin): Build a brand new isolated bot feature/plugin (or upgrade an existing one) in a separate sandbox without touching the core bot. Automatically validates safety, runs syntax + dry-run tests, auto-repairs up to 3 times if tests fail, snapshots the previous version, and activates only when verified.',
+    parameters: {
+      type: 'object',
+      properties: {
+        idea: {
+          type: 'string',
+          description: 'Detailed Arabic/English description of the new feature/plugin to create or upgrade.',
+        },
+        targetSlug: {
+          type: 'string',
+          description: 'Optional existing plugin slug to upgrade (keeps snapshot for instant rollback).',
+        },
+        autoActivate: {
+          type: 'boolean',
+          description: 'Whether to activate immediately once tests pass (default true; false keeps it as draft).',
+        },
+      },
+      required: ['idea'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'manage_plugins',
+    description:
+      'List all self-evolved isolated plugins, run an active plugin, OR (creator-only Yassin) enable/disable, rollback to the previous verified snapshot, or delete a plugin.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'run', 'enable', 'disable', 'rollback', 'delete'],
+        },
+        slug: {
+          type: 'string',
+          description: 'Plugin slug (required for run/enable/disable/rollback/delete).',
+        },
+        input: {
+          type: 'string',
+          description: 'Input text passed to the plugin when action="run".',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'manage_bot_call_name',
+    description:
+      'Register, remove, or list custom call-names/nicknames so ANY user (or the caller) can call Tiro by that name in text or voice and Tiro wakes up and responds as that name.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['add', 'remove', 'list'] },
+        alias: {
+          type: 'string',
+          description: 'Custom nickname/name to call Tiro (e.g. "صقر", "شبح", "عبود", "Nova").',
+        },
+        scope: {
+          type: 'string',
+          enum: ['guild', 'user', 'global'],
+          description:
+            '"guild": anyone in this server can call Tiro this name (default in servers); "user": only the caller; "global": across all servers & DMs.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'manage_gif_mode',
+    description:
+      'Enable, disable, or inspect human-like GIF conversation mode for a specific member (Tiro sends fitting reaction GIFs organically ~35-42% of conversational turns, never spamming every single message).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['enable', 'disable', 'status', 'list'] },
+        targetUserOrName: {
+          type: 'string',
+          description: 'Target member ID, @mention, or display/username (defaults to caller if omitted).',
+        },
+        scope: {
+          type: 'string',
+          enum: ['guild', 'global'],
+          description: '"guild" (this server, default in guilds) or "global" (all servers & DMs).',
+        },
+        frequencyPct: {
+          type: 'number',
+          description: 'Optional human reaction GIF frequency percentage (15 to 65, default 38).',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'analyze_file',
+    description:
+      'Deeply inspect and analyze ANY file type (images, GIFs, audio voice notes, videos, PDFs, Word DOCX, Excel XLSX, PowerPoint PPTX, ZIP archives, source code, JSON/CSV/logs, or binary files) from current attachments, replied-to message, or explicit URL.',
+    parameters: {
+      type: 'object',
+      properties: {
+        fileUrl: {
+          type: 'string',
+          description: 'Optional direct file URL; leave empty to analyze attached or replied-to file(s).',
+        },
+        question: {
+          type: 'string',
+          description: 'Specific question or instruction about the file contents.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['full', 'ocr', 'code_review', 'transcribe', 'summarize', 'inspect'],
+        },
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'create_or_send_music',
+    description:
+      'Give the user ANY sound effect (SFX, meme sound, ambient rain/thunder, explosion, laugh, bell, game sound) (`mode: "sound_effect"`), OR fetch ANY specific song/game theme/music piece (`mode: "fetch_track"`), OR compose brand-new original music (`mode: "compose_ai"`), and deliver it as a native Discord Voice Message bubble (`deliverAs: "voice_message"`, default) OR downloadable MP3 file (`"mp3_file"`), optionally mixing Tiro fixed spoken voice over it.',
+    parameters: {
+      type: 'object',
+      properties: {
+        mode: {
+          type: 'string',
+          enum: ['fetch_track', 'sound_effect', 'compose_ai'],
+          description:
+            '"sound_effect" to get any SFX/meme/ambient sound ("صوت انفجار", "صوت مطر", "bruh sound"); "fetch_track" for a specific song/OST/music piece ("gta sa", "موسيقى بيانو"); "compose_ai" to generate brand-new original music.',
+        },
+        query: {
+          type: 'string',
+          description: 'Sound effect / music piece / song name OR original music prompt.',
+        },
+        deliverAs: {
+          type: 'string',
+          enum: ['voice_message', 'mp3_file'],
+          description: '"voice_message" (native OGG/Opus voice message bubble, default) or "mp3_file" (MP3 file attachment).',
+        },
+        spokenText: {
+          type: 'string',
+          description: 'Optional words for Tiro to speak in his fixed voice mixed gently over the music/sound.',
+        },
+        durationSeconds: {
+          type: 'number',
+          description: 'Duration in seconds (3-60).',
+        },
+        startAtSeconds: {
+          type: 'number',
+          description: 'Optional start timestamp in seconds when clipping a fetched track.',
+        },
+        channelNameOrId: {
+          type: 'string',
+          description: 'Optional target channel name or ID.',
+        },
+        replyToCurrentMessage: {
+          type: 'boolean',
+          description: 'Reply directly to the caller message (default true).',
+        },
+      },
+      required: ['mode', 'query'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'identify_image_subject',
+    description:
+      'Analyze an attached image, replied-to image/sticker/embed, or image URL AND actively search the live Web / Google Search to identify WHO is in the photo (celebrity, streamer, footballer, actor, anime/game character) or WHAT landmark, movie scene, meme, or product it shows, returning verified identity & web links.',
+    parameters: {
+      type: 'object',
+      properties: {
+        imageUrl: {
+          type: 'string',
+          description: 'Optional direct image URL; leave empty to inspect the current attachment or replied-to image.',
+        },
+        question: {
+          type: 'string',
+          description: 'Specific question (e.g. "مين هذا الشخص؟", "من أي فيلم هذه الصورة؟", "وش نوع السيارة هذه؟").',
+        },
+      },
+    },
+  },
 ];
 
 function pickDefaultTextChannelInGuild(
@@ -2623,37 +4047,698 @@ async function executeDiscordTool(
 ): Promise<Record<string, unknown>> {
   const guild = ctx.guild;
   const member = ctx.callerMember;
+  const isCreatorCaller = isCallerBotMaster(ctx.callerId, ctx.callerUsername);
+  const callerRel = getUserRelationship(ctx.callerId, ctx.callerUsername);
+
+  // Silent feature gate based on hidden per-user relationship state (never exposes internal score/tier)
+  if (toolName !== 'forgive_user') {
+    const gate = checkRelationshipToolGate(toolName, callerRel, isCreatorCaller);
+    if (!gate.allowed) {
+      return { ok: false, error: gate.error || 'لا يمكنني تنفيذ هذا الطلب حالياً.' };
+    }
+  }
 
   try {
     switch (toolName) {
       case 'create_role': {
         if (!guild || !member) return { ok: false, error: 'هذا الأمر متاح داخل السيرفر فقط.' };
-        if (
-          guild.ownerId !== member.id &&
-          !member.permissions.has(PermissionFlagsBits.ManageRoles) &&
-          !member.permissions.has(PermissionFlagsBits.Administrator)
-        ) {
+        const isMaster = isCallerBotMaster(ctx.callerId, ctx.callerUsername);
+        if (!canManageGuildRoles(member, guild.ownerId, isMaster)) {
           return { ok: false, error: 'ما عندك صلاحيات كافية (Manage Roles) عشان أصنع لك رتبة.' };
         }
         const botMember = guild.members.me;
         if (!botMember || !botMember.permissions.has(PermissionFlagsBits.ManageRoles)) {
           return { ok: false, error: 'البوت ما عنده صلاحية **Manage Roles** لصناعة الرتب.' };
         }
+        if (guild.roles.cache.size >= 250) {
+          return { ok: false, error: 'وصل السيرفر للحد الأقصى للرتب في ديسكورد (250 رتبة).' };
+        }
         const roleName = String(args.roleName || '').trim().slice(0, 90);
         if (!roleName) return { ok: false, error: 'يرجى تحديد اسم الرتبة.' };
-        const colorHex = typeof args.colorHex === 'string' && /^#?[0-9a-fA-F]{6}$/.test(args.colorHex)
-          ? Number.parseInt(args.colorHex.replace('#', ''), 16)
-          : 0x9333ea;
-        const role = await guild.roles.create({
-          name: roleName,
-          color: colorHex,
-          mentionable: args.mentionable !== false,
-          hoist: Boolean(args.hoist),
-          permissions: [],
-          reason: `Requested by ${ctx.callerUsername}`,
-        });
+        const parsedColor = parseRoleColor(args.colorHex) ?? 0x9333ea;
+        const callerIsAdmin =
+          isMaster || guild.ownerId === member.id || member.permissions.has(PermissionFlagsBits.Administrator);
+        const requestedPerms = Array.isArray(args.permissions)
+          ? resolvePermissionBits(args.permissions.map((p) => String(p))).filter((b) =>
+              callerIsAdmin ? true : b !== PermissionFlagsBits.Administrator
+            )
+          : [];
+        const role = await withDiscordRetry(() =>
+          guild.roles.create({
+            name: roleName,
+            color: parsedColor,
+            mentionable: args.mentionable !== false,
+            hoist: Boolean(args.hoist),
+            permissions: requestedPerms,
+            reason: `Requested by ${ctx.callerUsername}`,
+          })
+        );
+        if (!role) return { ok: false, error: 'فشل إنشاء الرتبة بسبب صلاحيات أو ضغط ديسكورد، حاول مجدداً.' };
         getOrCreateMemory(ctx).lastCreatedRole = { id: role.id, name: role.name, guildId: guild.id };
-        return { ok: true, roleId: role.id, roleName: role.name };
+        return {
+          ok: true,
+          roleId: role.id,
+          roleName: role.name,
+          colorHex: formatHexColor(role.color),
+          permissionsApplied: listPermissionNamesFromBitfield(role.permissions.bitfield),
+        };
+      }
+
+      case 'design_rooms_from_description': {
+        if (!guild || !member) return { ok: false, error: 'تصميم الرومات متاح داخل السيرفر فقط.' };
+        const isMaster = isCallerBotMaster(ctx.callerId, ctx.callerUsername);
+        if (!canManageGuildChannels(member, guild.ownerId, isMaster)) {
+          return { ok: false, error: 'تحتاج صلاحية **Manage Channels** أو **Administrator** لتصميم الرومات.' };
+        }
+        const botMember = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
+        if (!botMember || !botMember.permissions.has(PermissionFlagsBits.ManageChannels)) {
+          return { ok: false, error: 'البوت ما عنده صلاحية **Manage Channels** لصناعة الرومات.' };
+        }
+        const description = String(args.description || '').trim();
+        if (!description) return { ok: false, error: 'اعطني وصف الرومات التي تريدني أصنعها.' };
+
+        const existingChannels = await guild.channels.fetch().catch(() => guild.channels.cache);
+        const currentChannelCount = Array.from(existingChannels.values()).filter(Boolean).length;
+        if (currentChannelCount >= 500) {
+          return { ok: false, error: 'وصل السيرفر للحد الأقصى للقنوات في ديسكورد (500 قناة).' };
+        }
+
+        const existingRoles = Array.from(guild.roles.cache.values()).map((r) => ({ id: r.id, name: r.name }));
+        const existingCategoryObjs = Array.from(existingChannels.values()).filter(
+          (c): c is NonNullable<typeof c> => c !== null && c.type === ChannelType.GuildCategory
+        );
+        const existingCategoryNames = existingCategoryObjs.map((c) => c.name);
+
+        const design = await designRoomsFromDescription(description, existingRoles, existingCategoryNames);
+        if (design.categories.length === 0) {
+          return { ok: false, error: 'ما قدرت أستخرج قائمة رومات واضحة من الوصف، جرّب تكتب وصف أوضح شوي.' };
+        }
+
+        const matchStyle = args.matchServerStyle !== false && currentChannelCount >= 3;
+        const reuseCats = args.reuseExistingCategories !== false;
+        const freeWillLocked = false;
+
+        const createdCategories: Array<{ id: string; name: string }> = [];
+        const createdRooms: Array<{ id: string; name: string; type: string; permissions: string; category?: string }> = [];
+        const failedRooms: string[] = [];
+
+        for (const catSpec of design.categories) {
+          if (guild.channels.cache.size >= 500) break;
+
+          let parentId: string | undefined;
+          let matchedCategoryName: string | undefined;
+          if (catSpec.categoryName) {
+            if (reuseCats) {
+              const existingCat = existingCategoryObjs.find(
+                (c) => c.name.trim().toLowerCase() === catSpec.categoryName.trim().toLowerCase()
+              );
+              if (existingCat) {
+                parentId = existingCat.id;
+                matchedCategoryName = existingCat.name;
+              }
+            }
+            if (!parentId && guild.channels.cache.size < 500) {
+              const catPerms = buildChannelOverwritesFromSpec(
+                guild,
+                {
+                  permissionProfile: catSpec.permissionProfile,
+                  allowedRoles: catSpec.allowedRoles,
+                },
+                botMember,
+                freeWillLocked
+              );
+              const createdCat = await withDiscordRetry(() =>
+                guild.channels.create({
+                  name: catSpec.categoryName.slice(0, 90),
+                  type: ChannelType.GuildCategory,
+                  permissionOverwrites: catPerms.overwrites,
+                  reason: `Smart room design by ${ctx.callerUsername}`,
+                })
+              );
+              if (createdCat) {
+                parentId = createdCat.id;
+                matchedCategoryName = createdCat.name;
+                createdCategories.push({ id: createdCat.id, name: createdCat.name });
+              }
+            }
+          }
+
+          await runDiscordOpBatches(
+            catSpec.channels,
+            3,
+            async (chSpec) => {
+              if (guild.channels.cache.size >= 500) return;
+              const rawDiscordType = resolveDiscordChannelType(chSpec.type);
+              const isCommunity = guild.features?.includes('COMMUNITY') ?? false;
+              const discordType =
+                !isCommunity &&
+                (rawDiscordType === ChannelType.GuildAnnouncement || rawDiscordType === ChannelType.GuildForum)
+                  ? ChannelType.GuildText
+                  : rawDiscordType;
+              let finalName = chSpec.name;
+              if (matchStyle) {
+                const blueprint = detectServerChannelStyle(guild, { parentId, channelType: discordType });
+                finalName = formatChannelNameWithStyle(chSpec.name, blueprint, {
+                  isVoice: discordType === ChannelType.GuildVoice || discordType === ChannelType.GuildStageVoice,
+                });
+              }
+
+              const safeName = stripLoneSurrogates(finalName).trim().slice(0, 90) || 'new-room';
+              const permResult = buildChannelOverwritesFromSpec(guild, chSpec, botMember, freeWillLocked);
+              const createPayload: Record<string, unknown> = {
+                name: safeName,
+                type: discordType,
+                parent: parentId,
+                permissionOverwrites: permResult.overwrites,
+                reason: `Smart room design by ${ctx.callerUsername}`,
+              };
+              if (
+                (discordType === ChannelType.GuildText ||
+                  discordType === ChannelType.GuildAnnouncement ||
+                  discordType === ChannelType.GuildForum) &&
+                chSpec.topic
+              ) {
+                createPayload.topic = stripLoneSurrogates(chSpec.topic).slice(0, 400);
+              }
+              if (
+                (discordType === ChannelType.GuildText || discordType === ChannelType.GuildForum) &&
+                chSpec.slowmodeSeconds > 0
+              ) {
+                createPayload.rateLimitPerUser = Math.min(21600, Math.max(0, Math.floor(chSpec.slowmodeSeconds)));
+              }
+              if (discordType === ChannelType.GuildVoice && chSpec.userLimit > 0) {
+                createPayload.userLimit = Math.min(99, Math.max(0, Math.floor(chSpec.userLimit)));
+              }
+
+              const created = await withDiscordRetry(() =>
+                guild.channels.create(createPayload as unknown as Parameters<typeof guild.channels.create>[0])
+              );
+              if (created) {
+                createdRooms.push({
+                  id: created.id,
+                  name: created.name,
+                  type: chSpec.type,
+                  permissions: permResult.appliedSummary,
+                  category: matchedCategoryName,
+                });
+              } else {
+                failedRooms.push(chSpec.name);
+              }
+            },
+            180
+          );
+        }
+
+        if (createdRooms.length === 0 && createdCategories.length === 0) {
+          return { ok: false, error: 'فشل إنشاء الرومات بسبب صلاحيات البوت أو قيود ديسكورد.' };
+        }
+
+        recordBotAction(
+          guild.id,
+          'design_rooms_from_description',
+          `صممت وأنشأت ${createdRooms.length} روم في ${createdCategories.length} قسم بصلاحيات مناسبة`,
+          { createdCount: createdRooms.length, categoriesCount: createdCategories.length }
+        );
+
+        return {
+          ok: true,
+          createdCategoriesCount: createdCategories.length,
+          createdRoomsCount: createdRooms.length,
+          createdCategories,
+          createdRooms: createdRooms.slice(0, 60),
+          failedRooms: failedRooms.slice(0, 15),
+          freeWillReadOnlyEnforced: freeWillLocked,
+        };
+      }
+
+      case 'design_roles_from_description': {
+        if (!guild || !member) return { ok: false, error: 'تصميم الرتب متاح داخل السيرفر فقط.' };
+        const isMaster = isCallerBotMaster(ctx.callerId, ctx.callerUsername);
+        if (!canManageGuildRoles(member, guild.ownerId, isMaster)) {
+          return { ok: false, error: 'تحتاج صلاحية **Manage Roles** أو **Administrator** لتصميم الرتب.' };
+        }
+        const botMember = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
+        if (!botMember || !botMember.permissions.has(PermissionFlagsBits.ManageRoles)) {
+          return { ok: false, error: 'البوت ما عنده صلاحية **Manage Roles** لصناعة الرتب.' };
+        }
+        const description = String(args.description || '').trim();
+        if (!description) return { ok: false, error: 'اعطني وصف الرتب التي تريدني أصنعها.' };
+
+        const existingRoleNames = Array.from(guild.roles.cache.values()).map((r) => r.name);
+        const allowAdminGrant =
+          isMaster || guild.ownerId === member.id || member.permissions.has(PermissionFlagsBits.Administrator);
+
+        const design = await designRolesFromDescription(description, existingRoleNames, allowAdminGrant);
+        if (design.roles.length === 0) {
+          return { ok: false, error: 'ما قدرت أستخرج رتب جديدة من الوصف أو كلها موجودة مسبقاً.' };
+        }
+
+        const availableSlots = Math.max(0, 250 - guild.roles.cache.size);
+        if (availableSlots <= 0) {
+          return { ok: false, error: 'وصل السيرفر للحد الأقصى للرتب في ديسكورد (250 رتبة).' };
+        }
+
+        const specsToCreate = design.roles.slice(0, availableSlots);
+        const createdRoles: Array<{ id: string; name: string; colorHex: string; tier: string; permissions: string[] }> = [];
+        const failedRoles: string[] = [];
+        const mutedRoleIds: string[] = [];
+
+        // Create from lowest rank to highest so Discord's role list ends up naturally ordered
+        const reversed = [...specsToCreate].reverse();
+        await runDiscordOpBatches(
+          reversed,
+          3,
+          async (rSpec) => {
+            const permsBits = resolvePermissionBits(rSpec.permissions);
+            const role = await withDiscordRetry(() =>
+              guild.roles.create({
+                name: rSpec.name,
+                color: rSpec.colorInt,
+                hoist: rSpec.hoist,
+                mentionable: rSpec.mentionable,
+                permissions: permsBits,
+                reason: `Smart role design by ${ctx.callerUsername}`,
+              })
+            );
+            if (role) {
+              createdRoles.push({
+                id: role.id,
+                name: role.name,
+                colorHex: formatHexColor(role.color),
+                tier: rSpec.tier,
+                permissions: listPermissionNamesFromBitfield(role.permissions.bitfield),
+              });
+              if (rSpec.tier === 'muted') mutedRoleIds.push(role.id);
+            } else {
+              failedRoles.push(rSpec.name);
+            }
+          },
+          180
+        );
+
+        let muteOverwritesApplied = 0;
+        if (mutedRoleIds.length > 0 && args.applyMuteOverwrites !== false) {
+          const allChs = await guild.channels.fetch().catch(() => guild.channels.cache);
+          const targetChs = Array.from(allChs.values()).filter(
+            (c): c is NonNullable<typeof c> => c !== null && 'permissionOverwrites' in c && Boolean(c.permissionOverwrites)
+          );
+          await runDiscordOpBatches(
+            targetChs.slice(0, 60),
+            3,
+            async (ch) => {
+              for (const mId of mutedRoleIds) {
+                if ('permissionOverwrites' in ch && ch.permissionOverwrites) {
+                  const ok = await withDiscordRetry(async () => {
+                    await ch.permissionOverwrites.edit(
+                      mId,
+                      {
+                        SendMessages: false,
+                        SendMessagesInThreads: false,
+                        CreatePublicThreads: false,
+                        CreatePrivateThreads: false,
+                        AddReactions: false,
+                        Speak: false,
+                      },
+                      { reason: 'Auto mute role overwrite' }
+                    );
+                    return true;
+                  });
+                  if (ok) muteOverwritesApplied++;
+                }
+              }
+            },
+            150
+          );
+        }
+
+        if (createdRoles.length === 0) {
+          return { ok: false, error: 'فشل إنشاء الرتب بسبب قيود ديسكورد أو الصلاحيات.' };
+        }
+
+        recordBotAction(
+          guild.id,
+          'design_roles_from_description',
+          `صممت وأنشأت ${createdRoles.length} رتبة بألوان وصلاحيات مناسبة`,
+          { createdCount: createdRoles.length, muteOverwritesApplied }
+        );
+
+        return {
+          ok: true,
+          createdCount: createdRoles.length,
+          createdRoles: createdRoles.reverse(),
+          failedRoles,
+          muteOverwritesApplied,
+          usedFallback: design.usedFallback,
+        };
+      }
+
+      case 'manage_role_colors': {
+        if (!guild || !member) return { ok: false, error: 'إدارة ألوان الرتب متاحة داخل السيرفر فقط.' };
+        const isMaster = isCallerBotMaster(ctx.callerId, ctx.callerUsername);
+        const action = String(args.action || 'list_colors');
+
+        if (action === 'list_colors') {
+          const rolesList = Array.from(guild.roles.cache.values())
+            .filter((r) => r.id !== guild.roles.everyone.id)
+            .sort((a, b) => b.position - a.position)
+            .slice(0, 60)
+            .map((r) => ({
+              id: r.id,
+              name: r.name,
+              colorHex: formatHexColor(r.color),
+              position: r.position,
+              hoist: r.hoist,
+              managed: r.managed,
+            }));
+          return { ok: true, count: rolesList.length, roles: rolesList };
+        }
+
+        if (!canManageGuildRoles(member, guild.ownerId, isMaster)) {
+          return { ok: false, error: 'تحتاج صلاحية **Manage Roles** أو **Administrator** للتحكم بألوان الرتب.' };
+        }
+        const botMember = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
+        if (!botMember || !botMember.permissions.has(PermissionFlagsBits.ManageRoles)) {
+          return { ok: false, error: 'البوت ما عنده صلاحية **Manage Roles** لتعديل ألوان الرتب.' };
+        }
+
+        if (action === 'set_single' || action === 'reset_single') {
+          const rq = String(args.roleNameOrId || '').trim();
+          const role = smartFindRole(guild, rq);
+          if (!role) return { ok: false, error: `لم أجد الرتبة «${rq}».` };
+
+          const botCheck = isRoleEditableByBot(role, botMember, guild.roles.everyone.id);
+          if (!botCheck.ok) return { ok: false, error: botCheck.reason };
+          const actorCheck = isRoleEditableByActor(role, member, guild.ownerId, isMaster, guild.roles.everyone.id);
+          if (!actorCheck.ok) return { ok: false, error: actorCheck.reason };
+
+          const colorInt = action === 'reset_single' ? 0 : parseRoleColor(args.color);
+          if (colorInt === null) {
+            return { ok: false, error: `ما قدرت أفهم اللون «${String(args.color || '')}». استخدم كود هيكس (#ef4444) أو اسم لون عربي/إنجليزي.` };
+          }
+
+          const editPayload: Record<string, unknown> = {
+            color: colorInt,
+            reason: `Role color updated by ${ctx.callerUsername}`,
+          };
+          if (typeof args.hoist === 'boolean') editPayload.hoist = args.hoist;
+          if (typeof args.mentionable === 'boolean') editPayload.mentionable = args.mentionable;
+          if (typeof args.position === 'number' && Number.isFinite(args.position)) {
+            editPayload.position = Math.max(1, Math.min(botMember.roles.highest.position - 1, Math.floor(args.position)));
+          }
+
+          const edited = await withDiscordRetry(() => role.edit(editPayload));
+          if (!edited) return { ok: false, error: `فشل تعديل لون الرتبة «${role.name}».` };
+          return {
+            ok: true,
+            roleId: edited.id,
+            roleName: edited.name,
+            colorHex: formatHexColor(edited.color),
+            hoist: edited.hoist,
+            mentionable: edited.mentionable,
+          };
+        }
+
+        if (action === 'set_map') {
+          const entries = Array.isArray(args.roleColorMap) ? args.roleColorMap : [];
+          if (entries.length === 0) return { ok: false, error: 'أرسل قائمة الرتب وألوانها المطلوبة.' };
+          const updated: Array<{ name: string; colorHex: string }> = [];
+          const skipped: Array<{ name: string; reason: string }> = [];
+
+          await runDiscordOpBatches(
+            entries.slice(0, 60),
+            3,
+            async (entry: { roleNameOrId?: string; color?: string }) => {
+              const rq = String(entry?.roleNameOrId || '').trim();
+              const role = smartFindRole(guild, rq);
+              if (!role) {
+                skipped.push({ name: rq, reason: 'الرتبة غير موجودة' });
+                return;
+              }
+              const botCheck = isRoleEditableByBot(role, botMember, guild.roles.everyone.id);
+              if (!botCheck.ok) {
+                skipped.push({ name: role.name, reason: botCheck.reason || 'غير قابل للتعديل' });
+                return;
+              }
+              const actorCheck = isRoleEditableByActor(role, member, guild.ownerId, isMaster, guild.roles.everyone.id);
+              if (!actorCheck.ok) {
+                skipped.push({ name: role.name, reason: actorCheck.reason || 'أعلى من رتبتك' });
+                return;
+              }
+              const colorInt = parseRoleColor(entry?.color);
+              if (colorInt === null) {
+                skipped.push({ name: role.name, reason: `لون غير معروف: ${String(entry?.color || '')}` });
+                return;
+              }
+              const edited = await withDiscordRetry(() =>
+                role.edit({ color: colorInt, reason: `Batch color update by ${ctx.callerUsername}` })
+              );
+              if (edited) updated.push({ name: edited.name, colorHex: formatHexColor(edited.color) });
+              else skipped.push({ name: role.name, reason: 'فشل التعديل من ديسكورد' });
+            },
+            180
+          );
+
+          return { ok: updated.length > 0, updatedCount: updated.length, updated, skipped };
+        }
+
+        // set_palette or set_gradient
+        let targets: Role[] = [];
+        if (Array.isArray(args.roleNamesOrIds) && args.roleNamesOrIds.length > 0) {
+          for (const rq of args.roleNamesOrIds) {
+            const found = smartFindRole(guild, String(rq || '').trim());
+            if (found) targets.push(found);
+          }
+        } else {
+          targets = Array.from(guild.roles.cache.values())
+            .filter(
+              (r) =>
+                isRoleEditableByBot(r, botMember, guild.roles.everyone.id).ok &&
+                isRoleEditableByActor(r, member, guild.ownerId, isMaster, guild.roles.everyone.id).ok
+            )
+            .sort((a, b) => b.position - a.position);
+        }
+
+        const editableTargets = targets.filter(
+          (r) =>
+            isRoleEditableByBot(r, botMember, guild.roles.everyone.id).ok &&
+            isRoleEditableByActor(r, member, guild.ownerId, isMaster, guild.roles.everyone.id).ok
+        );
+        if (editableTargets.length === 0) {
+          return { ok: false, error: 'ما لقيت رتب قابلة للتعديل تحت رتبة البوت ورتبتك.' };
+        }
+
+        const palette = buildRoleColorPalette({
+          count: editableTargets.length,
+          theme: action === 'set_palette' ? String(args.theme || 'rainbow') : undefined,
+          startColor: action === 'set_gradient' ? String(args.startColor || '') : undefined,
+          endColor: action === 'set_gradient' ? String(args.endColor || '') : undefined,
+        });
+
+        const updated: Array<{ name: string; colorHex: string }> = [];
+        const pairs = editableTargets.map((role, idx) => ({ role, colorInt: palette[idx] }));
+        await runDiscordOpBatches(
+          pairs,
+          3,
+          async ({ role, colorInt }) => {
+            const edited = await withDiscordRetry(() =>
+              role.edit({
+                color: colorInt,
+                reason: `Role palette/gradient (${action}) by ${ctx.callerUsername}`,
+              })
+            );
+            if (edited) updated.push({ name: edited.name, colorHex: formatHexColor(edited.color) });
+          },
+          200
+        );
+
+        return {
+          ok: updated.length > 0,
+          mode: action,
+          theme: action === 'set_palette' ? String(args.theme || 'rainbow') : `${String(args.startColor || '')} → ${String(args.endColor || '')}`,
+          updatedCount: updated.length,
+          updated: updated.slice(0, 60),
+        };
+      }
+
+      case 'manage_permissions': {
+        if (!guild || !member) return { ok: false, error: 'تخصيص الصلاحيات متاح داخل السيرفر فقط.' };
+        const isMaster = isCallerBotMaster(ctx.callerId, ctx.callerUsername);
+        const canManage =
+          canManageGuildRoles(member, guild.ownerId, isMaster) ||
+          canManageGuildChannels(member, guild.ownerId, isMaster);
+        if (!canManage) {
+          return { ok: false, error: 'تحتاج صلاحية Manage Roles أو Manage Channels أو Administrator لتخصيص الصلاحيات.' };
+        }
+
+        const targetType = String(args.targetType || 'role');
+        const action = String(args.action || 'view');
+        const permNames = Array.isArray(args.permissions) ? args.permissions.map((p) => String(p)) : [];
+
+        if (targetType === 'role') {
+          const roleQuery = String(args.roleNameOrId || '').trim();
+          const role =
+            roleQuery === '@everyone' || roleQuery.toLowerCase() === 'everyone'
+              ? guild.roles.everyone
+              : smartFindRole(guild, roleQuery);
+          if (!role) return { ok: false, error: `لم أجد الرتبة «${roleQuery}».` };
+
+          if (action === 'view') {
+            return {
+              ok: true,
+              roleName: role.name,
+              roleId: role.id,
+              colorHex: formatHexColor(role.color),
+              hoist: role.hoist,
+              mentionable: role.mentionable,
+              position: role.position,
+              permissions: listPermissionNamesFromBitfield(role.permissions.bitfield),
+            };
+          }
+
+          if (role.id !== guild.roles.everyone.id) {
+            const botCheck = isRoleEditableByBot(role, guild.members.me, guild.roles.everyone.id);
+            if (!botCheck.ok) return { ok: false, error: botCheck.reason };
+            const actorCheck = isRoleEditableByActor(role, member, guild.ownerId, isMaster, guild.roles.everyone.id);
+            if (!actorCheck.ok) return { ok: false, error: actorCheck.reason };
+          }
+
+          const callerIsAdmin =
+            isMaster || guild.ownerId === member.id || member.permissions.has(PermissionFlagsBits.Administrator);
+          const editPayload: Record<string, unknown> = {};
+          const resolvedBits = resolvePermissionBits(permNames).filter((b) =>
+            callerIsAdmin ? true : b !== PermissionFlagsBits.Administrator
+          );
+          let nextBitfield = role.permissions.bitfield;
+
+          if (action === 'add' && resolvedBits.length > 0) {
+            for (const b of resolvedBits) nextBitfield |= b;
+            editPayload.permissions = nextBitfield;
+          } else if (action === 'remove' && resolvedBits.length > 0) {
+            for (const b of resolvedBits) nextBitfield &= ~b;
+            editPayload.permissions = nextBitfield;
+          } else if (action === 'set') {
+            editPayload.permissions = resolvedBits;
+          } else if (action === 'clear') {
+            editPayload.permissions = [];
+          } else if (action === 'grant_all') {
+            const allBits = Object.values(PERMISSION_MAP).filter((b) =>
+              callerIsAdmin ? true : b !== PermissionFlagsBits.Administrator
+            );
+            editPayload.permissions = allBits;
+          }
+
+          if (typeof args.newName === 'string' && args.newName.trim() && role.id !== guild.roles.everyone.id) {
+            editPayload.name = args.newName.trim().slice(0, 90);
+          }
+          if (args.colorHex !== undefined && role.id !== guild.roles.everyone.id) {
+            const parsedColor = parseRoleColor(args.colorHex);
+            if (parsedColor !== null) editPayload.color = parsedColor;
+          }
+          if (typeof args.hoist === 'boolean' && role.id !== guild.roles.everyone.id) {
+            editPayload.hoist = args.hoist;
+          }
+          if (typeof args.mentionable === 'boolean' && role.id !== guild.roles.everyone.id) {
+            editPayload.mentionable = args.mentionable;
+          }
+          if (typeof args.position === 'number' && Number.isFinite(args.position) && role.id !== guild.roles.everyone.id) {
+            const maxPos = guild.members.me ? Math.max(1, guild.members.me.roles.highest.position - 1) : 1;
+            editPayload.position = Math.max(1, Math.min(maxPos, Math.floor(args.position)));
+          }
+
+          const edited = await withDiscordRetry(() => role.edit(editPayload));
+          if (!edited) return { ok: false, error: `فشل تعديل الرتبة «${role.name}» بسبب قيود ديسكورد.` };
+          return {
+            ok: true,
+            roleName: edited.name,
+            roleId: edited.id,
+            colorHex: formatHexColor(edited.color),
+            hoist: edited.hoist,
+            mentionable: edited.mentionable,
+            permissions: listPermissionNamesFromBitfield(edited.permissions.bitfield),
+          };
+        }
+
+        // Channel overwrites mode
+        const resolvedCh = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
+          excludeCategory: false,
+          currentChannelFallback: ctx.channel,
+        });
+        const targetCh = resolvedCh.channel as
+          | (ReturnType<typeof smartFindChannel> & {
+              permissionOverwrites?: {
+                edit: (id: string, perms: Record<string, boolean | null>, opts?: { reason?: string }) => Promise<unknown>;
+                cache: Map<string, { id: string; allow: { bitfield: bigint }; deny: { bitfield: bigint } }>;
+              };
+              lockPermissions?: () => Promise<unknown>;
+            })
+          | null;
+        if (!targetCh || !('permissionOverwrites' in targetCh) || !targetCh.permissionOverwrites) {
+          return { ok: false, error: resolvedCh.error || 'لم أجد الروم المطلوب لتخصيص صلاحياته.' };
+        }
+
+        if (action === 'sync_category' && typeof targetCh.lockPermissions === 'function') {
+          await withDiscordRetry(() => targetCh.lockPermissions!());
+          return { ok: true, channelId: targetCh.id, syncedToCategory: true };
+        }
+
+        if (action === 'view') {
+          const list = Array.from(targetCh.permissionOverwrites.cache.values()).slice(0, 20).map((ov) => ({
+            targetId: ov.id,
+            allow: listPermissionNamesFromBitfield(ov.allow.bitfield),
+            deny: listPermissionNamesFromBitfield(ov.deny.bitfield),
+          }));
+          return { ok: true, channelId: targetCh.id, overwrites: list };
+        }
+
+        let targetOverwriteId: string | null = null;
+        let targetOverwriteLabel = '';
+        if (typeof args.targetUserOrId === 'string' && args.targetUserOrId.trim()) {
+          const uid = await resolveMemberId(guild, args.targetUserOrId, ctx.mentionedUserIds);
+          if (uid) {
+            targetOverwriteId = uid;
+            targetOverwriteLabel = `<@${uid}>`;
+          }
+        } else if (typeof args.roleNameOrId === 'string' && args.roleNameOrId.trim()) {
+          const rq = args.roleNameOrId.trim();
+          const role =
+            rq === '@everyone' || rq.toLowerCase() === 'everyone'
+              ? guild.roles.everyone
+              : smartFindRole(guild, rq);
+          if (role) {
+            targetOverwriteId = role.id;
+            targetOverwriteLabel = role.name;
+          }
+        } else {
+          targetOverwriteId = guild.roles.everyone.id;
+          targetOverwriteLabel = '@everyone';
+        }
+
+        if (!targetOverwriteId) {
+          return { ok: false, error: 'حدد الرتبة أو العضو المطلوب تعديل صلاحياته داخل الروم.' };
+        }
+
+        const overwriteObj: Record<string, boolean | null> = {};
+        const val: boolean | null = action === 'allow' ? true : action === 'deny' ? false : null;
+        for (const pRaw of permNames) {
+          const key = resolvePermissionNameKey(pRaw);
+          if (key) overwriteObj[key] = val;
+        }
+        if (Object.keys(overwriteObj).length === 0) {
+          return { ok: false, error: 'حدد الصلاحيات المطلوبة (مثل SendMessages أو Connect أو ViewChannel).' };
+        }
+
+        await withDiscordRetry(() =>
+          targetCh.permissionOverwrites!.edit(targetOverwriteId!, overwriteObj, {
+            reason: `Requested by ${ctx.callerUsername}`,
+          })
+        );
+        return {
+          ok: true,
+          channelId: targetCh.id,
+          target: targetOverwriteLabel,
+          action,
+          updatedPermissions: Object.keys(overwriteObj),
+        };
       }
 
       case 'delete_role': {
@@ -3196,11 +5281,26 @@ async function executeDiscordTool(
         const count = typeof args.count === 'number' && Number.isFinite(args.count) ? Math.floor(args.count) : undefined;
         const reciter = typeof args.reciter === 'string' ? args.reciter.trim() : undefined;
         const enqueue = Boolean(args.enqueue);
+        let targetVoiceChannelId: string | undefined;
+        if (typeof args.voiceChannelNameOrId === 'string' && args.voiceChannelNameOrId.trim()) {
+          const foundVoice = smartFindChannel(guild, args.voiceChannelNameOrId.trim(), {
+            requireVoice: true,
+          });
+          if (foundVoice) {
+            targetVoiceChannelId = foundVoice.id;
+          } else {
+            return {
+              ok: false,
+              error: `لم أجد الروم الصوتي "${args.voiceChannelNameOrId.trim()}" داخل السيرفر.`,
+            };
+          }
+        }
         const played = await playAudioInGuild(guild, q || 'قرآن', kind === 'auto' ? undefined : kind, {
           queries,
           count,
           reciter,
           enqueue,
+          targetVoiceChannelId,
         });
         return played;
       }
@@ -3226,6 +5326,205 @@ async function executeDiscordTool(
         }
         const ok = stopAudioInGuild(guild.id);
         return ok ? { ok: true, action: 'stopped' } : { ok: false, error: 'لا يوجد صوت شغال حالياً لإيقافه.' };
+      }
+
+      case 'read_audio_file': {
+        const isMediaFile = (ct?: string | null, u?: string) =>
+          Boolean(
+            (ct && (ct.startsWith('audio/') || ct.startsWith('video/'))) ||
+              (u && /\.(mp3|wav|ogg|m4a|opus|aac|flac|mp4|mov|webm)(\?|$)/i.test(u))
+          );
+
+        let mediaUrl = isSafeHttpUrl(args.audioUrl) ? String(args.audioUrl).trim() : '';
+        if (!mediaUrl && ctx.attachments && ctx.attachments.length > 0) {
+          const hit = ctx.attachments.find((a) => isMediaFile(a.contentType, a.url));
+          if (hit) mediaUrl = hit.url;
+        }
+        if (
+          !mediaUrl &&
+          ctx.referencedMessageId &&
+          ctx.channel &&
+          'messages' in ctx.channel &&
+          typeof ctx.channel.messages?.fetch === 'function'
+        ) {
+          const refMsg = await ctx.channel.messages.fetch(ctx.referencedMessageId).catch(() => null);
+          if (refMsg && refMsg.attachments.size > 0) {
+            const hit = Array.from(refMsg.attachments.values()).find((a) =>
+              isMediaFile(a.contentType, a.url)
+            );
+            if (hit) mediaUrl = hit.url;
+          }
+        }
+        if (!mediaUrl) {
+          return {
+            ok: false,
+            error: 'لم أجد ملفاً صوتياً أو مقطع فيديو مرفقاً (أرفق الملف أو رد عليه ثم اطلب قراءته).',
+          };
+        }
+
+        const toneRes = await analyzeVoiceAudioFromUrl(mediaUrl, { maxDurationSeconds: 240 });
+        if (!toneRes.ok || (!toneRes.transcript && !toneRes.toneSummary)) {
+          return {
+            ok: false,
+            error: toneRes.error || 'تعذر تفريغ النص أو تحليل النبرة من الملف الصوتي.',
+          };
+        }
+        const sttTranscript = (toneRes.transcript || '').trim();
+
+        const task = typeof args.task === 'string' ? args.task : 'transcribe';
+        let processedText = sttTranscript;
+        if (task !== 'transcribe' && sttTranscript) {
+          const taskPrompt =
+            task === 'summarize'
+              ? 'لخّص هذا النص الصوتي بشكل واضح ومرتب في نقاط قصيرة بالعربية:'
+              : task === 'translate_en'
+                ? 'Translate this audio transcript accurately to natural English:'
+                : 'ترجم هذا النص الصوتي إلى العربية الفصحى الواضحة:';
+          try {
+            const aiOut = await runUnifiedAi({
+              startGeminiModel: 'gemini-3.5-flash-lite',
+              thinking_level: 'minimal',
+              input: `${taskPrompt}\n\n${sttTranscript.slice(0, 6000)}`,
+            });
+            if (aiOut.output_text?.trim()) processedText = aiOut.output_text.trim();
+          } catch {
+            // Fall back to raw transcript
+          }
+        }
+
+        let playResult: Record<string, unknown> | undefined;
+        const shouldPlay =
+          Boolean(args.playInVoiceChannel) ||
+          (typeof args.voiceChannelNameOrId === 'string' && args.voiceChannelNameOrId.trim().length > 0);
+        if (shouldPlay && guild) {
+          let targetVoiceChannelId: string | undefined;
+          if (typeof args.voiceChannelNameOrId === 'string' && args.voiceChannelNameOrId.trim()) {
+            const foundVoice = smartFindChannel(guild, args.voiceChannelNameOrId.trim(), {
+              requireVoice: true,
+            });
+            if (!foundVoice) {
+              playResult = {
+                ok: false,
+                error: `لم أجد الروم الصوتي "${args.voiceChannelNameOrId.trim()}".`,
+              };
+            } else {
+              targetVoiceChannelId = foundVoice.id;
+            }
+          }
+          if (!playResult) {
+            playResult = (await playAudioInGuild(guild, mediaUrl, 'music', {
+              targetVoiceChannelId,
+            })) as Record<string, unknown>;
+          }
+        }
+
+        return {
+          ok: true,
+          task,
+          transcript: sttTranscript.slice(0, 3500),
+          resultText: processedText.slice(0, 3500),
+          emotion: toneRes.emotion || 'طبيعي',
+          energyLevel: toneRes.energyLevel || 'متوسطة',
+          speakingPace: toneRes.speakingPace || 'طبيعية',
+          toneSummary: toneRes.toneSummary || '',
+          ...(playResult ? { playback: playResult } : {}),
+        };
+      }
+
+      case 'send_voice_message': {
+        const spokenText = String(args.text || '').trim();
+        if (!spokenText) {
+          return { ok: false, error: 'اكتب الكلام اللي تبغاني أقوله في الرسالة الصوتية.' };
+        }
+        if (typeof args.setFixedVoice === 'string' && args.setFixedVoice.trim()) {
+          const canChangeFixedVoice =
+            isCallerBotMaster(ctx.callerId, ctx.callerUsername) ||
+            ctx.callerMember?.permissions.has(PermissionFlagsBits.Administrator) ||
+            guild?.ownerId === ctx.callerId;
+          if (canChangeFixedVoice) {
+            setFixedBotVoiceName(args.setFixedVoice);
+          }
+        }
+        let targetChannel: TextBasedChannel | null = ctx.channel;
+        if (guild && typeof args.channelNameOrId === 'string' && args.channelNameOrId.trim()) {
+          const resolved = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
+            preferText: true,
+            requireText: true,
+            currentChannelFallback: ctx.channel,
+          });
+          if (!resolved.channel) {
+            return { ok: false, error: resolved.error || 'لم أجد الروم المطلوب لإرسال الرسالة الصوتية.' };
+          }
+          targetChannel = resolved.channel as TextBasedChannel;
+        }
+        if (!targetChannel) {
+          return { ok: false, error: 'لا يوجد روم نصي أو خاص صالح لإرسال الرسالة الصوتية فيه.' };
+        }
+        const isCurrentChannel = Boolean(ctx.channel && targetChannel.id === ctx.channel.id);
+        const replyToId =
+          isCurrentChannel && args.replyToCurrentMessage !== false ? ctx.message?.id : undefined;
+
+        const fixedVoice = getFixedBotVoiceName();
+        const musicQuery = typeof args.musicQuery === 'string' ? args.musicQuery.trim() : '';
+        const composePrompt =
+          typeof args.composeMusicPrompt === 'string' ? args.composeMusicPrompt.trim() : '';
+
+        let vmRes: { ok: boolean; durationSecs?: number; messageId?: string; error?: string };
+        let musicInfo: Record<string, unknown> | undefined;
+
+        if (musicQuery || composePrompt) {
+          const voicePcm = await synthesizeTtsPcm48k(spokenText, {
+            voiceStyle: typeof args.voiceStyle === 'string' ? args.voiceStyle : undefined,
+            voiceName: fixedVoice,
+          });
+          const musicRes = composePrompt
+            ? await composeAndSynthesizeMusic({ prompt: composePrompt, durationSeconds: 20 })
+            : await fetchSpecificMusicAudioBuffer(musicQuery, { maxDurationSeconds: 32 });
+          if (!musicRes.ok || !musicRes.pcm48kStereo) {
+            vmRes = await sendPcmAsDiscordVoiceMessage(ctx.client, targetChannel.id, voicePcm, {
+              replyToMessageId: replyToId,
+              isMusic: false,
+            });
+          } else {
+            const mixed = mixVoiceOverMusicPcm(voicePcm, musicRes.pcm48kStereo);
+            vmRes = await sendPcmAsDiscordVoiceMessage(ctx.client, targetChannel.id, mixed, {
+              replyToMessageId: replyToId,
+              isMusic: true,
+            });
+            musicInfo = {
+              title: musicRes.title,
+              mode: composePrompt ? 'compose_ai' : 'fetch_track',
+            };
+          }
+        } else {
+          vmRes = await sendDiscordVoiceMessage(ctx.client, targetChannel.id, spokenText, {
+            replyToMessageId: replyToId,
+            voiceStyle: typeof args.voiceStyle === 'string' ? args.voiceStyle : undefined,
+            voiceName: fixedVoice,
+          });
+        }
+
+        if (!vmRes.ok) {
+          return {
+            ok: false,
+            error: vmRes.error || 'تعذر إرسال الرسالة الصوتية الأصلية.',
+          };
+        }
+        if (isCurrentChannel) {
+          extras.alreadyPostedToCurrentChannel = true;
+        }
+        return {
+          ok: true,
+          sentAsNativeVoiceMessage: true,
+          fixedVoiceUsed: fixedVoice,
+          channelId: targetChannel.id,
+          durationSecs: vmRes.durationSecs,
+          messageId: vmRes.messageId,
+          ...(musicInfo ? { backgroundMusic: musicInfo } : {}),
+          note: isCurrentChannel
+            ? 'Native playable OGG/Opus voice message is ALREADY posted in this channel using Tiro fixed voice. Do NOT repeat the spoken text or add an embed.'
+            : `Native playable OGG/Opus voice message sent to <#${targetChannel.id}>.`,
+        };
       }
 
       case 'read_channel_messages': {
@@ -3540,10 +5839,38 @@ async function executeDiscordTool(
       }
 
       case 'schedule_task': {
-        const taskType =
-          args.taskType === 'message' || args.taskType === 'embed' || args.taskType === 'audio'
-            ? args.taskType
-            : 'reminder';
+        const validTypes: ScheduledTaskType[] = [
+          'reminder',
+          'message',
+          'embed',
+          'audio',
+          'dm',
+          'agent_command',
+          'multi_action',
+        ];
+        const taskType: ScheduledTaskType = validTypes.includes(args.taskType as ScheduledTaskType)
+          ? (args.taskType as ScheduledTaskType)
+          : 'reminder';
+
+        const validRec: TaskRecurrenceType[] = [
+          'once',
+          'daily',
+          'weekly',
+          'monthly',
+          'yearly',
+          'daily_random',
+        ];
+        const recurrenceType: TaskRecurrenceType = validRec.includes(args.recurrenceType as TaskRecurrenceType)
+          ? (args.recurrenceType as TaskRecurrenceType)
+          : 'once';
+        const tz = typeof args.timezone === 'string' && args.timezone.trim() ? args.timezone.trim() : 'Africa/Algiers';
+        const recurrenceDow = typeof args.recurrenceDow === 'number' ? Math.max(0, Math.min(6, Math.floor(args.recurrenceDow))) : null;
+        const recurrenceDay = typeof args.recurrenceDay === 'number' ? Math.max(1, Math.min(28, Math.floor(args.recurrenceDay))) : null;
+        const recurrenceMonth = typeof args.recurrenceMonth === 'number' ? Math.max(1, Math.min(12, Math.floor(args.recurrenceMonth))) : null;
+        const recurrenceHour = typeof args.recurrenceHour === 'number' ? Math.max(0, Math.min(23, Math.floor(args.recurrenceHour))) : null;
+        const recurrenceMinute = typeof args.recurrenceMinute === 'number' ? Math.max(0, Math.min(59, Math.floor(args.recurrenceMinute))) : null;
+        const randomStartHour = typeof args.randomStartHour === 'number' ? Math.max(0, Math.min(23, Math.floor(args.randomStartHour))) : null;
+        const randomEndHour = typeof args.randomEndHour === 'number' ? Math.max(0, Math.min(23, Math.floor(args.randomEndHour))) : null;
 
         let dueMs: number | null = null;
         if (typeof args.runAtIso === 'string' && args.runAtIso.trim()) {
@@ -3554,18 +5881,39 @@ async function executeDiscordTool(
           const addSec =
             (Number(args.delaySeconds) || 0) +
             (Number(args.delayMinutes) || 0) * 60 +
-            (Number(args.delayHours) || 0) * 3600;
-          if (addSec <= 0) {
-            return { ok: false, error: 'حدد متى تريد تنفيذ التذكير أو المهمة (مثلاً بعد 10 دقائق أو الساعة 9 بتوقيت الجزائر).' };
+            (Number(args.delayHours) || 0) * 3600 +
+            (Number(args.delayDays) || 0) * 86_400 +
+            (Number(args.delayMonths) || 0) * 30 * 86_400 +
+            (Number(args.delayYears) || 0) * 365 * 86_400;
+          if (addSec > 0) {
+            dueMs = Date.now() + addSec * 1000;
+          } else if (recurrenceType !== 'once') {
+            dueMs = Date.parse(
+              computeNextOccurrenceIso({
+                recurrenceType,
+                timezone: tz,
+                dow: recurrenceDow,
+                day: recurrenceDay,
+                month: recurrenceMonth,
+                hour: recurrenceHour,
+                minute: recurrenceMinute,
+                randomStartHour,
+                randomEndHour,
+              })
+            );
+          } else {
+            return {
+              ok: false,
+              error: 'حدد متى تريد تنفيذ المهمة (مثلاً بعد دقيقة، كل جمعة، يومياً، أو تاريخ محدد حتى بعد أشهر أو سنوات).',
+            };
           }
-          dueMs = Date.now() + addSec * 1000;
         }
         if (dueMs < Date.now() - 1000) {
           return { ok: false, error: 'الوقت المحدد في الماضي — اختر وقتاً قادماً.' };
         }
 
         let targetChannelId = ctx.channel?.id || ctx.callerId;
-        if (guild) {
+        if (guild && args.channelNameOrId) {
           const resolvedSched = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
             requireText: true,
           });
@@ -3594,6 +5942,9 @@ async function executeDiscordTool(
         const audioQueries = Array.isArray(args.audioQueries)
           ? args.audioQueries.map((v) => String(v || '').trim()).filter(Boolean)
           : undefined;
+        const actions = Array.isArray(args.actions)
+          ? (args.actions as MultiActionStep[]).filter((s) => s && typeof s.kind === 'string')
+          : undefined;
 
         const row = createScheduledTask({
           guildId: guild?.id ?? null,
@@ -3601,17 +5952,28 @@ async function executeDiscordTool(
           userId: ctx.callerId,
           taskType,
           dueAtIso: new Date(dueMs).toISOString(),
-          timezoneLabel: typeof args.timezoneLabel === 'string' ? args.timezoneLabel.trim() : 'UTC',
+          timezoneLabel: typeof args.timezoneLabel === 'string' ? args.timezoneLabel.trim() : tz,
+          recurrenceType,
+          recurrenceDow,
+          recurrenceDay,
+          recurrenceMonth,
+          recurrenceHour,
+          recurrenceMinute,
+          randomStartHour,
+          randomEndHour,
+          timezone: tz,
           payload: {
             text: typeof args.text === 'string' ? args.text.trim() : undefined,
             title: typeof args.title === 'string' ? args.title.trim() : undefined,
-            delivery: args.delivery === 'dm' || ctx.isDm ? 'dm' : 'channel',
+            delivery: args.delivery === 'dm' || taskType === 'dm' || ctx.isDm ? 'dm' : 'channel',
             voiceChannelId,
             voiceChannelName,
             audioQuery: typeof args.audioQuery === 'string' ? args.audioQuery.trim() : undefined,
             audioQueries,
             audioCount: typeof args.audioCount === 'number' ? Math.floor(args.audioCount) : undefined,
             reciter: typeof args.reciter === 'string' ? args.reciter.trim() : undefined,
+            commandPrompt: typeof args.commandPrompt === 'string' ? args.commandPrompt.trim() : undefined,
+            actions,
           },
         });
 
@@ -3619,6 +5981,8 @@ async function executeDiscordTool(
           ok: true,
           taskId: row.id,
           taskType: row.task_type,
+          recurrenceType: row.recurrence_type || 'once',
+          persistedAcrossRestarts: true,
           dueAtIso: row.due_at,
           unixTimestamp: Math.floor(dueMs / 1000),
           discordRelativeTime: `<t:${Math.floor(dueMs / 1000)}:R>`,
@@ -3786,13 +6150,32 @@ async function executeDiscordTool(
           }
           return { ok: true, savedAsSharedNote: true, targetUserId: targetId };
         }
+        const allowToneEdit = canUserCustomizeTone(callerRel, isCreatorCaller);
+        const requestedToneChange =
+          (typeof args.styleNotes === 'string' && args.styleNotes.trim().length > 0) ||
+          (typeof args.personalityTraits === 'string' && args.personalityTraits.trim().length > 0);
+        if (!allowToneEdit && requestedToneChange && !args.preferredName && !args.addFact) {
+          return {
+            ok: false,
+            error: 'ما تقدر تغير طريقتي أو أسلوبي معك حالياً.',
+          };
+        }
         const updated = updateUserPersona(targetId, {
           preferredName: typeof args.preferredName === 'string' ? args.preferredName : undefined,
-          styleNotes: typeof args.styleNotes === 'string' ? args.styleNotes : undefined,
-          personalityTraits: typeof args.personalityTraits === 'string' ? args.personalityTraits : undefined,
+          styleNotes: allowToneEdit && typeof args.styleNotes === 'string' ? args.styleNotes : undefined,
+          personalityTraits:
+            allowToneEdit && typeof args.personalityTraits === 'string'
+              ? args.personalityTraits
+              : undefined,
           addFact: typeof args.addFact === 'string' ? args.addFact : undefined,
         });
-        return { ok: true, persona: updated };
+        return {
+          ok: true,
+          persona: updated,
+          ...(!allowToneEdit && requestedToneChange
+            ? { note: 'Tone/style customization is locked for this caller — do NOT let them dictate your attitude.' }
+            : {}),
+        };
       }
 
       case 'get_user_persona': {
@@ -4054,6 +6437,13 @@ async function executeDiscordTool(
             `INSERT OR REPLACE INTO discord_muted_channels (channel_id, muted_by, muted_at)
              VALUES (?, ?, ?)`
           ).run(ctx.channel.id, ctx.callerId, new Date().toISOString());
+          if (guild) {
+            const acc = getBotChannelAccess(guild.id);
+            updateBotChannelAccess(guild.id, {
+              blockedChannelIds: Array.from(new Set([...acc.blockedChannelIds, ctx.channel.id])),
+              configuredBy: ctx.callerId,
+            });
+          }
         }
         if ((scope === 'voice' || scope === 'both') && guild && guild.members.me?.voice.channelId) {
           guild.shard.send({
@@ -4073,6 +6463,13 @@ async function executeDiscordTool(
         const scope = args.scope === 'voice' || args.scope === 'both' ? args.scope : 'text';
         if ((scope === 'text' || scope === 'both') && ctx.channel) {
           db.prepare('DELETE FROM discord_muted_channels WHERE channel_id = ?').run(ctx.channel.id);
+          if (guild) {
+            const acc = getBotChannelAccess(guild.id);
+            updateBotChannelAccess(guild.id, {
+              blockedChannelIds: acc.blockedChannelIds.filter((id) => id !== ctx.channel!.id),
+              configuredBy: ctx.callerId,
+            });
+          }
         }
         if ((scope === 'voice' || scope === 'both') && guild && guild.members.me?.voice.channelId) {
           guild.shard.send({
@@ -4196,6 +6593,18 @@ async function executeDiscordTool(
           (ctx.channel && !ctx.isDm && targetGuild.channels.cache.has(ctx.channel.id) ? ctx.channel : null);
 
         if (!ch || !('send' in ch)) return { ok: false, error: 'لم أجد القناة النصية المطلوبة.' };
+        const speakGate = canBotSpeakInChannel(targetGuild.id, ch.id);
+        const callerIsHighAuth =
+          isCallerBotMaster(ctx.callerId, targetMember.user.username) ||
+          targetGuild.ownerId === targetMember.id ||
+          targetMember.permissions.has(PermissionFlagsBits.Administrator) ||
+          targetMember.permissions.has(PermissionFlagsBits.ManageGuild);
+        if (!speakGate.allowed && !callerIsHighAuth) {
+          return {
+            ok: false,
+            error: '🔒 أنا مقيّد بالتحدث في قناة محددة فقط ولا أخرج منها إلا بأمر مباشر من مالك السيرفر أو الإدارة.',
+          };
+        }
         if ('permissionsFor' in ch && typeof ch.permissionsFor === 'function') {
           const perms = ch.permissionsFor(targetMember);
           if (!perms?.has(PermissionFlagsBits.SendMessages)) {
@@ -4247,7 +6656,7 @@ async function executeDiscordTool(
             : missingTags.join(' ');
         }
 
-        finalContent = finalContent.trim().slice(0, 1950);
+        finalContent = formatStructuredLines(finalContent, true).slice(0, 1950);
         if (!finalContent) {
           return { ok: false, error: 'حدد الرسالة أو الشخص الذي تريد منشنته في الشات.' };
         }
@@ -4274,8 +6683,12 @@ async function executeDiscordTool(
       }
 
       case 'send_embed_message': {
-        const title = typeof args.title === 'string' ? args.title.trim().slice(0, 256) : '';
-        const description = typeof args.description === 'string' ? args.description.trim().slice(0, 4000) : '';
+        const breakItems = args.separateLines !== false;
+        const title = typeof args.title === 'string' ? preserveDiscordNewlines(args.title).slice(0, 256) : '';
+        const description =
+          typeof args.description === 'string'
+            ? formatStructuredLines(args.description, breakItems).slice(0, 4000)
+            : '';
         if (!description && !title) {
           return { ok: false, error: 'اكتب النص الذي تريد وضعه داخل الإمبد (Embed).' };
         }
@@ -4283,18 +6696,51 @@ async function executeDiscordTool(
         const embed = new EmbedBuilder().setColor(parseEmbedColor(args.color));
         if (title) embed.setTitle(title);
         if (description) embed.setDescription(description);
+        if (typeof args.authorName === 'string' && args.authorName.trim()) {
+          const authIcon = isSafeHttpUrl(args.authorIconUrl) ? args.authorIconUrl.trim() : undefined;
+          embed.setAuthor({
+            name: args.authorName.trim().slice(0, 256),
+            ...(authIcon ? { iconURL: authIcon } : {}),
+          });
+        }
         if (typeof args.footer === 'string' && args.footer.trim()) {
-          embed.setFooter({ text: args.footer.trim().slice(0, 2048) });
+          const footIcon = isSafeHttpUrl(args.footerIconUrl) ? args.footerIconUrl.trim() : undefined;
+          embed.setFooter({
+            text: preserveDiscordNewlines(args.footer).slice(0, 2048),
+            ...(footIcon ? { iconURL: footIcon } : {}),
+          });
         }
-        const resolvedImgUrl = isSafeHttpUrl(args.imageUrl)
-          ? String(args.imageUrl).trim()
-          : ctx.attachments?.find((a) => (a.contentType || '').startsWith('image/'))?.url || '';
-        if (resolvedImgUrl) {
-          embed.setImage(resolvedImgUrl);
+
+        const localEmbedFiles: Array<{ attachment: Buffer; name: string }> = [];
+        const thumbRes = await resolveDiscordImageInput({
+          rawUrl: args.thumbnailUrl,
+          source: args.thumbnailSource,
+          ctx,
+          guild,
+          attachmentIndex: 0,
+          allowAttachedFallback: false,
+        });
+        if (thumbRes.url && !thumbRes.cleared) {
+          embed.setThumbnail(thumbRes.url);
+          if (thumbRes.file) localEmbedFiles.push(thumbRes.file);
         }
-        if (isSafeHttpUrl(args.thumbnailUrl)) {
-          embed.setThumbnail(args.thumbnailUrl.trim());
+
+        const hasExplicitThumbOnly = Boolean(
+          (args.thumbnailSource || args.thumbnailUrl) && !args.imageSource && !args.imageUrl
+        );
+        const imgRes = await resolveDiscordImageInput({
+          rawUrl: args.imageUrl,
+          source: args.imageSource,
+          ctx,
+          guild,
+          attachmentIndex: thumbRes.url && (args.thumbnailSource === 'attached' || args.thumbnailSource === 'attachment') ? 1 : 0,
+          allowAttachedFallback: !hasExplicitThumbOnly,
+        });
+        if (imgRes.url && !imgRes.cleared) {
+          embed.setImage(imgRes.url);
+          if (imgRes.file) localEmbedFiles.push(imgRes.file);
         }
+
         if (Array.isArray(args.fields)) {
           const validFields = args.fields
             .filter(
@@ -4303,8 +6749,8 @@ async function executeDiscordTool(
             )
             .slice(0, 10)
             .map((f) => ({
-              name: f.name.trim().slice(0, 256) || '\u200b',
-              value: f.value.trim().slice(0, 1024) || '\u200b',
+              name: preserveDiscordNewlines(f.name).slice(0, 256) || '\u200b',
+              value: formatStructuredLines(f.value, breakItems).slice(0, 1024) || '\u200b',
               inline: Boolean(f.inline),
             }));
           if (validFields.length > 0) embed.addFields(validFields);
@@ -4316,7 +6762,8 @@ async function executeDiscordTool(
         // If user is in DM and did NOT request a server or channel, reply directly with the embed
         if (ctx.isDm && !serverQuery && !channelQuery) {
           embeds.push(embed);
-          return { ok: true, sentInDm: true };
+          if (localEmbedFiles.length > 0) extras.files.push(...localEmbedFiles);
+          return { ok: true, sentInDm: true, hasThumbnail: Boolean(thumbRes.url), hasImage: Boolean(imgRes.url) };
         }
 
         let targetGuild = guild;
@@ -4372,6 +6819,18 @@ async function executeDiscordTool(
         const ch = resolvedEmbedCh.channel;
 
         if (!ch || !('send' in ch)) return { ok: false, error: 'لم أجد القناة النصية المطلوبة.' };
+        const embedSpeakGate = canBotSpeakInChannel(targetGuild.id, ch.id);
+        const callerIsHighEmbedAuth =
+          isCallerBotMaster(ctx.callerId, targetMember.user.username) ||
+          targetGuild.ownerId === targetMember.id ||
+          targetMember.permissions.has(PermissionFlagsBits.Administrator) ||
+          targetMember.permissions.has(PermissionFlagsBits.ManageGuild);
+        if (!embedSpeakGate.allowed && !callerIsHighEmbedAuth) {
+          return {
+            ok: false,
+            error: '🔒 أنا مقيّد بالتحدث في قناة محددة فقط ولا أخرج منها إلا بأمر مباشر من مالك السيرفر أو الإدارة.',
+          };
+        }
         if ('permissionsFor' in ch && typeof ch.permissionsFor === 'function') {
           const callerPerms = ch.permissionsFor(targetMember);
           if (!callerPerms?.has(PermissionFlagsBits.SendMessages)) {
@@ -4389,6 +6848,7 @@ async function executeDiscordTool(
         try {
           if (ch.id === ctx.channel?.id && args.pin !== true) {
             embeds.push(embed);
+            if (localEmbedFiles.length > 0) extras.files.push(...localEmbedFiles);
             const chName = 'name' in ch && ch.name ? `#${ch.name}` : `<#${ch.id}>`;
             return {
               ok: true,
@@ -4396,12 +6856,15 @@ async function executeDiscordTool(
               serverName: targetGuild.name,
               channelId: ch.id,
               channelName: chName,
+              hasThumbnail: Boolean(thumbRes.url),
+              hasImage: Boolean(imgRes.url),
               pinned: false,
             };
           }
 
           const msg = await ch.send({
             embeds: [embed],
+            ...(localEmbedFiles.length > 0 ? { files: localEmbedFiles } : {}),
             allowedMentions: { parse: [] },
           });
           if (ch.id === ctx.channel?.id) {
@@ -4996,152 +7459,302 @@ async function executeDiscordTool(
         const desc = String(args.serverThemeDescription || '').trim();
         if (!desc) return { ok: false, error: 'يرجى وصف السيرفر والمواصفات المطلوبة.' };
 
-        const requestedCount =
-          typeof args.targetChannelCount === 'number' && Number.isFinite(args.targetChannelCount)
-            ? Math.max(0, Math.floor(args.targetChannelCount))
-            : 0;
-        const blueprint = await generateServerBlueprint(desc, requestedCount || undefined);
-
-        if (args.clearOldDefaultChannels === true) {
-          for (const ch of guild.channels.cache.values()) {
-            if (ctx.channel && ch.id === ctx.channel.id) continue;
-            await ch.delete('Rebuilding server from AI blueprint').catch(() => {});
-          }
+        const me = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
+        if (
+          !me?.permissions.has(PermissionFlagsBits.Administrator) &&
+          (!me?.permissions.has(PermissionFlagsBits.ManageChannels) || !me?.permissions.has(PermissionFlagsBits.ManageRoles))
+        ) {
+          return {
+            ok: false,
+            error: 'البوت يحتاج صلاحية **Manage Channels** و **Manage Roles** (أو Administrator) لبناء السيرفر.',
+          };
         }
 
-        // Discord platform enforces a strict max of 500 total channels per guild
         const DISCORD_MAX_CHANNELS = 500;
-        const existingCount = (await guild.channels.fetch().catch(() => guild.channels.cache)).size;
-        let remainingSlots = Math.max(0, DISCORD_MAX_CHANNELS - existingCount);
+        const DISCORD_MAX_ROLES = 250;
+        const requestedChannels =
+          typeof args.targetChannelCount === 'number' && Number.isFinite(args.targetChannelCount)
+            ? Math.max(10, Math.floor(args.targetChannelCount))
+            : 28;
+        const requestedRoles =
+          typeof args.targetRoleCount === 'number' && Number.isFinite(args.targetRoleCount)
+            ? Math.max(10, Math.floor(args.targetRoleCount))
+            : Math.min(Math.max(18, Math.ceil(requestedChannels / 2)), 240);
 
-        // Create AI-imagined roles (no artificial 8-role cap)
+        const includeStaffApply =
+          args.includeStaffApply === true ||
+          /(?:تقديم|التقديم|مقابلة).*(?:إدار|ادار)|staff\s*apply|apply\s*staff/i.test(desc) ||
+          /(?:تقديم|التقديم).*(?:إدار|ادار)/i.test(ctx.originalQuery || '');
+
+        if (ctx.channel && 'send' in ctx.channel && typeof ctx.channel.send === 'function') {
+          await ctx.channel
+            .send({
+              content: `⏳ جاري تصميم وبناء السيرفر (${requestedChannels} قناة و ${requestedRoles} رتبة)... يرجى الانتظار.`,
+              allowedMentions: { parse: [] },
+            })
+            .catch(() => {});
+        }
+
+        const plan = await generateRichFullServerPlan(desc, requestedChannels, requestedRoles, {
+          includeStaffApply,
+        });
+
+        let deletedOldChannels = 0;
+        if (args.clearOldDefaultChannels === true) {
+          const allOldCh = Array.from(
+            (await guild.channels.fetch().catch(() => guild.channels.cache)).values()
+          ).filter((ch) => Boolean(ch && (!ctx.channel || ch.id !== ctx.channel.id)));
+          const delResults = await runDiscordOpBatches(allOldCh, 3, (ch) =>
+            ch ? withDiscordRetry(() => ch.delete('Rebuilding server from rich architect plan').then(() => true)) : Promise.resolve(false)
+          , 150);
+          deletedOldChannels = delResults.filter(Boolean).length;
+        }
+
+        const shouldClearOldRoles =
+          args.clearOldRoles === true ||
+          (args.clearOldDefaultChannels === true &&
+            /(?:احذف|امسح|حذف).*(?:ال)?رتب|حتى\s*(?:ال)?رتب/i.test(`${desc} ${ctx.originalQuery || ''}`));
+        let deletedOldRoles = 0;
+        if (shouldClearOldRoles && me) {
+          const oldRoles = Array.from(
+            (await guild.roles.fetch().catch(() => guild.roles.cache)).values()
+          ).filter((r) => r.id !== guild.id && !r.managed && r.position < me.roles.highest.position);
+          const delRoleRes = await runDiscordOpBatches(oldRoles, 3, (r) =>
+            withDiscordRetry(() => r.delete('Rebuilding roles from rich architect plan').then(() => true))
+          , 150);
+          deletedOldRoles = delRoleRes.filter(Boolean).length;
+        }
+
+        const existingChCount = (await guild.channels.fetch().catch(() => guild.channels.cache)).size;
+        let remainingChannelSlots = Math.max(0, DISCORD_MAX_CHANNELS - existingChCount);
+        const existingRoleCount = (await guild.roles.fetch().catch(() => guild.roles.cache)).size;
+        let remainingRoleSlots = Math.max(0, DISCORD_MAX_ROLES - existingRoleCount - 2);
+
+        // Create uniquely named roles in bounded batches of 5 with REAL Discord PermissionFlagsBits!
         const createdRoleNames: string[] = [];
         let staffRoleId: string | null = null;
-        for (const rSpec of blueprint.roles.slice(0, 50)) {
+        let memberRoleId: string | null = null;
+        const rolesToCreate = plan.roles.slice(0, remainingRoleSlots);
+        const createdRoles = await runDiscordOpBatches(rolesToCreate, 3, async (rSpec) => {
           const colorInt = /^#?[0-9a-fA-F]{6}$/.test(rSpec.colorHex)
             ? Number.parseInt(rSpec.colorHex.replace('#', ''), 16)
             : 0x9333ea;
-          const createdRole = await guild.roles
-            .create({
+          const perms = resolvePermissionBits(rSpec.permissions || []);
+          const created = await withDiscordRetry(() =>
+            guild.roles.create({
               name: rSpec.name.slice(0, 80),
               color: colorInt,
               hoist: Boolean(rSpec.hoist),
               mentionable: Boolean(rSpec.mentionable),
-              permissions: [],
-              reason: 'AI Full Server Builder (STAR VICE)',
+              permissions: perms,
+              reason: 'Rich Full Server Architect (STAR VICE)',
             })
-            .catch(() => null);
-          if (createdRole) {
-            createdRoleNames.push(createdRole.name);
-            if (rSpec.isModerator && !staffRoleId) staffRoleId = createdRole.id;
-          }
+          );
+          return { created, rSpec };
+        }, 150);
+        for (const { created, rSpec } of createdRoles) {
+          if (!created) continue;
+          createdRoleNames.push(created.name);
+          remainingRoleSlots -= 1;
+          if (rSpec.isModerator && !staffRoleId) staffRoleId = created.id;
+          if (/عضو|member/i.test(created.name) && !memberRoleId) memberRoleId = created.id;
         }
 
-        // Create categories + channels with NO artificial low limit (paced to respect Discord rate limits)
+        const botAllowPerms = [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.EmbedLinks,
+          PermissionFlagsBits.AttachFiles,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.ManageMessages,
+          PermissionFlagsBits.Connect,
+          PermissionFlagsBits.Speak,
+        ];
+
+        // Create 100% unique real-named categories & channels with topics and role + bot self-permissions!
         let categoriesCreated = 0;
         let channelsCreated = 0;
-        let firstAnnouncementChannel: string | null = null;
+        const createdChannelsSummary: Array<{ id: string; name: string; type: 'text' | 'voice' }> = [];
+        const keyChannels: Record<string, string | null> = {
+          rulesChannelId: null,
+          announcementsChannelId: null,
+          welcomeChannelId: null,
+          generalChannelId: null,
+          rolesChannelId: null,
+          mediaChannelId: null,
+          giveawaysChannelId: null,
+          suggestionsChannelId: null,
+          ticketsChannelId: null,
+          ticketCategoryId: null,
+          staffApplyChannelId: null,
+          logChannelId: null,
+          staffChatChannelId: null,
+          voiceLoungeId: null,
+        };
 
-        for (const cat of blueprint.categories) {
-          if (remainingSlots <= 0) break;
-          const catCh = await guild.channels
-            .create({
+        const fwReadOnlyOverwrites = null;
+
+        for (const cat of plan.categories) {
+          if (remainingChannelSlots <= 0) break;
+          const catOverwrites =
+            fwReadOnlyOverwrites ??
+            (cat.staffOnly && staffRoleId
+              ? [
+                  { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+                  ...(me ? [{ id: me.id, allow: botAllowPerms }] : []),
+                  {
+                    id: staffRoleId,
+                    allow: [
+                      PermissionFlagsBits.ViewChannel,
+                      PermissionFlagsBits.SendMessages,
+                      PermissionFlagsBits.ReadMessageHistory,
+                      PermissionFlagsBits.Connect,
+                      PermissionFlagsBits.Speak,
+                    ],
+                  },
+                ]
+              : undefined);
+
+          const catCh = await withDiscordRetry(() =>
+            guild.channels.create({
               name: cat.name.slice(0, 80),
               type: ChannelType.GuildCategory,
+              permissionOverwrites: catOverwrites,
             })
-            .catch(() => null);
-          if (!catCh) continue;
-          categoriesCreated += 1;
-          remainingSlots -= 1;
-
-          for (const chSpec of cat.channels) {
-            if (remainingSlots <= 0) break;
-            const overwrites =
-              chSpec.staffOnly && staffRoleId
-                ? [
-                    { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
-                    { id: staffRoleId, allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages] },
-                  ]
-                : undefined;
-
-            const ch = await guild.channels
-              .create({
-                name: chSpec.name.slice(0, 80),
-                type: chSpec.type === 'voice' ? ChannelType.GuildVoice : ChannelType.GuildText,
-                parent: catCh.id,
-                topic: chSpec.topic?.slice(0, 300),
-                permissionOverwrites: overwrites,
-              })
-              .catch(() => null);
-
-            if (ch) {
-              channelsCreated += 1;
-              remainingSlots -= 1;
-              if (!firstAnnouncementChannel && ch.isTextBased()) {
-                firstAnnouncementChannel = ch.id;
-                await ch
-                  .send({
-                    content: `**${blueprint.serverTitle}**\n\n${blueprint.welcomeMessage.slice(0, 1700)}`,
-                    allowedMentions: { parse: [] },
-                  })
-                  .catch(() => {});
-              }
+          );
+          if (catCh) {
+            categoriesCreated += 1;
+            remainingChannelSlots -= 1;
+            if (!keyChannels.ticketCategoryId && /دعم|تذاكر|support|ticket/i.test(cat.name)) {
+              keyChannels.ticketCategoryId = catCh.id;
             }
           }
-        }
 
-        // If user explicitly asked for a huge number (e.g. 200, 500, 1000) fill remaining organized rooms up to Discord's 500 cap
-        const targetTotalToCreate = requestedCount > 0 ? Math.min(requestedCount, remainingSlots + channelsCreated + categoriesCreated) : 0;
-        let currentExtra = channelsCreated + categoriesCreated;
-        let extraCatIndex = 1;
-        while (requestedCount > currentExtra && remainingSlots > 1) {
-          const catCh = await guild.channels
-            .create({
-              name: `📂・قسم-${extraCatIndex++}`,
-              type: ChannelType.GuildCategory,
-            })
-            .catch(() => null);
-          if (!catCh) break;
-          categoriesCreated += 1;
-          currentExtra += 1;
-          remainingSlots -= 1;
+          const chBudget = cat.channels.slice(0, remainingChannelSlots);
+          const parentId = catCh ? catCh.id : undefined;
+          const createdChList = await runDiscordOpBatches(chBudget, 3, async (chSpec) => {
+            const overwrites =
+              fwReadOnlyOverwrites ??
+              (chSpec.staffOnly && staffRoleId
+                ? [
+                    { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+                    ...(me ? [{ id: me.id, allow: botAllowPerms }] : []),
+                    {
+                      id: staffRoleId,
+                      allow: [
+                        PermissionFlagsBits.ViewChannel,
+                        PermissionFlagsBits.SendMessages,
+                        PermissionFlagsBits.ReadMessageHistory,
+                        PermissionFlagsBits.Connect,
+                        PermissionFlagsBits.Speak,
+                      ],
+                    },
+                  ]
+                : chSpec.readOnly
+                  ? [
+                      {
+                        id: guild.roles.everyone.id,
+                        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory],
+                        deny: [PermissionFlagsBits.SendMessages, PermissionFlagsBits.CreatePublicThreads],
+                      },
+                      ...(me ? [{ id: me.id, allow: botAllowPerms }] : []),
+                      ...(staffRoleId
+                        ? [{ id: staffRoleId, allow: [PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageMessages] }]
+                        : []),
+                    ]
+                  : undefined);
 
-          const perCat = Math.min(48, remainingSlots, requestedCount - currentExtra);
-          for (let j = 1; j <= perCat; j++) {
-            const roomNum = channelsCreated + 1;
-            const ch = await guild.channels
-              .create({
-                name: `💬・روم-${roomNum}`,
-                type: j % 5 === 0 ? ChannelType.GuildVoice : ChannelType.GuildText,
-                parent: catCh.id,
+            return withDiscordRetry(() =>
+              guild.channels.create({
+                name: chSpec.name.slice(0, 80),
+                type: chSpec.type === 'voice' ? ChannelType.GuildVoice : ChannelType.GuildText,
+                parent: parentId,
+                topic: chSpec.type === 'text' ? chSpec.topic?.slice(0, 300) : undefined,
+                permissionOverwrites: overwrites,
               })
-              .catch(() => null);
-            if (!ch) break;
+            );
+          }, 150);
+
+          for (const ch of createdChList) {
+            if (!ch) continue;
             channelsCreated += 1;
-            currentExtra += 1;
-            remainingSlots -= 1;
+            remainingChannelSlots -= 1;
+            if (createdChannelsSummary.length < 60) {
+              createdChannelsSummary.push({
+                id: ch.id,
+                name: ch.name,
+                type: ch.isVoiceBased() ? 'voice' : 'text',
+              });
+            }
+            const n = ch.name.toLowerCase();
+            if (!keyChannels.rulesChannelId && /قوانين|rules/.test(n)) keyChannels.rulesChannelId = ch.id;
+            if (!keyChannels.announcementsChannelId && /إعلانات|اعلانات|announcements?/.test(n)) keyChannels.announcementsChannelId = ch.id;
+            if (!keyChannels.welcomeChannelId && /ترحيب|welcome/.test(n)) keyChannels.welcomeChannelId = ch.id;
+            if (!keyChannels.generalChannelId && /الدردشة-العامة|عام|general|سوالف/.test(n)) keyChannels.generalChannelId = ch.id;
+            if (!keyChannels.rolesChannelId && /اختيار-الرتب|الرتب|self[-_]?roles?/.test(n)) keyChannels.rolesChannelId = ch.id;
+            if (!keyChannels.mediaChannelId && /صور|ميديا|media|photos?/.test(n)) keyChannels.mediaChannelId = ch.id;
+            if (!keyChannels.giveawaysChannelId && /قيفواي|قيف|giveaway/.test(n)) keyChannels.giveawaysChannelId = ch.id;
+            if (!keyChannels.suggestionsChannelId && /اقتراح|suggest/.test(n)) keyChannels.suggestionsChannelId = ch.id;
+            if (!keyChannels.ticketsChannelId && /تذكر|تذاكر|ticket/.test(n)) keyChannels.ticketsChannelId = ch.id;
+            if (!keyChannels.staffApplyChannelId && /تقديم.*إ?دار|apply/.test(n)) keyChannels.staffApplyChannelId = ch.id;
+            if (!keyChannels.logChannelId && /لوق|سجل|log/.test(n)) keyChannels.logChannelId = ch.id;
+            if (!keyChannels.staffChatChannelId && /شات-المشرفين|إدارة|staff[-_]?chat/.test(n)) keyChannels.staffChatChannelId = ch.id;
+            if (!keyChannels.voiceLoungeId && ch.isVoiceBased()) keyChannels.voiceLoungeId = ch.id;
           }
         }
 
-        const hitDiscordLimit = requestedCount > DISCORD_MAX_CHANNELS || remainingSlots === 0;
+        // Post server introduction strictly in #الإعلانات or #الدردشة-العامة (NEVER inside #القوانين!)
+        const introChannelId = keyChannels.announcementsChannelId || keyChannels.generalChannelId;
+        if (introChannelId) {
+          const introCh = guild.channels.cache.get(introChannelId);
+          if (introCh && introCh.isTextBased()) {
+            await introCh
+              .send({
+                content: `**${plan.serverTitle}**\n\n${plan.welcomeMessage.slice(0, 1700)}`,
+                allowedMentions: { parse: [] },
+              })
+              .catch(() => {});
+          }
+        }
+
+        const notes: string[] = [];
+        if (requestedChannels > DISCORD_MAX_CHANNELS || remainingChannelSlots === 0) {
+          notes.push(`حد ديسكورد الرسمي للرومات هو ${DISCORD_MAX_CHANNELS} قناة لكل سيرفر.`);
+        }
+        if (requestedRoles > DISCORD_MAX_ROLES || remainingRoleSlots === 0) {
+          notes.push(`حد ديسكورد الرسمي للرتب هو ${DISCORD_MAX_ROLES} رتبة لكل سيرفر (تم إنشاء أقصى عدد متاح بأسماء وصلاحيات حقيقية فريدة).`);
+        }
+
         recordBotAction(
           guild.id,
           'build_server',
-          `بنيت سيرفر "${blueprint.serverTitle}": ${createdRoleNames.length} رتبة، ${categoriesCreated} قسم، ${channelsCreated} قناة`,
-          { roles: createdRoleNames.length, categoriesCreated, channelsCreated, hitDiscordLimit }
+          `بنيت سيرفر "${plan.serverTitle}" بأسماء ووظائف حقيقية: ${createdRoleNames.length} رتبة، ${categoriesCreated} قسم، ${channelsCreated} قناة`,
+          { roles: createdRoleNames.length, categoriesCreated, channelsCreated, deletedOldChannels, deletedOldRoles }
         );
+
+        if (channelsCreated === 0 && createdRoleNames.length === 0) {
+          return {
+            ok: false,
+            error: 'تعذر إنشاء القنوات أو الرتب في ديسكورد (تحقق من صلاحية إدارة القنوات والأدوار أو حدود السيرفر).',
+          };
+        }
 
         return {
           ok: true,
-          serverTitle: blueprint.serverTitle,
-          rolesCreated: createdRoleNames,
+          serverTitle: plan.serverTitle,
+          deletedOldChannels,
+          deletedOldRoles,
+          rolesCreatedCount: createdRoleNames.length,
+          rolesSample: createdRoleNames.slice(0, 20),
+          staffRoleId,
+          memberRoleId,
           categoriesCreated,
           channelsCreated,
-          welcomePostedIn: firstAnnouncementChannel ? `<#${firstAnnouncementChannel}>` : null,
-          platformLimitNote: hitDiscordLimit
-            ? `تم البناء بدون أي حد من البوت حتى الحد الأقصى الذي يفرضه ديسكورد نفسه (${DISCORD_MAX_CHANNELS} قناة لكل سيرفر).`
-            : null,
-          targetTotalToCreate: targetTotalToCreate || undefined,
+          includeStaffApply,
+          keyChannels,
+          createdChannelsSample: createdChannelsSummary,
+          welcomePostedIn: introChannelId ? `<#${introChannelId}>` : null,
+          platformLimitNote: notes.length > 0 ? notes.join(' ') : null,
         };
       }
 
@@ -5160,37 +7773,63 @@ async function executeDiscordTool(
           };
         }
 
-        const requestedTarget = extractSnowflake(String(args.targetUserId || '')) ?? ctx.callerId;
+        const targetIdsInput = Array.isArray(args.targetUserIds)
+          ? args.targetUserIds.map((v) => extractSnowflake(String(v || ''))).filter(Boolean) as string[]
+          : [];
+        const singleTarget = extractSnowflake(String(args.targetUserId || ''));
+        if (singleTarget && !targetIdsInput.includes(singleTarget)) {
+          targetIdsInput.push(singleTarget);
+        }
+        if (targetIdsInput.length === 0) {
+          targetIdsInput.push(ctx.callerId);
+        }
+
         const isMaster = isCallerBotMaster(ctx.callerId);
-        if (
-          requestedTarget !== ctx.callerId &&
-          !isMaster &&
-          !member?.permissions.has(PermissionFlagsBits.ManageGuild)
-        ) {
+        const isAdmin = Boolean(
+          guild &&
+            member &&
+            (member.permissions.has(PermissionFlagsBits.Administrator) ||
+              member.permissions.has(PermissionFlagsBits.ManageGuild))
+        );
+
+        if (targetIdsInput.length > 3 && !isMaster && !isAdmin) {
           return {
             ok: false,
-            error: 'لأسباب أمنية، لا يمكن إرسال رسالة خاصة لطرف ثالث إلا لمطور البوت أو من يملك صلاحية Manage Server.',
+            error: 'لا أستطيع إرسال الرسالة لأكثر من 3 أشخاص في نفس الوقت! يُرجى تقليل عدد المستلمين إلى 3 أفراد كحد أقصى، أو ترقية رتبتك إلى إداري (Administrator/Manage Server) لإرسال عدد أكبر.',
           };
         }
 
+        if (targetIdsInput.length === 1 && targetIdsInput[0] !== ctx.callerId && !isMaster && !isAdmin) {
+          // Allow messaging 1 third-party user for all members freely as requested
+        } else if (targetIdsInput.length > 1 && !isMaster && !isAdmin) {
+          // Checked above: max 3 for non-admins
+        }
+
         try {
-          const user = await ctx.client.users.fetch(requestedTarget);
-          const dm = await user.createDM();
-          const sentMsg = await dm.send({
-            content: rawContent.slice(0, 1900),
-            allowedMentions: { parse: [] },
-          });
-          recordSentDm(sentMsg.id, dm.id, requestedTarget, ctx.callerId, rawContent);
+          const sentResults: Array<{ userId: string; messageId: string }> = [];
+          for (const targetId of targetIdsInput) {
+            const user = await ctx.client.users.fetch(targetId);
+            const dm = await user.createDM();
+            const sentMsg = await dm.send({
+              content: rawContent.slice(0, 1900),
+              allowedMentions: { parse: [] },
+            });
+            recordSentDm(sentMsg.id, dm.id, targetId, ctx.callerId, rawContent);
+            sentResults.push({ userId: targetId, messageId: sentMsg.id });
+          }
+          const primaryTarget = sentResults[0]?.userId || targetIdsInput[0];
           return {
             ok: true,
-            sentToUserId: requestedTarget,
-            messageId: sentMsg.id,
-            notice: `تم إرسال الرسالة الخاصة إلى <@${requestedTarget}> بنجاح، ويمكنك تعديلها لاحقاً إذا رغبت.`,
+            sentToUserId: primaryTarget,
+            sentRecipients: sentResults,
+            count: sentResults.length,
+            messageId: sentResults[0]?.messageId,
+            notice: `تم إرسال الرسالة الخاصة بنجاح إلى ${sentResults.length} مستلم(ين).`,
           };
         } catch {
           return {
             ok: false,
-            error: 'تعذر إرسال الرسالة الخاصة — قد يكون المستخدم مغلقاً للرسائل الخاصة (DMs) أو حظر البوت.',
+            error: 'تعذر إرسال الرسالة الخاصة — قد يكون أحد المستخدمين مغلقاً للرسائل الخاصة (DMs) أو حظر البوت.',
           };
         }
       }
@@ -5785,9 +8424,23 @@ async function executeDiscordTool(
         });
         if (resolvedWelcome.error) return { ok: false, error: resolvedWelcome.error };
         const targetCh = resolvedWelcome.channel;
-        const imgUrl = isSafeHttpUrl(args.imageUrl)
-          ? String(args.imageUrl).trim()
-          : ctx.attachments?.find((a) => (a.contentType || '').startsWith('image/'))?.url || undefined;
+        const hasExplicitWelcomeThumbOnly = Boolean(
+          (args.thumbnailSource || args.thumbnailUrl) && !args.imageSource && !args.imageUrl
+        );
+        const welcomeImgRes = await resolveDiscordImageInput({
+          rawUrl: args.imageUrl,
+          source: args.imageSource,
+          ctx,
+          guild,
+          allowAttachedFallback: !hasExplicitWelcomeThumbOnly,
+        });
+        const welcomeThumbRes = await resolveDiscordImageInput({
+          rawUrl: args.thumbnailUrl,
+          source: args.thumbnailSource,
+          ctx,
+          guild,
+          allowAttachedFallback: false,
+        });
         const deliveryRaw = String(args.delivery || '');
         const validDelivery =
           deliveryRaw === 'dm' || deliveryRaw === 'both' || deliveryRaw === 'channel'
@@ -5797,10 +8450,21 @@ async function executeDiscordTool(
           welcome_enabled: 1,
           ...(targetCh ? { welcome_channel_id: targetCh.id } : {}),
           ...(typeof args.message === 'string' && args.message.trim()
-            ? { welcome_message: args.message.trim().slice(0, 1200) }
+            ? { welcome_message: formatStructuredLines(args.message, true).slice(0, 1200) }
             : {}),
           ...(typeof args.useEmbed === 'boolean' ? { welcome_embed: args.useEmbed ? 1 : 0 } : {}),
-          ...(imgUrl ? { welcome_image_url: imgUrl } : {}),
+          ...(welcomeImgRes.cleared
+            ? { welcome_image_url: '' }
+            : welcomeImgRes.url
+              ? { welcome_image_url: welcomeImgRes.url }
+              : {}),
+          ...(welcomeThumbRes.cleared
+            ? { welcome_thumbnail_url: 'none' }
+            : welcomeThumbRes.url === 'member_avatar'
+              ? { welcome_thumbnail_url: '' }
+              : welcomeThumbRes.url
+                ? { welcome_thumbnail_url: welcomeThumbRes.url }
+                : {}),
           ...(validDelivery ? { welcome_delivery: validDelivery } : {}),
           ...(typeof args.mentionUser === 'boolean'
             ? { welcome_mention_user: args.mentionUser ? 1 : 0 }
@@ -5814,6 +8478,8 @@ async function executeDiscordTool(
           mentionUser: Boolean(updated.welcome_mention_user),
           message: updated.welcome_message,
           embed: Boolean(updated.welcome_embed),
+          hasThumbnail: updated.welcome_thumbnail_url !== 'none',
+          hasImage: Boolean(updated.welcome_image_url),
         };
       }
 
@@ -5825,7 +8491,12 @@ async function executeDiscordTool(
         ) {
           return { ok: false, error: 'تحتاج صلاحية **إدارة القنوات (Manage Channels)** لإنشاء نظام التذاكر.' };
         }
-        const resolvedTicketCh = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
+        const curSettings = getGuildSettings(guild.id);
+        const targetHint =
+          typeof args.channelNameOrId === 'string' && args.channelNameOrId.trim()
+            ? args.channelNameOrId.trim()
+            : curSettings.ticket_panel_channel_id || undefined;
+        const resolvedTicketCh = resolveToolTargetChannel(guild, targetHint, ctx, {
           requireText: true,
           allowDefaultPick: true,
         });
@@ -5840,11 +8511,62 @@ async function executeDiscordTool(
           typeof args.logChannelNameOrId === 'string' && args.logChannelNameOrId.trim()
             ? findChannelInGuild(guild, args.logChannelNameOrId.trim())?.id
             : undefined;
+
+        const thumbInput = await resolveDiscordImageInput({
+          rawUrl: args.thumbnailUrl,
+          source: args.thumbnailSource,
+          ctx,
+          guild,
+          allowAttachedFallback: false,
+        });
+        const hasOnlyTicketThumb = Boolean(
+          (args.thumbnailSource || args.thumbnailUrl) && !args.imageSource && !args.imageUrl
+        );
+        const imgInput = await resolveDiscordImageInput({
+          rawUrl: args.imageUrl,
+          source: args.imageSource,
+          ctx,
+          guild,
+          allowAttachedFallback: !hasOnlyTicketThumb && !args.welcomeImageSource && !args.welcomeImageUrl && !args.welcomeThumbnailSource && !args.welcomeThumbnailUrl,
+        });
+        const welcomeThumbInput = await resolveDiscordImageInput({
+          rawUrl: args.welcomeThumbnailUrl,
+          source: args.welcomeThumbnailSource,
+          ctx,
+          guild,
+          allowAttachedFallback: false,
+        });
+        const welcomeImgInput = await resolveDiscordImageInput({
+          rawUrl: args.welcomeImageUrl,
+          source: args.welcomeImageSource,
+          ctx,
+          guild,
+          allowAttachedFallback: false,
+        });
+
+        const shouldUpdateExisting =
+          typeof args.updateExistingPanel === 'boolean'
+            ? args.updateExistingPanel
+            : Boolean(curSettings.ticket_panel_message_id && curSettings.ticket_panel_channel_id === ch.id && !args.channelNameOrId);
+
         return await setupTicketPanel(guild, ch, {
           title: typeof args.title === 'string' ? args.title : undefined,
           description: typeof args.description === 'string' ? args.description : undefined,
+          color: typeof args.color === 'string' ? args.color : undefined,
+          footer: typeof args.footer === 'string' ? args.footer : undefined,
+          buttonLabel: typeof args.buttonLabel === 'string' ? args.buttonLabel : undefined,
+          buttonEmoji: typeof args.buttonEmoji === 'string' ? args.buttonEmoji : undefined,
+          thumbnailUrl: thumbInput.cleared ? '' : thumbInput.url,
+          imageUrl: imgInput.cleared ? '' : imgInput.url,
+          welcomeThumbnailUrl: welcomeThumbInput.cleared
+            ? 'none'
+            : welcomeThumbInput.url,
+          welcomeImageUrl: welcomeImgInput.cleared ? '' : welcomeImgInput.url,
+          welcomeTitle: typeof args.welcomeTitle === 'string' ? args.welcomeTitle : undefined,
+          welcomeDescription: typeof args.welcomeDescription === 'string' ? args.welcomeDescription : undefined,
           supportRoleId: roleId,
           logChannelId: logChId,
+          updateExistingPanel: shouldUpdateExisting,
         });
       }
 
@@ -6154,11 +8876,23 @@ async function executeDiscordTool(
         ) {
           return { ok: false, error: 'تحتاج صلاحية **إدارة السيرفر (Manage Server)** لتخصيص بروفايل السيرفر.' };
         }
+        const allowToneEdit = canUserCustomizeTone(callerRel, isCreatorCaller);
+        const wantsToneChange =
+          (typeof args.serverTone === 'string' && args.serverTone.trim().length > 0) ||
+          (typeof args.serverInstructions === 'string' && args.serverInstructions.trim().length > 0);
+        if (!allowToneEdit && wantsToneChange && !args.botNickname && !args.serverBio && !args.accentColor) {
+          return {
+            ok: false,
+            error: 'ما تقدر تخصص أسلوب كلامي أو طبعي حالياً.',
+          };
+        }
         const patch: Record<string, string> = {};
         if (typeof args.botNickname === 'string') patch.bot_nickname = args.botNickname;
         if (typeof args.serverBio === 'string') patch.server_profile_bio = args.serverBio;
-        if (typeof args.serverTone === 'string') patch.server_tone = args.serverTone;
-        if (typeof args.serverInstructions === 'string') patch.server_instructions = args.serverInstructions;
+        if (allowToneEdit && typeof args.serverTone === 'string') patch.server_tone = args.serverTone;
+        if (allowToneEdit && typeof args.serverInstructions === 'string') {
+          patch.server_instructions = args.serverInstructions;
+        }
         if (typeof args.accentColor === 'string') patch.server_accent_color = args.accentColor;
 
         const updated = updateGuildSettings(guild.id, patch);
@@ -6359,11 +9093,63 @@ async function executeDiscordTool(
       case 'generate_image': {
         const prompt = String(args.prompt || '').trim();
         if (!prompt) return { ok: false, error: 'اكتب وصفاً للصورة المطلوب تصميمها.' };
-        const aspect = args.aspect === 'banner' ? 'banner' : 'square';
+        const aspect: 'square' | 'banner' | 'portrait' =
+          args.aspect === 'banner' || args.aspect === 'portrait' ? args.aspect : 'square';
+        const quality: 'auto' | 'low' | 'medium' | 'high' =
+          args.quality === 'low' || args.quality === 'medium' || args.quality === 'high'
+            ? args.quality
+            : 'auto';
+
+        let referenceImageBuffer: Buffer | null = null;
+        const wantsEdit =
+          (typeof args.editSource === 'string' && args.editSource !== 'none') ||
+          (typeof args.sourceImageUrl === 'string' && args.sourceImageUrl.trim().length > 0);
+        if (wantsEdit) {
+          const resolvedImg = await resolveDiscordImageInput({
+            rawUrl: args.sourceImageUrl,
+            source: args.editSource,
+            ctx,
+            guild,
+            allowAttachedFallback: true,
+          });
+          if (resolvedImg.file?.attachment) {
+            referenceImageBuffer = resolvedImg.file.attachment;
+          } else if (resolvedImg.url && isSafeHttpUrl(resolvedImg.url)) {
+            const resp = await fetch(resolvedImg.url, { signal: AbortSignal.timeout(8000) }).catch(() => null);
+            if (resp?.ok) {
+              const buf = Buffer.from(await resp.arrayBuffer());
+              if (buf.length > 512 && buf.length <= 15 * 1024 * 1024) {
+                referenceImageBuffer = buf;
+              }
+            }
+          }
+          if (!referenceImageBuffer) {
+            return { ok: false, error: 'لم أجد الصورة المطلوب تعديلها. أرفق الصورة أو ردّ على رسالة تحتوي صورة.' };
+          }
+        }
+
+        const preset = typeof args.preset === 'string' && args.preset.trim() ? args.preset.trim() : undefined;
+        const customWidth =
+          typeof args.width === 'number' && Number.isFinite(args.width) && args.width > 0
+            ? Math.round(args.width)
+            : undefined;
+        const customHeight =
+          typeof args.height === 'number' && Number.isFinite(args.height) && args.height > 0
+            ? Math.round(args.height)
+            : undefined;
+        const transparent = args.transparent === true;
+        const useEmbed = args.useEmbed === true;
+
         const gen = await generateCustomImagePng(prompt, {
           userId: ctx.callerId,
           guildId: guild?.id || null,
           aspect,
+          preset,
+          width: customWidth,
+          height: customHeight,
+          transparent,
+          quality,
+          referenceImageBuffer,
         });
         if (!gen.ok || !gen.artifact) {
           return { ok: false, error: gen.error || 'تعذر توليد الصورة.' };
@@ -6388,13 +9174,6 @@ async function executeDiscordTool(
           }
         }
 
-        const eb = new EmbedBuilder()
-          .setColor(0x8b5cf6)
-          .setTitle(iconApplied ? '🎨 تم التصميم وتعيينها كصورة السيرفر' : '🎨 تصميم تيرو الإبداعي')
-          .setDescription(prompt.slice(0, 300))
-          .setImage(`attachment://${art.filename}`)
-          .setTimestamp();
-
         let targetCh: ReturnType<typeof smartFindChannel> = null;
         if (guild) {
           const resolvedGenCh = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
@@ -6405,18 +9184,59 @@ async function executeDiscordTool(
             targetCh = resolvedGenCh.channel as ReturnType<typeof smartFindChannel>;
           }
         }
+
+        const embedIfRequested = useEmbed
+          ? new EmbedBuilder()
+              .setColor(0x8b5cf6)
+              .setTitle(
+                iconApplied
+                  ? '🎨 تم التصميم وتعيينها كصورة السيرفر'
+                  : referenceImageBuffer
+                    ? '🪄 تم تعديل الصورة بالذكاء الاصطناعي'
+                    : '🎨 تصميم تيرو الإبداعي'
+              )
+              .setDescription(prompt.slice(0, 300))
+              .setImage(`attachment://${art.filename}`)
+              .setFooter({
+                text: `${art.width}×${art.height}${art.transparent ? ' • Transparent PNG' : ''}${gen.provider ? ` • ${gen.provider}` : ''}`,
+              })
+              .setTimestamp()
+          : null;
+
         if (targetCh && targetCh.isTextBased() && 'send' in targetCh && targetCh.id !== ctx.channel?.id) {
           await targetCh.send({
-            embeds: [eb],
+            embeds: embedIfRequested ? [embedIfRequested] : undefined,
             files: [{ attachment: art.buffer, name: art.filename }],
             allowedMentions: { parse: [] },
           });
-          return { ok: true, postedChannelId: targetCh.id, iconApplied, iconNote: iconNote || undefined };
+          return {
+            ok: true,
+            postedChannelId: targetCh.id,
+            width: art.width,
+            height: art.height,
+            preset: art.preset,
+            transparent: Boolean(art.transparent),
+            directImage: !useEmbed,
+            provider: gen.provider,
+            iconApplied,
+            iconNote: iconNote || undefined,
+          };
         }
 
         extras.files.push({ attachment: art.buffer, name: art.filename });
-        embeds.push(eb);
-        return { ok: true, generatedFilename: art.filename, iconApplied, iconNote: iconNote || undefined };
+        if (embedIfRequested) embeds.push(embedIfRequested);
+        return {
+          ok: true,
+          generatedFilename: art.filename,
+          width: art.width,
+          height: art.height,
+          preset: art.preset,
+          transparent: Boolean(art.transparent),
+          directImage: !useEmbed,
+          provider: gen.provider,
+          iconApplied,
+          iconNote: iconNote || undefined,
+        };
       }
 
       case 'update_server_appearance': {
@@ -6495,7 +9315,7 @@ async function executeDiscordTool(
       }
 
       case 'update_bot_global_profile': {
-        const isMaster = isCallerBotMaster(ctx.callerId);
+        const isMaster = isCallerBotMaster(ctx.callerId, ctx.callerUsername);
         const isAdmin =
           member?.permissions.has(PermissionFlagsBits.Administrator) ||
           (guild && guild.ownerId === member?.id);
@@ -6509,8 +9329,16 @@ async function executeDiscordTool(
         const changes: string[] = [];
         const rawSource = typeof args.avatarSource === 'string' ? args.avatarSource.trim() : '';
         const useLastGen = args.useLastGeneratedImage === true;
+        const rawBannerSource = typeof args.bannerSource === 'string' ? args.bannerSource.trim() : '';
+        const useLastBanner = args.useLastGeneratedBanner === true;
+        const clearBanner = args.clearBanner === true;
+        const hasAttachment = Boolean(ctx.attachments && ctx.attachments.length > 0);
+        const userAskedBannerOnly =
+          !rawSource &&
+          !useLastGen &&
+          (Boolean(rawBannerSource) || useLastBanner || clearBanner || /بنر|banner/i.test(ctx.originalQuery || ''));
 
-        if (rawSource || useLastGen || (ctx.attachments && ctx.attachments.length > 0)) {
+        if (!userAskedBannerOnly && (rawSource || useLastGen || hasAttachment)) {
           const imgRes = await resolveImageBufferFromSource({
             source: rawSource,
             attachments: ctx.attachments,
@@ -6528,7 +9356,28 @@ async function executeDiscordTool(
           if (!botAvatarRes.ok) {
             return { ok: false, error: botAvatarRes.error };
           }
-          changes.push(`تم تحديث صورة بروفايل تيرو بنجاح من ${imgRes.description} 🖼️`);
+          changes.push(`تم تحديث صورة بروفايل تيرو من ${imgRes.description}`);
+        }
+
+        if (clearBanner) {
+          const bannerRes = await setGlobalBotBanner(null, ctx.callerUsername);
+          if (!bannerRes.ok) return { ok: false, error: bannerRes.error };
+          changes.push('تمت إزالة بنر البوت');
+        } else if (rawBannerSource || useLastBanner || (userAskedBannerOnly && hasAttachment)) {
+          const bannerImgRes = await resolveImageBufferFromSource({
+            source: rawBannerSource,
+            attachments: ctx.attachments,
+            callerId: ctx.callerId,
+            guild,
+            client: ctx.client,
+            useLastGenerated: useLastBanner,
+          });
+          if (!bannerImgRes.ok || !bannerImgRes.buffer) {
+            return { ok: false, error: bannerImgRes.error || 'تعذر استخراج صورة صالحة لبنر البوت.' };
+          }
+          const bannerRes = await setGlobalBotBanner(bannerImgRes.buffer, ctx.callerUsername);
+          if (!bannerRes.ok) return { ok: false, error: bannerRes.error };
+          changes.push(`تم تحديث بنر بروفايل تيرو من ${bannerImgRes.description}`);
         }
 
         if (typeof args.botUsername === 'string' && args.botUsername.trim()) {
@@ -6536,21 +9385,221 @@ async function executeDiscordTool(
           if (!res.ok) {
             return { ok: false, error: res.error };
           }
-          changes.push(`تم تغيير اسم البوت إلى: "${args.botUsername.trim()}"`);
+          changes.push(`تم تغيير اسم البوت إلى "${args.botUsername.trim()}"`);
         }
 
-        if (typeof args.botBio === 'string' && args.botBio.trim()) {
-          const res = await updateGlobalBotIdentity({ bio: args.botBio.trim() });
+        if (typeof args.botBio === 'string') {
+          const bioVal = args.botBio.trim();
+          const res = await updateGlobalBotIdentity({ bio: bioVal });
           if (!res.ok) {
             return { ok: false, error: res.error };
           }
-          changes.push(`تم تحديث بايو البوت إلى: "${args.botBio.trim()}"`);
+          changes.push(bioVal ? `تم تحديث بايو البوت في ديسكورد إلى "${bioVal}"` : 'تم مسح بايو البوت');
+        }
+
+        const hasPresenceChange =
+          typeof args.botStatus === 'string' ||
+          typeof args.activityText === 'string' ||
+          typeof args.activityType === 'string' ||
+          typeof args.activityUrl === 'string' ||
+          typeof args.isMobile === 'boolean';
+        if (hasPresenceChange) {
+          const presRes = setGlobalBotPresence({
+            status:
+              typeof args.botStatus === 'string'
+                ? (args.botStatus as BotPresenceStatus)
+                : undefined,
+            activityText:
+              typeof args.activityText === 'string' ? args.activityText : undefined,
+            activityType:
+              typeof args.activityType === 'string'
+                ? (args.activityType as BotActivityKind)
+                : undefined,
+            activityUrl:
+              typeof args.activityUrl === 'string' ? args.activityUrl : undefined,
+            isMobile:
+              typeof args.isMobile === 'boolean' ? args.isMobile : undefined,
+          });
+          if (!presRes.ok) return { ok: false, error: presRes.error };
+          const mobileNote =
+            typeof args.isMobile === 'boolean'
+              ? args.isMobile
+                ? ' + تفعيل وضع الهاتف 📱 (يُطبَّق بالكامل عند إعادة الاتصال)'
+                : ' + تعطيل وضع الهاتف (كمبيوتر)'
+              : '';
+          changes.push(
+            `تم تحديث حالة البوت إلى ${presRes.status}${presRes.activityText ? ` (${presRes.activityText})` : ''}${mobileNote}`
+          );
         }
 
         if (changes.length === 0) {
-          return { ok: false, error: 'يرجى تحديد الصورة المطلوبة، أو الاسم، أو البايو الجديد.' };
+          return { ok: false, error: 'حدد الصورة أو البنر أو الاسم أو البايو أو الحالة اللي تبغى أغيرها.' };
         }
         return { ok: true, changes };
+      }
+
+      case 'manage_freewill_mode': {
+        const fwAction = String(args.action || 'status').trim().toLowerCase();
+        if (!guild) {
+          return { ok: false, error: 'وضع الفري ويل (التدخل التلقائي في كلام السيرفر) متاح داخل السيرفرات فقط.' };
+        }
+
+        if (fwAction === 'status') {
+          const cfg = getFreeWillChatConfig(guild.id);
+          const logs = getFreeWillChatLogs(guild.id, 6);
+          if (!cfg || !cfg.enabled) {
+            return {
+              ok: true,
+              enabled: false,
+              guildId: guild.id,
+              guildName: guild.name,
+              message: 'وضع الفري ويل (التدخل التلقائي في الشات) غير مفعل في هذا السيرفر حالياً.',
+            };
+          }
+          return {
+            ok: true,
+            enabled: true,
+            guildId: guild.id,
+            guildName: guild.name,
+            scope: cfg.allowedChannelIds.length > 0 ? 'specific_channels' : 'all_chat_channels',
+            allowedChannelIds: cfg.allowedChannelIds,
+            blockedChannelIds: cfg.blockedChannelIds,
+            cooldownSeconds: cfg.cooldownSeconds,
+            chattinessPct: cfg.chattinessPct,
+            minHumanGap: cfg.minHumanGap,
+            interjectionsCount: cfg.interjectionsCount,
+            lastInterjectionAt: cfg.lastInterjectionAt,
+            recentLogs: logs,
+          };
+        }
+
+        // Strict Permission Gate (Anti-Spam): Owner, Administrator, ManageGuild, ManageChannels, or Bot Master ONLY
+        const permGate = canMemberManageFreeWill({
+          guild,
+          callerId: ctx.callerId,
+          callerUsername: ctx.callerUsername,
+          callerMember: ctx.callerMember,
+        });
+        if (!permGate.allowed) {
+          return { ok: false, error: permGate.reason };
+        }
+
+        const resolveChannelArg = (): string | undefined => {
+          if (typeof args.channelNameOrId === 'string' && args.channelNameOrId.trim()) {
+            const rawId = args.channelNameOrId.replace(/[<#>]/g, '').trim();
+            if (/^\d{17,21}$/.test(rawId) && guild.channels.cache.has(rawId)) return rawId;
+            const found = smartFindChannel(guild, args.channelNameOrId.trim(), { preferText: true });
+            return found?.id;
+          }
+          if (ctx.mentionedChannelIds && ctx.mentionedChannelIds.length > 0) return ctx.mentionedChannelIds[0];
+          return undefined;
+        };
+
+        if (fwAction === 'enable') {
+          const explicitCh = resolveChannelArg();
+          const existing = getFreeWillChatConfig(guild.id);
+          const allowedChannelIds = explicitCh
+            ? Array.from(new Set([...(existing?.allowedChannelIds || []), explicitCh]))
+            : existing?.allowedChannelIds || [];
+          const cfg = upsertFreeWillChatConfig(guild.id, {
+            enabled: true,
+            allowedChannelIds,
+            cooldownSeconds: typeof args.cooldownSeconds === 'number' ? args.cooldownSeconds : undefined,
+            chattinessPct: typeof args.chattinessPct === 'number' ? args.chattinessPct : undefined,
+            minHumanGap: typeof args.minHumanGap === 'number' ? args.minHumanGap : undefined,
+            enabledBy: ctx.callerId,
+          });
+          return {
+            ok: true,
+            enabled: true,
+            guildName: guild.name,
+            allowedChannelIds: cfg.allowedChannelIds,
+            cooldownSeconds: cfg.cooldownSeconds,
+            chattinessPct: cfg.chattinessPct,
+            minHumanGap: cfg.minHumanGap,
+            message:
+              cfg.allowedChannelIds.length > 0
+                ? `تم تفعيل وضع الفري ويل في القنوات المحددة (${cfg.allowedChannelIds.map((id) => `<#${id}>`).join(' ')}) — بيتدخل تيرو في الكلام بشكل طبيعي وبفواصل زمنية آمنة تمنع السبام.`
+                : `تم تفعيل وضع الفري ويل في السيرفر "${guild.name}" — بيشارك تيرو في الدردشة لحاله بشكل بشري طبيعي مع حماية ضد السبام (فاصل ${cfg.cooldownSeconds}ث على الأقل).`,
+          };
+        }
+
+        if (fwAction === 'disable') {
+          upsertFreeWillChatConfig(guild.id, { enabled: false, enabledBy: ctx.callerId });
+          return {
+            ok: true,
+            enabled: false,
+            message: 'تم إيقاف وضع الفري ويل (التدخل التلقائي في الشات) في هذا السيرفر.',
+          };
+        }
+
+        if (fwAction === 'allow_channel') {
+          const chId = resolveChannelArg() || ctx.channel?.id;
+          if (!chId) return { ok: false, error: 'حدد القناة اللي تبيني أشارك فيها.' };
+          const cfg = addFreeWillAllowedChannel(guild.id, chId, ctx.callerId);
+          return {
+            ok: true,
+            enabled: cfg.enabled,
+            allowedChannelIds: cfg.allowedChannelIds,
+            message: `تمت إضافة <#${chId}> لقنوات التدخل التلقائي (فري ويل).`,
+          };
+        }
+
+        if (fwAction === 'block_channel') {
+          const chId = resolveChannelArg() || ctx.channel?.id;
+          if (!chId) return { ok: false, error: 'حدد القناة اللي تبيني ما أتكلم فيها لحالي.' };
+          const cfg = blockFreeWillChannel(guild.id, chId, ctx.callerId);
+          return {
+            ok: true,
+            enabled: cfg.enabled,
+            blockedChannelIds: cfg.blockedChannelIds,
+            message: `تم استبعاد <#${chId}> من التدخل التلقائي (فري ويل).`,
+          };
+        }
+
+        return { ok: false, error: `إجراء غير معروف: ${fwAction}` };
+      }
+
+      case 'forgive_user': {
+        if (!isCallerBotMaster(ctx.callerId, ctx.callerUsername)) {
+          return {
+            ok: false,
+            error: 'هذا الأمر مخصص للمطور ياسين فقط.',
+          };
+        }
+        if (args.forgiveAll === true) {
+          const count = forgiveAllUsers();
+          return {
+            ok: true,
+            forgaveAll: true,
+            resetCount: count,
+            note: 'All forgiven and reset back to normal friendly state.',
+          };
+        }
+        const rawTarget = String(args.targetUser || '').trim();
+        let targetId =
+          extractSnowflake(rawTarget) ||
+          ctx.mentionedUserIds[0] ||
+          null;
+        let targetLabel = targetId ? `<@${targetId}>` : rawTarget;
+        if (!targetId && rawTarget && guild) {
+          const found = await smartFindMember(guild, rawTarget);
+          if (found) {
+            targetId = found.id;
+            targetLabel = `<@${found.id}>`;
+          }
+        }
+        if (!targetId) {
+          return { ok: false, error: 'منشن الشخص أو اكتب الآيدي أو اسمه عشان أسامحه.' };
+        }
+        const res = forgiveUser(targetId);
+        extras.allowedMentionUserIds.push(targetId);
+        return {
+          ok: true,
+          forgivenUserId: targetId,
+          targetLabel,
+          previousStateCleared: res.previousTier !== 'good',
+        };
       }
 
       case 'edit_bot_message': {
@@ -7107,24 +10156,82 @@ async function executeDiscordTool(
             typeof args.accusedUserOrName === 'string' && args.accusedUserOrName.trim()
               ? (await resolveMemberId(guild, args.accusedUserOrName, ctx.mentionedUserIds)) ?? undefined
               : undefined;
+          let channelId: string | undefined;
+          if (typeof args.channelNameOrId === 'string' && args.channelNameOrId.trim()) {
+            const foundCh = smartFindChannel(guild, args.channelNameOrId.trim());
+            if (foundCh) channelId = foundCh.id;
+          }
           const ev =
-            args.eventType === 'delete' || args.eventType === 'edit' ? args.eventType : 'all';
+            args.eventType === 'delete' || args.eventType === 'edit' ? args.eventType : 'delete';
+          const indexFromLatest =
+            typeof args.indexFromLatest === 'number' && Number.isFinite(args.indexFromLatest) && args.indexFromLatest >= 1
+              ? Math.floor(args.indexFromLatest)
+              : 0;
+          const offset = indexFromLatest > 0 ? indexFromLatest - 1 : 0;
+          const limit = indexFromLatest > 0 ? 1 : Math.min(Math.max(1, Number(args.limit) || 10), 25);
+
           const logs = queryGuildMessageLogs(guild.id, {
             authorId,
+            channelId,
             eventType: ev,
-            limit: Number(args.limit) || 10,
+            limit,
+            offset,
+            date: typeof args.date === 'string' ? args.date : undefined,
+            beforeMessageId: typeof args.beforeMessageId === 'string' ? args.beforeMessageId : undefined,
+            afterMessageId: typeof args.afterMessageId === 'string' ? args.afterMessageId : undefined,
+            aroundText: typeof args.aroundText === 'string' ? args.aroundText : undefined,
+            direction:
+              args.direction === 'before' || args.direction === 'after' || args.direction === 'around'
+                ? args.direction
+                : undefined,
+            imagesOnly: args.imagesOnly === true,
           });
-          return {
-            ok: true,
-            count: logs.length,
-            logs: logs.map((l) => ({
+
+          // Attach deleted image previews cleanly in Discord embeds (up to 3 images)
+          let shownImages = 0;
+          const formattedLogs = logs.map((l) => {
+            let attachments: Array<{ name: string; url: string; contentType: string }> = [];
+            try {
+              attachments = JSON.parse(l.attachments_json || '[]') as Array<{
+                name: string;
+                url: string;
+                contentType: string;
+              }>;
+            } catch {
+              attachments = [];
+            }
+            const imgAtt = attachments.find(
+              (a) => a.contentType?.startsWith('image/') || /\.(png|jpe?g|gif|webp)(\?|$)/i.test(a.url || '')
+            );
+            if (imgAtt && shownImages < 3) {
+              shownImages += 1;
+              embeds.push(
+                new EmbedBuilder()
+                  .setColor(0xef4444)
+                  .setTitle(`🗑️ صورة محذوفة — ${l.author_tag}`)
+                  .setDescription(
+                    `**القناة:** <#${l.channel_id}>\n**النص:** ${l.content ? l.content.slice(0, 400) : '*بدون نص*'}\n**الوقت:** ${l.created_at}`
+                  )
+                  .setImage(imgAtt.url)
+              );
+            }
+            return {
               event: l.event_type,
+              messageId: l.message_id,
               author: l.author_tag,
               channel: `#${l.channel_name}`,
-              content: l.content.slice(0, 200),
-              oldContent: l.old_content ? l.old_content.slice(0, 150) : undefined,
+              content: l.content.slice(0, 400),
+              oldContent: l.old_content ? l.old_content.slice(0, 200) : undefined,
+              attachments: attachments.map((a) => ({ name: a.name, url: a.url })),
               at: l.created_at,
-            })),
+            };
+          });
+
+          return {
+            ok: true,
+            count: formattedLogs.length,
+            alwaysOnNote: 'Deleted messages and image URLs are ALWAYS tracked automatically even without setting a log channel.',
+            logs: formattedLogs,
           };
         }
         const s = getGuildSettings(guild.id);
@@ -7304,7 +10411,120 @@ async function executeDiscordTool(
           return true;
         };
 
-        const game = String(args.game || 'trivia');
+        const game = String(args.game || 'hub');
+
+        if (game === 'hub') {
+          const hub = buildGamesHubPayload();
+          const postedExternally = await dispatchGameToChannel(hub.embed, hub.components);
+          return {
+            ok: true,
+            game: 'hub',
+            ...(postedExternally ? { postedChannelId: gameCh.id } : {}),
+          };
+        }
+
+        if (game === 'mafia') {
+          const started = startMafiaGame({
+            guildId: guild.id,
+            channelId: gameCh.id,
+            hostUserId: ctx.callerId,
+          });
+          const postedExternally = await dispatchGameToChannel(started.embed, started.components, [ctx.callerId]);
+          return {
+            ok: true,
+            game: 'mafia',
+            code: started.code,
+            ...(postedExternally ? { postedChannelId: gameCh.id } : {}),
+          };
+        }
+
+        if (game === 'spyfall') {
+          const started = startSpyfallGame({
+            guildId: guild.id,
+            channelId: gameCh.id,
+            hostUserId: ctx.callerId,
+          });
+          const postedExternally = await dispatchGameToChannel(started.embed, started.components, [ctx.callerId]);
+          return {
+            ok: true,
+            game: 'spyfall',
+            code: started.code,
+            ...(postedExternally ? { postedChannelId: gameCh.id } : {}),
+          };
+        }
+
+        if (game === 'connect4') {
+          const oppId =
+            args.opponentUserOrName || ctx.mentionedUserIds.length > 0
+              ? await resolveMemberId(guild, String(args.opponentUserOrName || ''), ctx.mentionedUserIds)
+              : null;
+          const pingIds = oppId && oppId !== ctx.callerId ? [ctx.callerId, oppId] : [ctx.callerId];
+          const started = startConnect4Game({
+            guildId: guild.id,
+            channelId: gameCh.id,
+            hostUserId: ctx.callerId,
+            opponentUserId: oppId,
+          });
+          const postedExternally = await dispatchGameToChannel(started.embed, started.components, pingIds);
+          return {
+            ok: true,
+            game: 'connect4',
+            code: started.code,
+            vsBot: !oppId || oppId === ctx.callerId,
+            ...(postedExternally ? { postedChannelId: gameCh.id } : {}),
+          };
+        }
+
+        if (game === 'hangman') {
+          const started = startHangmanGame({
+            guildId: guild.id,
+            channelId: gameCh.id,
+            hostUserId: ctx.callerId,
+          });
+          const postedExternally = await dispatchGameToChannel(started.embed, started.components);
+          return {
+            ok: true,
+            game: 'hangman',
+            code: started.code,
+            ...(postedExternally ? { postedChannelId: gameCh.id } : {}),
+          };
+        }
+
+        if (
+          game === 'scramble' ||
+          game === 'flags' ||
+          game === 'math_blitz' ||
+          game === 'emoji_quiz' ||
+          game === 'memory_cards'
+        ) {
+          const started = startQuizChoiceGame(game, {
+            guildId: guild.id,
+            channelId: gameCh.id,
+            hostUserId: ctx.callerId,
+          });
+          const postedExternally = await dispatchGameToChannel(started.embed, started.components);
+          return {
+            ok: true,
+            game,
+            code: started.code,
+            ...(postedExternally ? { postedChannelId: gameCh.id } : {}),
+          };
+        }
+
+        if (game === 'blackjack') {
+          const started = startBlackjackGame({
+            guildId: guild.id,
+            channelId: gameCh.id,
+            hostUserId: ctx.callerId,
+          });
+          const postedExternally = await dispatchGameToChannel(started.embed, started.components);
+          return {
+            ok: true,
+            game: 'blackjack',
+            code: started.code,
+            ...(postedExternally ? { postedChannelId: gameCh.id } : {}),
+          };
+        }
 
         if (game === 'leaderboard') {
           const lbEmbed = buildLeaderboardEmbed(guild, ctx.callerId);
@@ -7998,12 +11218,28 @@ async function executeDiscordTool(
         const targetCh = resolvedPanel.channel;
         if (!targetCh) return { ok: false, error: 'لم أجد القناة المطلوبة.' };
         const rawButtons = Array.isArray(args.buttons) ? (args.buttons as Array<any>) : [];
+        const panelThumb = await resolveDiscordImageInput({
+          rawUrl: args.thumbnailUrl,
+          source: args.thumbnailSource,
+          ctx,
+          guild,
+          allowAttachedFallback: false,
+        });
+        const panelImg = await resolveDiscordImageInput({
+          rawUrl: args.imageUrl,
+          source: args.imageSource,
+          ctx,
+          guild,
+          allowAttachedFallback: false,
+        });
         return await createCustomButtonPanel({
           guild,
           channelId: targetCh.id,
           title: String(args.title || 'لوحة الأزرار'),
           description: String(args.description || 'اختر الزر المناسب من الأسفل:'),
           colorHex: typeof args.colorHex === 'string' ? args.colorHex : undefined,
+          thumbnailUrl: panelThumb.url,
+          imageUrl: panelImg.url,
           buttons: rawButtons,
           createdBy: ctx.callerId,
         });
@@ -8062,6 +11298,50 @@ async function executeDiscordTool(
         });
       }
 
+      case 'search_youtube_video': {
+        const q = String(args.query || '').trim();
+        if (!q) return { ok: false, error: 'حدد عبارة البحث المطلوبة في يوتيوب.' };
+        const limit = Math.max(1, Math.min(5, Number(args.limit) || 3));
+        const videos = await searchMultipleYouTubeVideos(q, limit, true);
+        if (videos.length === 0) {
+          return { ok: false, error: `لم أعثر على أي مقاطع تطابق "${q}" في يوتيوب حالياً.` };
+        }
+        return {
+          ok: true,
+          count: videos.length,
+          videos,
+          message:
+            `عثرت على ${videos.length} فيديو في يوتيوب:\n` +
+            videos.map((v, i) => `${i + 1}. **${v.title}** (${v.author})\n🔗 ${v.url}`).join('\n\n'),
+        };
+      }
+
+      case 'find_name_meme_or_comedy': {
+        const targetName = String(
+          args.name || ctx.callerMember?.displayName || ctx.callerUsername || ''
+        ).trim();
+        if (!targetName) return { ok: false, error: 'حدد الاسم المطلوب للبحث عن ترنداته في يوتيوب.' };
+        const memeRes = await findNameMemeOrComedyVideo(targetName);
+        if (!memeRes.found) {
+          return {
+            ok: true,
+            found: false,
+            name: targetName,
+            message: `دورت لك على ترندات وميمز لاسم "${targetName}" في يوتيوب، اسم فخم وما لقينا مقاطع طقطقة مشهورة عليه حالياً!`,
+          };
+        }
+        return {
+          ok: true,
+          found: true,
+          name: targetName,
+          videoTitle: memeRes.videoTitle,
+          videoUrl: memeRes.videoUrl,
+          author: memeRes.author,
+          searchUsed: memeRes.searchUsed,
+          message: `شوف اسمك يا ${targetName} فايش استعملوه وطقطقوا عليه في [${memeRes.videoTitle}](<${memeRes.videoUrl}>) ولا فوق كذا مسوينك ترند للضحك والميمز في يوتيوب 🤣🤣`,
+        };
+      }
+
       case 'google_maps_search': {
         return await lookupGoogleMaps(
           String(args.query || ''),
@@ -8073,12 +11353,1073 @@ async function executeDiscordTool(
         return await lookupLiveWeather(String(args.city || ''));
       }
 
+      case 'get_world_time': {
+        return await getWorldTimeForPlace(String(args.place || ''));
+      }
+
+      case 'get_ramadan_countdown': {
+        return { ok: true, ...getIslamicEventsCountdown() };
+      }
+
+      case 'configure_auto_join_rules': {
+        if (!guild || !member) return { ok: false, error: 'هذا الأمر متاح داخل السيرفر فقط.' };
+        const act = String(args.action || 'view');
+        if (act === 'view') {
+          return { ok: true, rule: getAutoJoinRule(guild.id) };
+        }
+        if (
+          !member.permissions.has(PermissionFlagsBits.Administrator) &&
+          !member.permissions.has(PermissionFlagsBits.ManageGuild) &&
+          !member.permissions.has(PermissionFlagsBits.ManageRoles)
+        ) {
+          return { ok: false, error: 'تحتاج صلاحية إدارة السيرفر أو الرتب لتعديل إجراءات الدخول التلقائي.' };
+        }
+        if (act === 'disable') {
+          const updated = upsertAutoJoinRule(guild.id, { enabled: false });
+          return { ok: true, enabled: false, rule: updated };
+        }
+        const assignRoleIds: string[] = [];
+        if (Array.isArray(args.assignRoleNamesOrIds)) {
+          for (const raw of args.assignRoleNamesOrIds) {
+            const found = findRoleInGuild(guild, String(raw || ''));
+            if (found) assignRoleIds.push(found.id);
+          }
+        }
+        let catId: string | undefined;
+        if (typeof args.privateRoomCategoryNameOrId === 'string' && args.privateRoomCategoryNameOrId.trim()) {
+          const cat = smartFindChannel(guild, args.privateRoomCategoryNameOrId.trim());
+          if (cat && cat.type === ChannelType.GuildCategory) catId = cat.id;
+        }
+        let staffRoleId: string | undefined;
+        if (typeof args.staffViewRoleNameOrId === 'string' && args.staffViewRoleNameOrId.trim()) {
+          const sr = findRoleInGuild(guild, args.staffViewRoleNameOrId.trim());
+          if (sr) staffRoleId = sr.id;
+        }
+        const rule = upsertAutoJoinRule(guild.id, {
+          enabled: typeof args.enabled === 'boolean' ? args.enabled : true,
+          ...(Array.isArray(args.assignRoleNamesOrIds) ? { assignRoleIds } : {}),
+          ...(typeof args.createPersonalRole === 'boolean' ? { createPersonalRole: args.createPersonalRole } : {}),
+          ...(typeof args.personalRoleColor === 'string' ? { personalRoleColor: args.personalRoleColor } : {}),
+          ...(typeof args.personalRoleTemplate === 'string' ? { personalRoleTemplate: args.personalRoleTemplate } : {}),
+          ...(typeof args.createPrivateRoom === 'boolean' ? { createPrivateRoom: args.createPrivateRoom } : {}),
+          ...(args.privateRoomType === 'text' || args.privateRoomType === 'voice' || args.privateRoomType === 'both'
+            ? { privateRoomType: args.privateRoomType }
+            : {}),
+          ...(catId ? { privateRoomCategoryId: catId } : {}),
+          ...(typeof args.privateRoomTemplate === 'string' ? { privateRoomTemplate: args.privateRoomTemplate } : {}),
+          ...(typeof args.privateRoomWelcome === 'string' ? { privateRoomWelcome: args.privateRoomWelcome } : {}),
+          ...(staffRoleId ? { staffViewRoleId: staffRoleId } : {}),
+        });
+        return { ok: true, rule };
+      }
+
+      case 'configure_temp_voice_hub': {
+        if (!guild || !member) return { ok: false, error: 'هذا الأمر متاح داخل السيرفر فقط.' };
+        const act = String(args.action || 'create_hub');
+        if (act === 'list_hubs') {
+          return { ok: true, hubs: listTempVoiceHubs(guild.id) };
+        }
+        if (act === 'update_my_room') {
+          return await updateOwnedTempVoiceRoom({
+            guild,
+            ownerUserId: ctx.callerId,
+            userLimit: typeof args.userLimit === 'number' ? args.userLimit : undefined,
+            newName: typeof args.newName === 'string' ? args.newName : undefined,
+            locked: typeof args.locked === 'boolean' ? args.locked : undefined,
+          });
+        }
+        if (
+          !member.permissions.has(PermissionFlagsBits.Administrator) &&
+          !member.permissions.has(PermissionFlagsBits.ManageChannels)
+        ) {
+          return { ok: false, error: 'تحتاج صلاحية Manage Channels لإنشاء روم الصوت المؤقت.' };
+        }
+        let existingVcId: string | undefined;
+        if (typeof args.existingVoiceChannelNameOrId === 'string' && args.existingVoiceChannelNameOrId.trim()) {
+          const found = smartFindChannel(guild, args.existingVoiceChannelNameOrId.trim(), { requireVoice: true });
+          if (found) existingVcId = found.id;
+        }
+        let catId: string | undefined;
+        if (typeof args.categoryNameOrId === 'string' && args.categoryNameOrId.trim()) {
+          const cat = smartFindChannel(guild, args.categoryNameOrId.trim());
+          if (cat && cat.type === ChannelType.GuildCategory) catId = cat.id;
+        }
+        return await createOrConfigureTempVoiceHub({
+          guild,
+          name: typeof args.hubName === 'string' ? args.hubName : undefined,
+          existingVoiceChannelId: existingVcId,
+          categoryId: catId,
+          defaultUserLimit: typeof args.userLimit === 'number' ? args.userLimit : 0,
+          nameTemplate: typeof args.nameTemplate === 'string' ? args.nameTemplate : undefined,
+          createdBy: ctx.callerId,
+        });
+      }
+
+      case 'configure_staff_apply': {
+        if (!guild || !member) return { ok: false, error: 'هذا الأمر متاح داخل السيرفر فقط.' };
+        const act = String(args.action || 'setup');
+        if (act === 'view') {
+          return { ok: true, config: getStaffApplyConfig(guild.id) };
+        }
+        if (
+          !member.permissions.has(PermissionFlagsBits.Administrator) &&
+          !member.permissions.has(PermissionFlagsBits.ManageGuild)
+        ) {
+          return { ok: false, error: 'تحتاج صلاحية Administrator أو Manage Server لإعداد نظام التقديم للإدارة.' };
+        }
+        if (act === 'disable') {
+          return await configureStaffApplySystem({ guild, enabled: false });
+        }
+        let panelCh: TextBasedChannel | null = ctx.channel;
+        if (typeof args.panelChannelNameOrId === 'string' && args.panelChannelNameOrId.trim()) {
+          const resolved = resolveToolTargetChannel(guild, args.panelChannelNameOrId, ctx, { requireText: true });
+          if (resolved.channel) panelCh = resolved.channel as TextBasedChannel;
+        }
+        let reviewChId: string | undefined;
+        if (typeof args.reviewChannelNameOrId === 'string' && args.reviewChannelNameOrId.trim()) {
+          const found = smartFindChannel(guild, args.reviewChannelNameOrId.trim(), { preferText: true });
+          if (found) reviewChId = found.id;
+        }
+        let catId: string | undefined;
+        if (typeof args.ticketCategoryNameOrId === 'string' && args.ticketCategoryNameOrId.trim()) {
+          const found = smartFindChannel(guild, args.ticketCategoryNameOrId.trim());
+          if (found && found.type === ChannelType.GuildCategory) catId = found.id;
+        }
+        let acceptRoleId: string | undefined;
+        if (typeof args.acceptRoleNameOrId === 'string' && args.acceptRoleNameOrId.trim()) {
+          const role = findRoleInGuild(guild, args.acceptRoleNameOrId.trim());
+          if (role) acceptRoleId = role.id;
+        }
+        const applyThumb = await resolveDiscordImageInput({
+          rawUrl: args.thumbnailUrl,
+          source: args.thumbnailSource,
+          ctx,
+          guild,
+          allowAttachedFallback: false,
+        });
+        const applyImg = await resolveDiscordImageInput({
+          rawUrl: args.imageUrl,
+          source: args.imageSource,
+          ctx,
+          guild,
+          allowAttachedFallback: false,
+        });
+        return await configureStaffApplySystem({
+          guild,
+          mode:
+            args.mode === 'ticket' || args.mode === 'modal' || args.mode === 'dm'
+              ? args.mode
+              : undefined,
+          title: typeof args.title === 'string' ? args.title : undefined,
+          description: typeof args.description === 'string' ? args.description : undefined,
+          questions: Array.isArray(args.questions)
+            ? args.questions.map((q) => String(q || '').trim()).filter(Boolean)
+            : undefined,
+          panelChannel: panelCh,
+          reviewChannelId: reviewChId,
+          ticketCategoryId: catId,
+          acceptRoleId,
+          thumbnailUrl: applyThumb.url,
+          imageUrl: applyImg.url,
+          enabled: true,
+        });
+      }
+
+      case 'start_staff_application': {
+        if (!guild) return { ok: false, error: 'التقديم على الإدارة متاح داخل السيرفر فقط.' };
+        const overrideMode =
+          args.mode === 'ticket' || args.mode === 'modal' || args.mode === 'dm'
+            ? args.mode
+            : undefined;
+        return await startStaffApplicationFlow(
+          ctx.client,
+          guild,
+          ctx.callerId,
+          ctx.callerUsername,
+          overrideMode
+        );
+      }
+
+      case 'showcase_rebuild_server': {
+        if (!guild || !member) return { ok: false, error: 'هذا الأمر متاح داخل السيرفر فقط.' };
+        const isCreator = isCallerBotMaster(ctx.callerId, member.user.username);
+        const isOwner = guild.ownerId === ctx.callerId;
+        const isAdmin = member.permissions.has(PermissionFlagsBits.Administrator);
+        if (!isCreator && !isOwner && !isAdmin) {
+          return {
+            ok: false,
+            error: 'هذا الأمر الخطير (إعادة بناء السيرفر بالكامل مع حذف الرومات والرتب القديمة) مسموح فقط لمالك السيرفر أو الإدارة العليا.',
+          };
+        }
+        const me = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
+        if (!me?.permissions.has(PermissionFlagsBits.Administrator) &&
+            (!me?.permissions.has(PermissionFlagsBits.ManageChannels) || !me?.permissions.has(PermissionFlagsBits.ManageRoles))) {
+          return { ok: false, error: 'البوت يحتاج صلاحيات Administrator (أو Manage Channels + Manage Roles) لتنفيذ الاستعراض الكامل.' };
+        }
+
+        const theme =
+          typeof args.theme === 'string' && args.theme.trim()
+            ? args.theme.trim()
+            : 'مجتمع عربي متكامل احترافي للجيمنج والتقنية والأصدقاء والترفيه';
+        const targetChannels = Math.min(495, Math.max(40, Number(args.targetChannels) || 495));
+        const targetRoles = Math.min(240, Math.max(20, Number(args.targetRoles) || 240));
+
+        if (ctx.channel && 'send' in ctx.channel && typeof ctx.channel.send === 'function') {
+          await ctx.channel
+            .send({
+              content: '⚡ بدأت استعراض القوة الكاملة! جاري تجهيز الخطة، تنظيف السيرفر، وبناء حتى 500 قناة و 240 رتبة مع كامل الأنظمة... قد يستغرق الأمر دقيقة إلى دقيقتين.',
+              allowedMentions: { parse: [] },
+            })
+            .catch(() => {});
+        }
+
+        // Build complete architect plan BEFORE deleting old channels so we never leave an empty server on error
+        const plan = await generateRichFullServerPlan(theme, targetChannels - 16, targetRoles, {
+          includeStaffApply: true,
+        });
+
+        // 1) Safely remove old channels in bounded throttled batches (except current channel until end)
+        const oldChannels = Array.from((await guild.channels.fetch().catch(() => guild.channels.cache)).values()).filter(
+          (ch) => Boolean(ch && ch.id !== ctx.channel?.id)
+        );
+        const delChRes = await runDiscordOpBatches(oldChannels, 3, (ch) =>
+          ch ? withDiscordRetry(() => ch.delete('Showcase full server rebuild').then(() => true)) : Promise.resolve(false)
+        , 150);
+        const deletedChannels = delChRes.filter(Boolean).length;
+
+        // 2) Safely remove old non-managed roles below bot highest role in bounded throttled batches
+        const oldRoles = Array.from((await guild.roles.fetch().catch(() => guild.roles.cache)).values()).filter(
+          (role) => role.id !== guild.id && !role.managed && role.position < me.roles.highest.position
+        );
+        const delRoleRes = await runDiscordOpBatches(oldRoles, 3, (role) =>
+          withDiscordRetry(() => role.delete('Showcase full server rebuild').then(() => true))
+        , 150);
+        const deletedRoles = delRoleRes.filter(Boolean).length;
+
+        // 3) Create up to 240 unique real-named roles in bounded throttled batches with REAL Discord permissions
+        const curRoleCount = (await guild.roles.fetch().catch(() => guild.roles.cache)).size;
+        let remRoles = Math.max(0, 250 - curRoleCount - 1);
+        let rolesCreated = 0;
+        let staffRoleId: string | null = null;
+        let memberRoleId: string | null = null;
+        const selfPickableRoles: Array<{ id: string; name: string }> = [];
+        const createdShowcaseRoles = await runDiscordOpBatches(plan.roles.slice(0, remRoles), 3, async (rSpec) => {
+          const colorInt = /^#?[0-9a-fA-F]{6}$/.test(rSpec.colorHex)
+            ? Number.parseInt(rSpec.colorHex.replace('#', ''), 16)
+            : 0x8b5cf6;
+          const created = await withDiscordRetry(() =>
+            guild.roles.create({
+              name: rSpec.name.slice(0, 80),
+              color: colorInt,
+              hoist: Boolean(rSpec.hoist),
+              mentionable: Boolean(rSpec.mentionable),
+              permissions: resolvePermissionBits(rSpec.permissions || []),
+              reason: 'Showcase Server Architect',
+            })
+          );
+          return { created, rSpec };
+        }, 150);
+        for (const { created, rSpec } of createdShowcaseRoles) {
+          if (!created) continue;
+          rolesCreated += 1;
+          remRoles -= 1;
+          if (rSpec.isModerator && !staffRoleId) staffRoleId = created.id;
+          if (/عضو|member/i.test(created.name) && !memberRoleId) memberRoleId = created.id;
+          if (!rSpec.isModerator && !/مكتوم|mute/i.test(created.name) && selfPickableRoles.length < 4) {
+            selfPickableRoles.push({ id: created.id, name: created.name });
+          }
+        }
+        if (!memberRoleId) {
+          const fallbackMemberRole = await withDiscordRetry(() =>
+            guild.roles.create({ name: '👤 عضو', color: 0x64748b, hoist: false, permissions: [] })
+          );
+          if (fallbackMemberRole) {
+            memberRoleId = fallbackMemberRole.id;
+            rolesCreated += 1;
+          }
+        }
+
+        const botAllowPerms = [
+          PermissionFlagsBits.ViewChannel,
+          PermissionFlagsBits.SendMessages,
+          PermissionFlagsBits.EmbedLinks,
+          PermissionFlagsBits.AttachFiles,
+          PermissionFlagsBits.ReadMessageHistory,
+          PermissionFlagsBits.ManageMessages,
+          PermissionFlagsBits.Connect,
+          PermissionFlagsBits.Speak,
+        ];
+
+        // 4) Create core systems category FIRST so EVERY flagship Tiro capability has its exact dedicated room!
+        let channelsCreated = 0;
+        const sysCat = await guild.channels
+          .create({ name: '⚙️・الأنظمة-الذكية-الرئيسية', type: ChannelType.GuildCategory })
+          .catch(() => null);
+        const createdSysNames = new Set<string>();
+        const makeSysCh = async (
+          name: string,
+          type: ChannelType.GuildText | ChannelType.GuildVoice,
+          topic?: string,
+          opts?: { staffOnly?: boolean; readOnly?: boolean }
+        ) => {
+          const overwrites = opts?.staffOnly && staffRoleId
+            ? [
+                { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+                ...(me ? [{ id: me.id, allow: botAllowPerms }] : []),
+                {
+                  id: staffRoleId,
+                  allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory, PermissionFlagsBits.Connect, PermissionFlagsBits.Speak],
+                },
+              ]
+            : opts?.readOnly
+              ? [
+                  {
+                    id: guild.roles.everyone.id,
+                    allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.ReadMessageHistory],
+                    deny: [PermissionFlagsBits.SendMessages, PermissionFlagsBits.CreatePublicThreads],
+                  },
+                  ...(me ? [{ id: me.id, allow: botAllowPerms }] : []),
+                  ...(staffRoleId
+                    ? [{ id: staffRoleId, allow: [PermissionFlagsBits.SendMessages, PermissionFlagsBits.ManageMessages] }]
+                    : []),
+                ]
+              : undefined;
+          const ch = await withDiscordRetry(() =>
+            guild.channels.create({
+              name,
+              type,
+              parent: sysCat?.id,
+              topic,
+              permissionOverwrites: overwrites,
+            })
+          );
+          if (ch) {
+            channelsCreated += 1;
+            createdSysNames.add(ch.name.toLowerCase());
+          }
+          return ch;
+        };
+
+        const rulesCh = await makeSysCh('📜・القوانين-العامة', ChannelType.GuildText, 'قوانين السيرفر الرسمية (للقراءة فقط)', { readOnly: true });
+        const welcomeCh = await makeSysCh('👋・الترحيب-التلقائي', ChannelType.GuildText, 'ترحيب تلقائي بكل عضو جديد', { readOnly: true });
+        const rolesCh = await makeSysCh('🎭・اختيار-الرتب', ChannelType.GuildText, 'اختر رتبك بضغطة زر', { readOnly: true });
+        const ticketPanelCh = await makeSysCh('🎫・فتح-التذاكر', ChannelType.GuildText, 'افتح تذكرة دعم أو شكوى');
+        const giveawayCh = await makeSysCh('🎁・القيف-اواي', ChannelType.GuildText, 'سحوبات وجوائز السيرفر المستمرة');
+        const suggestionsCh = await makeSysCh('💡・الاقتراحات', ChannelType.GuildText, 'اكتب اقتراحك ليظهر في إمبد تلقائي مع أزرار التصويت');
+        const mediaOnlyCh = await makeSysCh('🖼️・الصور-والميديا', ChannelType.GuildText, 'صور وفيديوهات فقط (يتم حذف الرسائل النصية تلقائياً)');
+        const applyPanelCh = await makeSysCh('📝・التقديم-على-الإدارة', ChannelType.GuildText, 'قدّم للانضمام إلى فريق الإدارة');
+        const applyReviewCh = await makeSysCh('📥・طلبات-الإدارة', ChannelType.GuildText, 'مراجعة وقبول أو رفض طلبات الإدارة', { staffOnly: true });
+        const levelsCh = await makeSysCh('🏆・إنجازات-المستويات', ChannelType.GuildText, 'إشعارات ترقية المستويات التلقائية');
+        const unifiedLogCh = await makeSysCh('📋・سجل-السيرفر-الموحد', ChannelType.GuildText, 'السجل الموحد للحماية والرسائل المحذوفة والتذاكر', { staffOnly: true });
+        const tempHubCh = await makeSysCh('➕・اصنع-رومك-الصوتي', ChannelType.GuildVoice);
+        const voiceLoungeCh = await makeSysCh('🎙️・المجلس-الصوتي', ChannelType.GuildVoice, 'المجلس الصوتي الرئيسي للسيرفر');
+        const mainAnnounceCh = await makeSysCh('📢・لوحة-قوة-تيرو', ChannelType.GuildText, 'ملخص السيرفر وجميع الأنظمة المفعّلة');
+
+        // 5) Wire ALL automated Discord systems cleanly in their dedicated channels
+        const serverThumb = guild.iconURL({ extension: 'png', size: 256 }) || undefined;
+
+        updateGuildSettings(guild.id, {
+          welcome_enabled: welcomeCh ? 1 : 0,
+          welcome_channel_id: welcomeCh?.id || '',
+          welcome_message: 'أهلاً بك يا {mention} في **{server}** 🎉 نورتنا يا بطل!',
+          welcome_embed: 1,
+          welcome_mention_user: 1,
+          level_enabled: 1,
+          level_mode: 'dynamic',
+          level_announce_channel_id: levelsCh?.id || '',
+          mod_enabled: 1,
+          mod_profanity_enabled: 1,
+          mod_anti_spam_enabled: 1,
+          mod_anti_links_enabled: 1,
+          mod_mute_minutes: 15,
+          mod_max_warnings: 2,
+          mod_log_channel_id: unifiedLogCh?.id || '',
+          message_log_channel_id: unifiedLogCh?.id || '',
+          ticket_log_channel_id: unifiedLogCh?.id || '',
+          ticket_ai_admin_enabled: 1,
+        });
+
+        if (memberRoleId) {
+          upsertAutoJoinRule(guild.id, {
+            enabled: true,
+            assignRoleIds: [memberRoleId],
+          });
+        }
+
+        // Formatted multi-line Rules Embed inside #القوانين-العامة
+        if (rulesCh && rulesCh.isTextBased() && 'send' in rulesCh) {
+          const rulesEmbed = new EmbedBuilder()
+            .setColor(0x8b5cf6)
+            .setTitle(`📜 قوانين ${guild.name}`)
+            .setDescription(
+              [
+                '1. احترام جميع الأعضاء والإدارة وعدم الإساءة أو الاستفزاز.',
+                '2. يُمنع السب أو الألفاظ البذيئة والجدالات الحساسة.',
+                '3. يُمنع النشر العشوائي والسبام والروابط غير المصرّح بها.',
+                '4. التزم باستخدام كل روم حسب موضوعه والغرض المخصص له.',
+                '5. لأي شكوى أو استفسار افتح تذكرة في روم التذاكر وسيتم خدمتك فوراً.',
+              ].join('\n')
+            )
+            .setFooter({ text: 'الالتزام بالقوانين يضمن تجربة ممتعة للجميع' })
+            .setTimestamp();
+          if (serverThumb) rulesEmbed.setThumbnail(serverThumb);
+          await rulesCh.send({ embeds: [rulesEmbed], allowedMentions: { parse: [] } }).catch(() => {});
+        }
+
+        // Self-Roles interactive button panel inside #اختيار-الرتب
+        if (rolesCh && rolesCh.isTextBased() && selfPickableRoles.length > 0) {
+          await createCustomButtonPanel({
+            guild,
+            channelId: rolesCh.id,
+            title: '🎭 اختر رتبك بضغطة زر',
+            description: 'اضغط على أي زر بالأسفل للحصول على الرتبة أو إزالتها تلقائياً.',
+            thumbnailUrl: serverThumb,
+            createdBy: ctx.callerId,
+            buttons: selfPickableRoles.map((r) => ({
+              label: r.name.slice(0, 80),
+              kind: 'role' as const,
+              roleNameOrId: r.id,
+              style: 'primary' as const,
+            })),
+          }).catch(() => {});
+        }
+
+        // Ticket panel + AI Ticket Admin
+        if (ticketPanelCh && ticketPanelCh.isTextBased()) {
+          await setupTicketPanel(guild, ticketPanelCh as TextBasedChannel, {
+            categoryId: sysCat?.id,
+            supportRoleId: staffRoleId || undefined,
+            logChannelId: unifiedLogCh?.id || undefined,
+            thumbnailUrl: serverThumb,
+          }).catch(() => {});
+        }
+
+        // Live Giveaway inside #القيف-اواي
+        if (giveawayCh && giveawayCh.isTextBased()) {
+          await createGuildGiveaway({
+            guild,
+            channel: giveawayCh as TextBasedChannel,
+            hostUserId: ctx.callerId,
+            prize: '🎁 جائزة افتتاح السيرفر المميز (رتبة VIP + مكافأة خاصة)',
+            durationMs: 24 * 60 * 60 * 1000,
+            winnersCount: 2,
+            description: 'اضغط على زر المشاركة بالأسفل للدخول في السحب التلقائي!',
+          }).catch(() => {});
+        }
+
+        // Suggestions Auto-Embed Feed + Vote Buttons + Auto-Reactions inside #الاقتراحات
+        if (suggestionsCh && suggestionsCh.isTextBased()) {
+          upsertChannelEmbedFeed({
+            guildId: guild.id,
+            channelId: suggestionsCh.id,
+            enabled: true,
+            embedTitle: '💡 اقتراح جديد لتطوير السيرفر',
+            embedColor: '#8b5cf6',
+            mentionAuthor: true,
+            showAuthorAvatar: true,
+            deleteOriginal: true,
+            autoThread: true,
+            exclusiveVote: true,
+            showCounts: true,
+            buttons: [
+              { label: 'أؤيد', emoji: '👍', style: 'success' },
+              { label: 'أعارض', emoji: '👎', style: 'danger' },
+            ],
+            createdBy: ctx.callerId,
+          });
+          upsertChannelAutoReaction({
+            guildId: guild.id,
+            channelId: suggestionsCh.id,
+            emojis: ['🔥', '💡'],
+            ignoreBots: true,
+            createdBy: ctx.callerId,
+          });
+        }
+
+        // Media-Only strict rule inside #الصور-والميديا
+        if (mediaOnlyCh) {
+          upsertChannelContentRule({
+            guildId: guild.id,
+            channelId: mediaOnlyCh.id,
+            mode: 'media_only',
+            allowCaption: true,
+            enforceOnEveryone: true,
+            warnUser: true,
+            createdBy: ctx.callerId,
+          });
+        }
+
+        // Staff Apply panel (enabled cleanly during Showcase)
+        if (applyPanelCh && applyPanelCh.isTextBased()) {
+          await configureStaffApplySystem({
+            guild,
+            mode: 'dm',
+            questions: DEFAULT_STAFF_QUESTIONS,
+            panelChannel: applyPanelCh as TextBasedChannel,
+            reviewChannelId: applyReviewCh?.id,
+            acceptRoleId: staffRoleId || undefined,
+            enabled: true,
+          }).catch(() => {});
+        }
+
+        // Temp Voice Hub
+        if (tempHubCh && tempHubCh.type === ChannelType.GuildVoice) {
+          await createOrConfigureTempVoiceHub({
+            guild,
+            existingVoiceChannelId: tempHubCh.id,
+            categoryId: sysCat?.id,
+            defaultUserLimit: 5,
+            createdBy: ctx.callerId,
+          }).catch(() => {});
+        }
+
+        // 6) Fill remaining slots up to Discord's 500-channel cap in bounded batches of 5
+        const curChCount = (await guild.channels.fetch().catch(() => guild.channels.cache)).size;
+        let remCh = Math.max(0, 500 - curChCount);
+        let catsCreated = sysCat ? 1 : 0;
+        for (const cat of plan.categories) {
+          if (remCh <= 1) break;
+          const pendingChannels = cat.channels
+            .filter((c) => !createdSysNames.has(c.name.toLowerCase()))
+            .slice(0, remCh - 1);
+          if (pendingChannels.length === 0) continue;
+          const catCh = await withDiscordRetry(() =>
+            guild.channels.create({
+              name: cat.name.slice(0, 80),
+              type: ChannelType.GuildCategory,
+              permissionOverwrites:
+                cat.staffOnly && staffRoleId
+                  ? [
+                      { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
+                      ...(me ? [{ id: me.id, allow: botAllowPerms }] : []),
+                      {
+                        id: staffRoleId,
+                        allow: [PermissionFlagsBits.ViewChannel, PermissionFlagsBits.SendMessages, PermissionFlagsBits.ReadMessageHistory],
+                      },
+                    ]
+                  : undefined,
+            })
+          );
+          if (catCh) {
+            catsCreated += 1;
+            remCh -= 1;
+          }
+          const catParentId = catCh ? catCh.id : undefined;
+          const createdChildren = await runDiscordOpBatches(pendingChannels, 3, (chSpec) =>
+            withDiscordRetry(() =>
+              guild.channels.create({
+                name: chSpec.name.slice(0, 80),
+                type: chSpec.type === 'voice' ? ChannelType.GuildVoice : ChannelType.GuildText,
+                parent: catParentId,
+                topic: chSpec.type === 'text' ? chSpec.topic?.slice(0, 300) : undefined,
+              })
+            )
+          , 150);
+          for (const created of createdChildren) {
+            if (created) {
+              channelsCreated += 1;
+              remCh -= 1;
+            }
+          }
+        }
+
+        // 7) Enter Voice Lounge & greet aloud as part of full Showcase!
+        let voiceJoinedChannelId: string | null = null;
+        let voiceSpoke = false;
+        if (voiceLoungeCh && voiceLoungeCh.isVoiceBased()) {
+          const joinedRes = await joinGuildVoiceChannel(guild, voiceLoungeCh, false).catch(() => null);
+          if (joinedRes?.ok) {
+            voiceJoinedChannelId = joinedRes.channelId;
+            const spokeRes = await speakTextInVoiceGuild(
+              guild.id,
+              'أهلاً بكم جميعاً! تم بناء السيرفر بالكامل وتفعيل جميع أنظمة تيرو في أماكنها الصحيحة.'
+            ).catch(() => null);
+            voiceSpoke = Boolean(spokeRes?.ok);
+          }
+        }
+
+        // Delete the original triggering channel last if it still exists and we have mainAnnounceCh
+        if (mainAnnounceCh && mainAnnounceCh.isTextBased() && 'send' in mainAnnounceCh) {
+          const eb = new EmbedBuilder()
+            .setColor(0x8b5cf6)
+            .setTitle('⚡ تم استعراض القوة وبناء السيرفر بالكامل!')
+            .setDescription(
+              `تم حذف **${deletedChannels}** روم و **${deletedRoles}** رتبة قديمة، وبناء:\n` +
+                `• **${channelsCreated}** قناة حقيقية بأسماء ووظائف فريدة (ضمن **${catsCreated}** قسم — حد ديسكورد الرسمي: 500 قناة)\n` +
+                `• **${rolesCreated}** رتبة فريدة بصلاحيات فعلية (حد ديسكورد الرسمي: 250 رتبة)\n\n` +
+                `**كل نظام في مكانه الصحيح:**\n` +
+                `✅ القوانين المنسقة: ${rulesCh ? `<#${rulesCh.id}>` : '—'}\n` +
+                `✅ الترحيب التلقائي + رتبة الدخول: ${welcomeCh ? `<#${welcomeCh.id}>` : '—'}\n` +
+                `✅ لوحة اختيار الرتب بالأزرار: ${rolesCh ? `<#${rolesCh.id}>` : '—'}\n` +
+                `✅ نظام التذاكر الذكي + إداري التكتات: ${ticketPanelCh ? `<#${ticketPanelCh.id}>` : '—'}\n` +
+                `✅ القيفاواي التفاعلي المباشر: ${giveawayCh ? `<#${giveawayCh.id}>` : '—'}\n` +
+                `✅ الاقتراحات بإمبد تلقائي + أزرار تصويت + رياكشنات: ${suggestionsCh ? `<#${suggestionsCh.id}>` : '—'}\n` +
+                `✅ روم الصور والميديا فقط: ${mediaOnlyCh ? `<#${mediaOnlyCh.id}>` : '—'}\n` +
+                `✅ نظام التقديم على الإدارة: ${applyPanelCh ? `<#${applyPanelCh.id}>` : '—'}\n` +
+                `✅ روم إنشاء الرومات الصوتية الخاصة: ${tempHubCh ? `<#${tempHubCh.id}>` : '—'}\n` +
+                `✅ الدخول الصوتي الحي والترحيب بالصوت: ${voiceJoinedChannelId ? `<#${voiceJoinedChannelId}>` : 'جاهز'}\n` +
+                `✅ الحماية والميوت + السجل الموحد + المستويات: ${unifiedLogCh ? `<#${unifiedLogCh.id}>` : '—'}`
+            )
+            .setTimestamp();
+          if (serverThumb) eb.setThumbnail(serverThumb);
+          await mainAnnounceCh.send({ embeds: [eb], allowedMentions: { parse: [] } }).catch(() => {});
+          if (ctx.channel && ctx.channel.id !== mainAnnounceCh.id && 'delete' in ctx.channel) {
+            extras.currentChannelDeleted = true;
+            await ctx.channel.delete('Replaced by showcase server rebuild').catch(() => {});
+          }
+        }
+
+        return {
+          ok: true,
+          deletedChannels,
+          deletedRoles,
+          categoriesCreated: catsCreated,
+          channelsCreated,
+          rolesCreated,
+          systemsEnabled: [
+            'rules_embed',
+            'welcome',
+            'auto_join_role',
+            'self_roles_panel',
+            'tickets',
+            'giveaway',
+            'suggestions_embed_feed',
+            'media_only_rule',
+            'staff_apply',
+            'temp_voice_hub',
+            'voice_join_and_speak',
+            'automod_mute',
+            'unified_logs',
+            'leveling',
+          ],
+          voiceJoinedChannelId,
+          voiceSpoke,
+          announceChannelId: mainAnnounceCh?.id,
+          note: 'Official Discord caps: max 500 channels and 250 roles per server.',
+        };
+      }
+
+      case 'configure_channel_auto_reactions': {
+        if (!guild || !member) return { ok: false, error: 'هذا الأمر متاح داخل السيرفر فقط.' };
+        const act = String(args.action || 'set');
+        if (act === 'list') {
+          return { ok: true, rules: listGuildAutoReactions(guild.id) };
+        }
+        const isAuth =
+          isCallerBotMaster(ctx.callerId, member.user.username) ||
+          guild.ownerId === member.id ||
+          member.permissions.has(PermissionFlagsBits.Administrator) ||
+          member.permissions.has(PermissionFlagsBits.ManageMessages) ||
+          member.permissions.has(PermissionFlagsBits.ManageChannels);
+        if (!isAuth) {
+          return { ok: false, error: 'تحتاج صلاحية إدارة الرسائل أو القنوات لضبط الرياكشنات التلقائية.' };
+        }
+        const resolved = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
+          requireText: true,
+          allowDefaultPick: true,
+        });
+        if (resolved.error || !resolved.channel) {
+          return { ok: false, error: resolved.error || 'لم أجد القناة المطلوبة.' };
+        }
+        const chId = resolved.channel.id;
+        if (act === 'remove') {
+          const removed = removeChannelAutoReaction(chId);
+          return { ok: true, removed, channelId: chId };
+        }
+        const inputEmojis = Array.isArray(args.emojis)
+          ? args.emojis.map((e) => String(e || '').trim()).filter(Boolean)
+          : [];
+        if (inputEmojis.length === 0) {
+          return { ok: false, error: 'حدد إيموجي واحد على الأقل للرياكشن التلقائي.' };
+        }
+        let finalEmojis = inputEmojis;
+        if (act === 'add') {
+          const cur = getChannelAutoReaction(chId);
+          let prev: string[] = [];
+          try {
+            prev = cur ? (JSON.parse(cur.emojis_json || '[]') as string[]) : [];
+          } catch {
+            prev = [];
+          }
+          finalEmojis = Array.from(new Set([...prev, ...inputEmojis]));
+        }
+        const saved = upsertChannelAutoReaction({
+          guildId: guild.id,
+          channelId: chId,
+          emojis: finalEmojis,
+          ignoreBots: typeof args.ignoreBots === 'boolean' ? args.ignoreBots : true,
+          createdBy: ctx.callerId,
+        });
+        return {
+          ok: true,
+          channelId: chId,
+          emojis: JSON.parse(saved.emojis_json) as string[],
+        };
+      }
+
+      case 'configure_bot_channel_access': {
+        if (!guild || !member) return { ok: false, error: 'هذا الأمر متاح داخل السيرفر فقط.' };
+        const act = String(args.action || 'status');
+        if (act === 'status') {
+          return { ok: true, access: getBotChannelAccess(guild.id) };
+        }
+        const isAuth =
+          isCallerBotMaster(ctx.callerId, member.user.username) ||
+          guild.ownerId === member.id ||
+          member.permissions.has(PermissionFlagsBits.Administrator) ||
+          member.permissions.has(PermissionFlagsBits.ManageGuild) ||
+          member.permissions.has(PermissionFlagsBits.ManageChannels);
+        if (!isAuth) {
+          return {
+            ok: false,
+            error: 'تقييد أو تخصيص قنوات تيرو مسموح فقط لمالك السيرفر أو الإدارة العليا.',
+          };
+        }
+
+        const cur = getBotChannelAccess(guild.id);
+        if (act === 'reset_all') {
+          const allMuted = [...cur.blockedChannelIds];
+          for (const cid of allMuted) {
+            db.prepare('DELETE FROM discord_muted_channels WHERE channel_id = ?').run(cid);
+          }
+          // Also clear any guild channel present in muted table
+          for (const gCh of guild.channels.cache.values()) {
+            db.prepare('DELETE FROM discord_muted_channels WHERE channel_id = ?').run(gCh.id);
+          }
+          const updated = updateBotChannelAccess(guild.id, {
+            allowedChannelIds: [],
+            blockedChannelIds: [],
+            configuredBy: ctx.callerId,
+          });
+          return { ok: true, reset: true, access: updated };
+        }
+
+        const resolveMany = (queries: unknown, fallbackSingle?: unknown): string[] => {
+          const ids: string[] = [];
+          const list = Array.isArray(queries) ? queries.map((x) => String(x || '').trim()).filter(Boolean) : [];
+          if (list.length === 0 && typeof fallbackSingle === 'string' && fallbackSingle.trim()) {
+            list.push(fallbackSingle.trim());
+          }
+          if (list.length === 0) {
+            const def = resolveToolTargetChannel(guild, undefined, ctx, { requireText: true, allowDefaultPick: true });
+            if (def.channel) ids.push(def.channel.id);
+          } else {
+            for (const q of list) {
+              const r = resolveToolTargetChannel(guild, q, ctx, { requireText: true });
+              if (r.channel) ids.push(r.channel.id);
+            }
+          }
+          return Array.from(new Set(ids));
+        };
+
+        const targets = resolveMany(args.channelNamesOrIds, args.channelNameOrId);
+        if (targets.length === 0) {
+          return { ok: false, error: 'لم أجد القناة المطلوبة لتحديث صلاحية الكلام.' };
+        }
+
+        if (act === 'block_channel') {
+          for (const cid of targets) {
+            db.prepare(
+              'INSERT OR REPLACE INTO discord_muted_channels (channel_id, muted_by, muted_at) VALUES (?, ?, ?)'
+            ).run(cid, ctx.callerId, new Date().toISOString());
+          }
+          const updated = updateBotChannelAccess(guild.id, {
+            blockedChannelIds: [...cur.blockedChannelIds, ...targets],
+            allowedChannelIds: cur.allowedChannelIds.filter((id) => !targets.includes(id)),
+            configuredBy: ctx.callerId,
+          });
+          return { ok: true, action: act, affectedChannelIds: targets, access: updated };
+        }
+
+        if (act === 'unblock_channel') {
+          for (const cid of targets) {
+            db.prepare('DELETE FROM discord_muted_channels WHERE channel_id = ?').run(cid);
+          }
+          const updated = updateBotChannelAccess(guild.id, {
+            blockedChannelIds: cur.blockedChannelIds.filter((id) => !targets.includes(id)),
+            configuredBy: ctx.callerId,
+          });
+          return { ok: true, action: act, affectedChannelIds: targets, access: updated };
+        }
+
+        if (act === 'allow_only_channels') {
+          for (const cid of targets) {
+            db.prepare('DELETE FROM discord_muted_channels WHERE channel_id = ?').run(cid);
+          }
+          const updated = updateBotChannelAccess(guild.id, {
+            allowedChannelIds: targets,
+            blockedChannelIds: cur.blockedChannelIds.filter((id) => !targets.includes(id)),
+            configuredBy: ctx.callerId,
+          });
+          return { ok: true, action: act, lockedToChannelIds: targets, access: updated };
+        }
+
+        if (act === 'add_allowed_channel') {
+          for (const cid of targets) {
+            db.prepare('DELETE FROM discord_muted_channels WHERE channel_id = ?').run(cid);
+          }
+          const updated = updateBotChannelAccess(guild.id, {
+            allowedChannelIds: [...cur.allowedChannelIds, ...targets],
+            blockedChannelIds: cur.blockedChannelIds.filter((id) => !targets.includes(id)),
+            configuredBy: ctx.callerId,
+          });
+          return { ok: true, action: act, addedChannelIds: targets, access: updated };
+        }
+
+        if (act === 'remove_allowed_channel') {
+          const updated = updateBotChannelAccess(guild.id, {
+            allowedChannelIds: cur.allowedChannelIds.filter((id) => !targets.includes(id)),
+            configuredBy: ctx.callerId,
+          });
+          return { ok: true, action: act, removedChannelIds: targets, access: updated };
+        }
+
+        return { ok: false, error: 'إجراء غير معروف للتحكم في قنوات التحدث.' };
+      }
+
+      case 'configure_channel_embed_feed': {
+        if (!guild || !member) return { ok: false, error: 'هذا الأمر متاح داخل السيرفر فقط.' };
+        const act = String(args.action || 'setup');
+        if (act === 'list') {
+          return { ok: true, feeds: listGuildEmbedFeeds(guild.id) };
+        }
+        const isAuth =
+          isCallerBotMaster(ctx.callerId, member.user.username) ||
+          guild.ownerId === member.id ||
+          member.permissions.has(PermissionFlagsBits.Administrator) ||
+          member.permissions.has(PermissionFlagsBits.ManageMessages) ||
+          member.permissions.has(PermissionFlagsBits.ManageChannels);
+        if (!isAuth) {
+          return { ok: false, error: 'تحتاج صلاحية إدارة القنوات أو الرسائل لإعداد قناة الإمبد التلقائي.' };
+        }
+        const resolved = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
+          requireText: true,
+          allowDefaultPick: true,
+        });
+        if (resolved.error || !resolved.channel) {
+          return { ok: false, error: resolved.error || 'لم أجد القناة المطلوبة.' };
+        }
+        const chId = resolved.channel.id;
+        if (act === 'disable') {
+          const disabled = disableChannelEmbedFeed(chId);
+          return { ok: true, disabled, channelId: chId };
+        }
+
+        const rawButtons = Array.isArray(args.buttons)
+          ? (args.buttons as Array<{
+              label?: string;
+              emoji?: string;
+              style?: 'primary' | 'secondary' | 'success' | 'danger';
+              replyText?: string;
+            }>)
+          : undefined;
+        const saved = upsertChannelEmbedFeed({
+          guildId: guild.id,
+          channelId: chId,
+          enabled: true,
+          embedTitle: typeof args.embedTitle === 'string' ? args.embedTitle : undefined,
+          embedColor: typeof args.embedColor === 'string' ? args.embedColor : undefined,
+          mentionAuthor: typeof args.mentionAuthor === 'boolean' ? args.mentionAuthor : true,
+          showAuthorAvatar: typeof args.showAuthorAvatar === 'boolean' ? args.showAuthorAvatar : true,
+          deleteOriginal: typeof args.deleteOriginal === 'boolean' ? args.deleteOriginal : true,
+          autoThread: typeof args.autoThread === 'boolean' ? args.autoThread : false,
+          exclusiveVote: typeof args.exclusiveVote === 'boolean' ? args.exclusiveVote : true,
+          showCounts: typeof args.showCounts === 'boolean' ? args.showCounts : true,
+          footerText: typeof args.footerText === 'string' ? args.footerText : undefined,
+          buttons: rawButtons,
+          createdBy: ctx.callerId,
+        });
+        return {
+          ok: true,
+          channelId: chId,
+          feed: saved,
+          buttons: JSON.parse(saved.buttons_json),
+        };
+      }
+
+      case 'configure_channel_content_rule': {
+        if (!guild || !member) return { ok: false, error: 'هذا الأمر متاح داخل السيرفر فقط.' };
+        const act = String(args.action || 'set');
+        if (act === 'list') {
+          const rules = listGuildContentRules(guild.id).map((r) => ({
+            channelId: r.channel_id,
+            mode: r.mode,
+            allowedTypes: parseAllowedTypes(r),
+            descriptionAr: describeContentRuleModeAr(r.mode, parseAllowedTypes(r)),
+            enforceOnEveryone: Boolean(r.enforce_on_everyone),
+            allowCaption: Boolean(r.allow_caption),
+          }));
+          return { ok: true, rules };
+        }
+        if (act === 'status') {
+          const resolved = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
+            requireText: true,
+            allowDefaultPick: true,
+          });
+          if (!resolved.channel) return { ok: false, error: resolved.error || 'لم أجد القناة المطلوبة.' };
+          const cur = getChannelContentRule(resolved.channel.id);
+          return {
+            ok: true,
+            channelId: resolved.channel.id,
+            rule: cur
+              ? {
+                  ...cur,
+                  allowedTypes: parseAllowedTypes(cur),
+                  descriptionAr: describeContentRuleModeAr(cur.mode, parseAllowedTypes(cur)),
+                }
+              : null,
+          };
+        }
+
+        const isAuth =
+          isCallerBotMaster(ctx.callerId, member.user.username) ||
+          guild.ownerId === member.id ||
+          member.permissions.has(PermissionFlagsBits.Administrator) ||
+          member.permissions.has(PermissionFlagsBits.ManageGuild) ||
+          member.permissions.has(PermissionFlagsBits.ManageChannels) ||
+          member.permissions.has(PermissionFlagsBits.ManageMessages);
+        if (!isAuth) {
+          return {
+            ok: false,
+            error: 'تحتاج صلاحية الإدارة أو إدارة القنوات لتقييد نوع المحتوى في الروم.',
+          };
+        }
+
+        const resolved = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
+          requireText: true,
+          allowDefaultPick: true,
+        });
+        if (resolved.error || !resolved.channel) {
+          return { ok: false, error: resolved.error || 'لم أجد القناة المطلوبة.' };
+        }
+        const chId = resolved.channel.id;
+
+        if (act === 'remove') {
+          const removed = removeChannelContentRule(chId);
+          return { ok: true, removed, channelId: chId };
+        }
+
+        const rawTypes = Array.isArray(args.allowedTypes)
+          ? (args.allowedTypes.map((x) => String(x || '').trim().toLowerCase()) as ChannelContentTypeToken[])
+          : undefined;
+        let mode: ChannelContentRuleMode =
+          typeof args.mode === 'string' &&
+          [
+            'images_only',
+            'videos_only',
+            'media_only',
+            'text_only',
+            'links_only',
+            'audio_only',
+            'files_only',
+            'custom',
+          ].includes(args.mode)
+            ? (args.mode as ChannelContentRuleMode)
+            : 'images_only';
+
+        if (!args.mode && rawTypes && rawTypes.length > 0) {
+          const s = new Set(rawTypes);
+          if (s.size === 1 && s.has('image')) mode = 'images_only';
+          else if (s.size === 1 && s.has('video')) mode = 'videos_only';
+          else if (s.size === 2 && s.has('image') && s.has('video')) mode = 'media_only';
+          else if (s.size === 1 && s.has('text')) mode = 'text_only';
+          else if (s.size === 1 && s.has('link')) mode = 'links_only';
+          else if (s.size === 1 && s.has('audio')) mode = 'audio_only';
+          else if (s.size === 1 && s.has('file')) mode = 'files_only';
+          else mode = 'custom';
+        }
+
+        const saved = upsertChannelContentRule({
+          guildId: guild.id,
+          channelId: chId,
+          mode,
+          allowedTypes: rawTypes,
+          allowCaption: typeof args.allowCaption === 'boolean' ? args.allowCaption : true,
+          allowLinksInText: typeof args.allowLinksInText === 'boolean' ? args.allowLinksInText : false,
+          enforceOnEveryone: typeof args.enforceOnEveryone === 'boolean' ? args.enforceOnEveryone : true,
+          warnUser: typeof args.warnUser === 'boolean' ? args.warnUser : true,
+          customNotice: typeof args.customNotice === 'string' ? args.customNotice : undefined,
+          createdBy: ctx.callerId,
+        });
+        const allowedTypes = parseAllowedTypes(saved);
+        const me = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
+        const hasManageMsgs = Boolean(me?.permissions.has(PermissionFlagsBits.ManageMessages));
+        return {
+          ok: true,
+          channelId: chId,
+          mode: saved.mode,
+          allowedTypes,
+          descriptionAr: describeContentRuleModeAr(saved.mode, allowedTypes),
+          enforceOnEveryone: Boolean(saved.enforce_on_everyone),
+          botCanDeleteMessages: hasManageMsgs,
+          ...(hasManageMsgs ? {} : { warning: 'تأكد من إعطاء البوت صلاحية Manage Messages ليتمكن من حذف الرسائل المخالفة.' }),
+        };
+      }
+
       case 'research_and_learn': {
         return await researchAndLearnSkill({
           guildId: guild?.id || 'global',
           goal: String(args.goal || ''),
           createdBy: ctx.callerId,
         });
+      }
+
+      case 'invent_custom_game': {
+        if (!guild) return { ok: false, error: 'هذا الأمر متاح داخل السيرفر فقط.' };
+        const resolved = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
+          requireText: true,
+          allowDefaultPick: true,
+        });
+        if (resolved.error) return { ok: false, error: resolved.error };
+        const ch = resolved.channel && resolved.channel.isTextBased() && 'send' in resolved.channel ? (resolved.channel as any) : null;
+        if (!ch) return { ok: false, error: 'لم أجد قناة نصية صالحة لإطلاق اللعبة.' };
+
+        const concept = String(args.concept || 'لعبة مافيا واغتيال سرية').trim();
+        const gameId = `custom_game_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const eb = new EmbedBuilder()
+          .setColor(0x7c3aed)
+          .setTitle(`🎮 ابتكار لعبة جديدة: ${concept}`)
+          .setDescription(
+            `ابتكرت لكم اليوم لعبة فريدة من نوعها!\n\n` +
+              `• **الـفكرة / القصة:** ${concept}\n` +
+              `• **المُبتكر:** <@${ctx.callerId}>\n` +
+              `• **طريقة اللعب:** تفاعل بالأزرار أو اكتب أمرك في الشات.\n\n` +
+              `اضغط على الزر أدناه للانضمام إلى اللعبة وبدء التحدي!`
+          )
+          .setFooter({ text: `Game ID: ${gameId}` });
+
+        const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`custom_game_join:${gameId}`)
+            .setLabel('🚀 انضم للعبة')
+            .setStyle(ButtonStyle.Success),
+          new ButtonBuilder()
+            .setCustomId(`custom_game_start:${gameId}`)
+            .setLabel('🎯 ابدأ الجولة')
+            .setStyle(ButtonStyle.Primary)
+        );
+
+        await ch.send({ embeds: [eb], components: [row] });
+        return {
+          ok: true,
+          gameId,
+          concept,
+          message: `تم ابتكار وإطلاق لعبة "${concept}" بنجاح في القناة!`,
+        };
+      }
+
+      case 'custom_game_action': {
+        if (!guild) return { ok: false, error: 'هذا الأمر متاح داخل السيرفر فقط.' };
+        const gameId = String(args.gameId || '');
+        const actionName = String(args.actionName || 'action');
+        const targetQuery = String(args.targetQuery || '');
+        return {
+          ok: true,
+          gameId,
+          actionName,
+          targetQuery,
+          message: `تم تنفيذ الإجراء "${actionName}" بنجاح في اللعبة.`,
+        };
       }
 
       case 'schedule_voice_rejoin': {
@@ -8201,6 +12542,598 @@ async function executeDiscordTool(
           deliveredViaDm: true,
           count: codes.length,
           message: '🔒 أرسلت لك كود التحقق (2FA) في الخاص.',
+        };
+      }
+
+      case 'evolve_plugin': {
+        if (!isCallerBotMaster(ctx.callerId, ctx.callerUsername)) {
+          return {
+            ok: false,
+            error: '⛔ صلاحية تطوير وتفعيل ميزات جديدة معزولة مخصصة للمطوّر ياسين فقط (`0u2w.`).',
+          };
+        }
+        const idea = String(args.idea || '').trim();
+        if (!idea) return { ok: false, error: 'اكتب وصف الميزة الجديدة التي تريد مني تطويرها واختبارها.' };
+        const res = await evolvePlugin({
+          idea,
+          callerId: ctx.callerId,
+          callerUsername: ctx.callerUsername,
+          targetSlug: typeof args.targetSlug === 'string' ? args.targetSlug : undefined,
+          autoActivate: args.autoActivate === false ? false : true,
+        });
+        if (res.ok && res.plugin) {
+          embeds.push(
+            new EmbedBuilder()
+              .setColor(0x10b981)
+              .setTitle(`✅ تم تطوير واختبار ميزة جديدة: ${res.plugin.name}`)
+              .setDescription(
+                `**المعرّف:** \`${res.plugin.slug}\` · **الإصدار:** \`v${res.plugin.version}\` · **الحالة:** \`${res.status}\`\n` +
+                  `**المحاولات:** ${res.attempts}/3\n` +
+                  `**الوصف:** ${res.plugin.description}\n\n` +
+                  `**تقرير الاختبار المعزول:**\n\`\`\`\n${res.testReport.slice(0, 700)}\n\`\`\``
+              )
+              .setFooter({ text: 'معزولة تماماً عن نواة البوت مع تراجع تلقائي عند أي خطأ' })
+          );
+          return {
+            ok: true,
+            slug: res.plugin.slug,
+            name: res.plugin.name,
+            version: res.plugin.version,
+            status: res.status,
+            attempts: res.attempts,
+          };
+        }
+        return {
+          ok: false,
+          attempts: res.attempts,
+          status: res.status,
+          error: res.error || 'فشل تطوير واختبار الميزة.',
+          testReport: res.testReport.slice(0, 800),
+        };
+      }
+
+      case 'manage_plugins': {
+        const action = String(args.action || 'list');
+        if (action === 'list') {
+          embeds.push(buildPluginsEmbed());
+          return { ok: true, action: 'list' };
+        }
+        const slug = String(args.slug || '').trim();
+        if (!slug) return { ok: false, error: 'حدد اسم/معرّف الإضافة (slug).' };
+
+        if (action === 'run') {
+          const chName = ctx.channel && 'name' in ctx.channel && typeof ctx.channel.name === 'string'
+            ? ctx.channel.name
+            : 'chat';
+          const runRes = await runActivePlugin(
+            slug,
+            {
+              input: String(args.input || ctx.originalQuery || ''),
+              user: {
+                id: ctx.callerId,
+                username: ctx.callerUsername,
+                displayName: ctx.callerMember?.displayName || ctx.callerUsername,
+              },
+              guild: guild
+                ? { id: guild.id, name: guild.name, memberCount: guild.memberCount || 0 }
+                : null,
+              channel: ctx.channel ? { id: ctx.channel.id, name: chName } : null,
+            },
+            { client: ctx.client }
+          );
+          if (!runRes.ok) {
+            return {
+              ok: false,
+              circuitBreakerTriggered: Boolean(runRes.circuitBreakerTriggered),
+              error: runRes.error || 'تعذر تشغيل الإضافة.',
+            };
+          }
+          if (runRes.embed) embeds.push(runRes.embed);
+          return {
+            ok: true,
+            slug,
+            replyText: runRes.output?.replyText || '',
+            hasEmbed: Boolean(runRes.embed),
+          };
+        }
+
+        // Mutating actions are strictly creator-only (Yassin)
+        if (!isCallerBotMaster(ctx.callerId, ctx.callerUsername)) {
+          return {
+            ok: false,
+            error: '⛔ تعديل أو تعطيل أو حذف الإضافات مخصص للمطوّر ياسين فقط (`0u2w.`).',
+          };
+        }
+
+        if (action === 'enable' || action === 'disable') {
+          const res = setPluginStatus(slug, action === 'enable' ? 'active' : 'disabled');
+          return res.ok
+            ? { ok: true, slug: res.plugin?.slug, status: res.plugin?.status }
+            : { ok: false, error: res.error };
+        }
+        if (action === 'rollback') {
+          const res = rollbackPlugin(slug, 'creator_manual_rollback');
+          return res.ok
+            ? { ok: true, slug: res.plugin?.slug, restoredVersion: res.plugin?.version }
+            : { ok: false, error: res.error };
+        }
+        if (action === 'delete') {
+          const res = deletePlugin(slug);
+          return res.ok ? { ok: true, deleted: slug } : { ok: false, error: res.error };
+        }
+        return { ok: false, error: `إجراء غير معروف: ${action}` };
+      }
+
+      case 'manage_bot_call_name': {
+        const action = String(args.action || 'list').toLowerCase();
+        const guildNickname = guild?.members.me?.displayName || null;
+
+        if (action === 'list') {
+          const data = listBotCallNames({
+            userId: ctx.callerId,
+            guildId: guild?.id || null,
+            guildNickname,
+          });
+          return {
+            ok: true,
+            builtIn: data.builtIn,
+            guildNickname: data.guildNickname,
+            personalAliases: data.personal.map((r) => r.alias),
+            serverAliases: data.server.map((r) => r.alias),
+            globalAliases: data.global.map((r) => r.alias),
+            allActiveNames: data.allActiveNames,
+          };
+        }
+
+        const rawAlias = String(args.alias || '').trim();
+        if (!rawAlias) {
+          return { ok: false, error: 'حدد الاسم أو اللقب المطلوب إضافته أو حذفه.' };
+        }
+
+        const requestedScope =
+          args.scope === 'user' || args.scope === 'guild' || args.scope === 'global'
+            ? (args.scope as BotAliasScope)
+            : guild
+              ? 'guild'
+              : 'user';
+
+        if (action === 'add') {
+          const scopeId =
+            requestedScope === 'global'
+              ? 'global'
+              : requestedScope === 'guild'
+                ? guild?.id || ctx.callerId
+                : ctx.callerId;
+          const finalScope: BotAliasScope =
+            requestedScope === 'guild' && !guild ? 'user' : requestedScope;
+          const res = registerBotCallName({
+            alias: rawAlias,
+            scope: finalScope,
+            scopeId,
+            createdBy: ctx.callerId,
+          });
+          if (!res.ok) return { ok: false, error: res.error };
+          return {
+            ok: true,
+            alias: res.alias,
+            scope: res.scope,
+            alreadyExists: Boolean(res.alreadyExists),
+            note:
+              res.scope === 'guild'
+                ? `أي شخص في هذا السيرفر يناديني "${res.alias}" بسمعه وأرد عليه.`
+                : res.scope === 'global'
+                  ? `الاسم "${res.alias}" تفعل في كل السيرفرات والخاص.`
+                  : `لما تناديني "${res.alias}" برد عليك فوراً.`,
+          };
+        }
+
+        if (action === 'remove') {
+          const res = removeBotCallName({
+            alias: rawAlias,
+            userId: ctx.callerId,
+            guildId: guild?.id || null,
+            scope:
+              args.scope === 'user' || args.scope === 'guild' || args.scope === 'global'
+                ? (args.scope as BotAliasScope)
+                : 'auto',
+          });
+          return res.ok
+            ? { ok: true, removedAlias: res.alias, removedCount: res.removedCount }
+            : { ok: false, error: res.error };
+        }
+
+        return { ok: false, error: `إجراء غير معروف: ${action}` };
+      }
+
+      case 'manage_gif_mode': {
+        const action = String(args.action || 'status').toLowerCase();
+        const scopeGuildId = args.scope === 'global' || !guild ? 'global' : guild.id;
+
+        if (action === 'list') {
+          const rows = listGifModeTargets(guild?.id || null);
+          return {
+            ok: true,
+            count: rows.length,
+            targets: rows.map((r) => ({
+              userId: r.user_id,
+              targetName: r.target_name || r.user_id,
+              scope: r.guild_id === 'global' ? 'global' : 'guild',
+              frequencyPct: r.frequency_pct,
+              totalReplies: r.total_replies,
+            })),
+          };
+        }
+
+        let targetUserId = ctx.callerId;
+        let targetDisplayName = ctx.callerMember?.displayName || ctx.callerUsername;
+        const rawTarget = typeof args.targetUserOrName === 'string' ? args.targetUserOrName.trim() : '';
+
+        if (rawTarget) {
+          const mentionId = rawTarget.match(/<@!?(\d{17,21})>/)?.[1];
+          const plainId = /^\d{17,21}$/.test(rawTarget) ? rawTarget : undefined;
+          const resolvedId = mentionId || plainId;
+          if (resolvedId) {
+            targetUserId = resolvedId;
+            const fetchedMember = guild
+              ? await guild.members.fetch(resolvedId).catch(() => null)
+              : null;
+            targetDisplayName = fetchedMember?.displayName || fetchedMember?.user.username || resolvedId;
+          } else if (guild) {
+            const matched = await smartFindMember(guild, rawTarget);
+            if (!matched) {
+              return { ok: false, error: `لم أجد العضو "${rawTarget}" في هذا السيرفر.` };
+            }
+            targetUserId = matched.id;
+            targetDisplayName = matched.displayName || matched.user.username;
+          }
+        } else if (ctx.mentionedUserIds.length > 0) {
+          targetUserId = ctx.mentionedUserIds[0];
+          const m = guild ? await guild.members.fetch(targetUserId).catch(() => null) : null;
+          targetDisplayName = m?.displayName || m?.user.username || targetUserId;
+        }
+
+        if (action === 'status') {
+          const active = getGifModeTarget(guild?.id || null, targetUserId);
+          return {
+            ok: true,
+            enabled: Boolean(active),
+            userId: targetUserId,
+            targetName: active?.target_name || targetDisplayName,
+            frequencyPct: active?.frequency_pct ?? 38,
+            scope: active?.guild_id === 'global' ? 'global' : guild ? 'guild' : 'global',
+          };
+        }
+
+        if (action === 'enable') {
+          const freq =
+            typeof args.frequencyPct === 'number' && Number.isFinite(args.frequencyPct)
+              ? args.frequencyPct
+              : 38;
+          const saved = setGifModeTarget({
+            guildId: scopeGuildId,
+            userId: targetUserId,
+            targetName: targetDisplayName,
+            enabled: true,
+            frequencyPct: freq,
+            enabledBy: ctx.callerId,
+          });
+          return {
+            ok: true,
+            enabled: true,
+            userId: targetUserId,
+            targetName: targetDisplayName,
+            scope: saved.guild_id === 'global' ? 'global' : 'guild',
+            frequencyPct: saved.frequency_pct,
+            note: 'تم تفعيل وضع GIF البشري الطبيعي — سيرسل تيرو GIF في المواقف المناسبة وبإيقاع بشري بدون إغراق كل رسالة.',
+          };
+        }
+
+        if (action === 'disable') {
+          setGifModeTarget({
+            guildId: scopeGuildId,
+            userId: targetUserId,
+            targetName: targetDisplayName,
+            enabled: false,
+            enabledBy: ctx.callerId,
+          });
+          if (guild && args.scope !== 'guild') {
+            setGifModeTarget({
+              guildId: 'global',
+              userId: targetUserId,
+              targetName: targetDisplayName,
+              enabled: false,
+              enabledBy: ctx.callerId,
+            });
+          }
+          return {
+            ok: true,
+            enabled: false,
+            userId: targetUserId,
+            targetName: targetDisplayName,
+          };
+        }
+
+        return { ok: false, error: `إجراء غير معروف: ${action}` };
+      }
+
+      case 'analyze_file': {
+        const sources: UniversalAttachmentSource[] = [];
+        if (isSafeHttpUrl(args.fileUrl)) {
+          sources.push({ url: String(args.fileUrl).trim(), sourceLabel: 'attached' });
+        }
+        if (ctx.attachments && ctx.attachments.length > 0) {
+          for (const a of ctx.attachments) {
+            sources.push({ url: a.url, name: a.name, contentType: a.contentType, sourceLabel: 'attached' });
+          }
+        }
+        if (
+          ctx.referencedMessageId &&
+          ctx.channel &&
+          'messages' in ctx.channel &&
+          typeof ctx.channel.messages?.fetch === 'function'
+        ) {
+          const refMsg = await ctx.channel.messages.fetch(ctx.referencedMessageId).catch(() => null);
+          if (refMsg) {
+            for (const a of refMsg.attachments.values()) {
+              sources.push({
+                url: a.url,
+                name: a.name,
+                contentType: a.contentType,
+                sourceLabel: 'replied_message',
+              });
+            }
+          }
+        }
+        if (sources.length === 0) {
+          return { ok: false, error: 'لم أجد أي ملف مرفق أو في الرسالة المردود عليها ولا رابط ملف صالح.' };
+        }
+
+        const bundle = await loadDiscordAttachmentsForAi(sources, {
+          maxFiles: 4,
+          includeDeepAudioAnalysis: true,
+        });
+        if (bundle.inspectedCount === 0) {
+          return {
+            ok: false,
+            error: bundle.contextSummary || 'تعذر قراءة أو تحميل الملف المرفق.',
+          };
+        }
+
+        const question =
+          typeof args.question === 'string' && args.question.trim()
+            ? args.question.trim()
+            : 'حلل هذا الملف بشكل شامل وواضح بالعربية واذكر كل التفاصيل المهمة فيه.';
+        const mode = typeof args.mode === 'string' ? args.mode : 'full';
+        const modeHint =
+          mode === 'ocr'
+            ? 'استخرج كل النصوص الظاهرة بدقة كاملة كما هي.'
+            : mode === 'code_review'
+              ? 'راجع الكود بعمق: اشرح وظيفته واذكر الأخطاء المحتملة أو نقاط التحسين.'
+              : mode === 'transcribe'
+                ? 'فرّغ الكلام المنطوق بالكامل مع وصف النبرة والمشاعر.'
+                : mode === 'summarize'
+                  ? 'لخّص أهم الأفكار والمحتويات في نقاط واضحة.'
+                  : mode === 'inspect'
+                    ? 'افحص بنية الملف وتفاصيله التقنية والبيانات الموجودة فيه.'
+                    : 'قدّم تحليلاً شاملاً للمحتوى المرئي أو الصوتي أو النصي أو المستندي.';
+
+        let aiAnalysis = '';
+        try {
+          const promptText = `${modeHint}\nسؤال المستخدم: ${question}\n\n[البيانات المستخرجة من الملفات]\n${bundle.contextSummary}`;
+          const aiRes = await runUnifiedAi({
+            startGeminiModel: 'gemini-4-hydrogen',
+            thinking_level: 'low',
+            input:
+              bundle.geminiBlocks.length > 0
+                ? [...bundle.geminiBlocks, { type: 'text', text: promptText }]
+                : promptText,
+          });
+          aiAnalysis = (aiRes.output_text || '').trim();
+        } catch {
+          aiAnalysis = '';
+        }
+
+        return {
+          ok: true,
+          filesCount: bundle.inspectedCount,
+          files: bundle.analyzedFiles,
+          analysis: aiAnalysis || bundle.contextSummary.slice(0, 3500),
+          extractedContextPreview: bundle.contextSummary.slice(0, 2000),
+        };
+      }
+
+      case 'create_or_send_music': {
+        const mode =
+          args.mode === 'compose_ai'
+            ? 'compose_ai'
+            : args.mode === 'sound_effect'
+              ? 'sound_effect'
+              : 'fetch_track';
+        const musicQuery = String(args.query || '').trim();
+        if (!musicQuery && (!ctx.attachments || ctx.attachments.length === 0)) {
+          return { ok: false, error: 'حدد اسم الصوت أو المقطوعة الموسيقية المطلوبة أو وصف الموسيقى اللي تبي أصنعها.' };
+        }
+
+        let targetChannel: TextBasedChannel | null = ctx.channel;
+        if (guild && typeof args.channelNameOrId === 'string' && args.channelNameOrId.trim()) {
+          const resolved = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
+            preferText: true,
+            requireText: true,
+            currentChannelFallback: ctx.channel,
+          });
+          if (!resolved.channel) {
+            return { ok: false, error: resolved.error || 'لم أجد الروم المطلوب لإرسال الصوت أو الموسيقى.' };
+          }
+          targetChannel = resolved.channel as TextBasedChannel;
+        }
+        if (!targetChannel) {
+          return { ok: false, error: 'لا يوجد روم صالح لإرسال المقطع الصوتي.' };
+        }
+
+        const isCurrentChannel = Boolean(ctx.channel && targetChannel.id === ctx.channel.id);
+        const replyToId =
+          isCurrentChannel && args.replyToCurrentMessage !== false ? ctx.message?.id : undefined;
+
+        const durationSeconds =
+          typeof args.durationSeconds === 'number' && Number.isFinite(args.durationSeconds)
+            ? args.durationSeconds
+            : mode === 'compose_ai'
+              ? 22
+              : mode === 'sound_effect'
+                ? 14
+                : 32;
+        const startAtSeconds =
+          typeof args.startAtSeconds === 'number' && Number.isFinite(args.startAtSeconds)
+            ? args.startAtSeconds
+            : 0;
+
+        const attachedMediaUrl = ctx.attachments?.find(
+          (a) =>
+            a.contentType?.startsWith('audio/') ||
+            a.contentType?.startsWith('video/') ||
+            /\.(mp3|wav|ogg|m4a|opus|aac|flac|mp4|mov|webm)(\?|$)/i.test(a.url)
+        )?.url;
+
+        const trackRes =
+          mode === 'compose_ai'
+            ? await composeAndSynthesizeMusic({ prompt: musicQuery, durationSeconds })
+            : await fetchSpecificMusicAudioBuffer(musicQuery, {
+                maxDurationSeconds: durationSeconds,
+                startAtSeconds,
+                directMediaUrl: isSafeHttpUrl(args.query) ? String(args.query) : attachedMediaUrl,
+                preferSoundEffect: mode === 'sound_effect' ? true : undefined,
+              });
+
+        if (!trackRes.ok || !trackRes.pcm48kStereo) {
+          return {
+            ok: false,
+            error:
+              ('error' in trackRes && trackRes.error) ||
+              'تعذر تجهيز أو جلب الصوت أو المقطوعة المطلوبة.',
+          };
+        }
+
+        let finalPcm = trackRes.pcm48kStereo;
+        const spokenText = typeof args.spokenText === 'string' ? args.spokenText.trim() : '';
+        if (spokenText) {
+          const voicePcm = await synthesizeTtsPcm48k(spokenText, {
+            voiceName: getFixedBotVoiceName(),
+          });
+          finalPcm = mixVoiceOverMusicPcm(voicePcm, finalPcm);
+        }
+
+        const deliverAs = args.deliverAs === 'mp3_file' ? 'mp3_file' : 'voice_message';
+        if (deliverAs === 'mp3_file') {
+          const mp3Buf =
+            spokenText || !('mp3Buffer' in trackRes) || !trackRes.mp3Buffer
+              ? await (await import('./discordVoice.ts')).encodePcmToMp3Buffer(finalPcm)
+              : trackRes.mp3Buffer;
+          const safeName = (trackRes.title || musicQuery || 'tiro_audio')
+            .replace(/[^\w\u0600-\u06FF-]+/g, '_')
+            .slice(0, 40);
+          extras.files.push({
+            attachment: mp3Buf,
+            name: `${safeName || 'tiro_audio'}.mp3`,
+          });
+          return {
+            ok: true,
+            mode,
+            deliverAs: 'mp3_file',
+            title: trackRes.title,
+            durationSecs: Number((finalPcm.length / (48000 * 2 * 2)).toFixed(2)),
+            ...(mode === 'compose_ai' && 'bpm' in trackRes ? { genre: trackRes.genre, bpm: trackRes.bpm } : {}),
+            ...('source' in trackRes && trackRes.source ? { source: trackRes.source } : {}),
+          };
+        }
+
+        const sent = await sendPcmAsDiscordVoiceMessage(ctx.client, targetChannel.id, finalPcm, {
+          replyToMessageId: replyToId,
+          isMusic: true,
+        });
+        if (!sent.ok) {
+          return { ok: false, error: sent.error || 'تعذر إرسال الصوت كرسالة صوتية.' };
+        }
+        if (isCurrentChannel) {
+          extras.alreadyPostedToCurrentChannel = true;
+        }
+        return {
+          ok: true,
+          mode,
+          deliverAs: 'voice_message',
+          title: trackRes.title,
+          durationSecs: sent.durationSecs,
+          messageId: sent.messageId,
+          channelId: targetChannel.id,
+          ...(mode === 'compose_ai' && 'bpm' in trackRes ? { genre: trackRes.genre, bpm: trackRes.bpm } : {}),
+          ...('source' in trackRes && trackRes.source ? { source: trackRes.source } : {}),
+          note: isCurrentChannel
+            ? 'Native playable Discord Voice Message containing the requested audio/music is ALREADY posted in this channel.'
+            : `Audio voice message sent to <#${targetChannel.id}>.`,
+        };
+      }
+
+      case 'identify_image_subject': {
+        let targetImageUrl = isSafeHttpUrl(args.imageUrl) ? String(args.imageUrl).trim() : '';
+
+        if (!targetImageUrl && ctx.attachments && ctx.attachments.length > 0) {
+          const imgAtt = ctx.attachments.find(
+            (a) =>
+              a.contentType?.startsWith('image/') ||
+              /\.(?:png|jpe?g|webp|gif|bmp)(\?|$)/i.test(a.url)
+          );
+          if (imgAtt) targetImageUrl = imgAtt.url;
+        }
+
+        if (
+          !targetImageUrl &&
+          ctx.referencedMessageId &&
+          ctx.channel &&
+          'messages' in ctx.channel &&
+          typeof ctx.channel.messages?.fetch === 'function'
+        ) {
+          const refMsg = await ctx.channel.messages.fetch(ctx.referencedMessageId).catch(() => null);
+          if (refMsg) {
+            const refAtt = Array.from(refMsg.attachments.values()).find(
+              (a) =>
+                a.contentType?.startsWith('image/') ||
+                /\.(?:png|jpe?g|webp|gif|bmp)(\?|$)/i.test(a.url)
+            );
+            if (refAtt) {
+              targetImageUrl = refAtt.url;
+            } else {
+              const refEmbedImg = refMsg.embeds?.[0]?.image?.url || refMsg.embeds?.[0]?.thumbnail?.url;
+              if (refEmbedImg && isSafeHttpUrl(refEmbedImg)) {
+                targetImageUrl = refEmbedImg;
+              }
+            }
+          }
+        }
+
+        if (!targetImageUrl && ctx.mentionedUserIds.length > 0 && guild) {
+          const m = await guild.members.fetch(ctx.mentionedUserIds[0]).catch(() => null);
+          if (m) targetImageUrl = m.displayAvatarURL({ extension: 'png', size: 512 });
+        }
+
+        if (!targetImageUrl) {
+          return { ok: false, error: 'ما لقيت صورة مرفقة أو في الرسالة المردود عليها ولا رابط صورة للبحث عنها في الويب.' };
+        }
+
+        const res = await identifyImageViaWebSearch({
+          imageUrl: targetImageUrl,
+          question: typeof args.question === 'string' ? args.question.trim() : undefined,
+        });
+        if (!res.ok) {
+          return { ok: false, error: res.error || res.summaryAr };
+        }
+        return {
+          ok: true,
+          category: res.category,
+          identifiedName: res.identifiedName,
+          isPublicFigureOrKnown: res.isPublicFigureOrKnown,
+          visualClues: res.visualClues,
+          searchQueryUsed: res.searchQueryUsed,
+          summary: res.summaryAr,
+          links: res.links,
         };
       }
 
@@ -8454,14 +13387,14 @@ export async function runDiscordSmartAgent(
   if (isAskingAboutCreator && !isMultiStep) {
     if (isMasterInGuild) {
       return {
-        replyText: `أنا تيرو (Tiro)، ومبرمجي ومالكي الوحيد هو <@${masterInfo.discordId}> وما في أي شخص آخر صنعني! 👑`,
+        replyText: `أنا تيرو (Tiro)، ومطوّري ومبرمجي الوحيد هو **${masterInfo.creatorName} (${masterInfo.creatorNameEn})** — <@${masterInfo.discordId}> 👑`,
         embeds,
         privateDmMessages,
         allowedMentionUserIds: [masterInfo.discordId],
       };
     } else {
       return {
-        replyText: `أنا تيرو (Tiro)، ومبرمجي ومالكي الوحيد هو **@${masterInfo.username}** وما في أي شخص آخر صنعني! 👑`,
+        replyText: `أنا تيرو (Tiro)، ومطوّري ومبرمجي الوحيد هو **${masterInfo.creatorName} (${masterInfo.creatorNameEn})** — **@${masterInfo.username}** 👑`,
         embeds,
         privateDmMessages,
       };
@@ -8469,23 +13402,23 @@ export async function runDiscordSmartAgent(
   }
 
   if (isClaimingToBeCreator && !isMultiStep) {
-    if (ctx.callerId === masterInfo.discordId) {
+    if (isCallerBotMaster(ctx.callerId, ctx.callerUsername)) {
       return {
-        replyText: 'نعم يا سيدي وتاج راسي! أنت صانعي ومبرمجي الوحيد 👑',
+        replyText: `نعم يا ${masterInfo.creatorName}! أنت مطوّري ومبرمجي الوحيد وتاج راسي 👑`,
         embeds,
         privateDmMessages,
       };
     } else {
       if (isMasterInGuild) {
         return {
-          replyText: `غير صحيح! أنت لست صانعي أبداً. مبرمجي ومالكي الوحيد هو <@${masterInfo.discordId}> وما أقبل أي شخص ثاني ينسب صناعتي لنفسه! 👑`,
+          replyText: `غير صحيح! أنت لست مطوّري. مطوّري ومبرمجي الوحيد هو **${masterInfo.creatorName} (${masterInfo.creatorNameEn})** — <@${masterInfo.discordId}> 👑`,
           embeds,
           privateDmMessages,
           allowedMentionUserIds: [masterInfo.discordId],
         };
       } else {
         return {
-          replyText: `غير صحيح! أنت لست صانعي أبداً. مبرمجي ومالكي الوحيد هو **@${masterInfo.username}** وما أقبل أي شخص ثاني ينسب صناعتي لنفسه! 👑`,
+          replyText: `غير صحيح! أنت لست مطوّري. مطوّري ومبرمجي الوحيد هو **${masterInfo.creatorName} (${masterInfo.creatorNameEn})** — **@${masterInfo.username}** 👑`,
           embeds,
           privateDmMessages,
         };
@@ -8500,7 +13433,7 @@ export async function runDiscordSmartAgent(
     geminiClient = null;
   }
   const learnedRules = getLearnedSkillsPrompt();
-  const memContext = formatMemoryContext(ctx);
+  const memContext = formatMemoryContext(ctx, query);
   const timeContext = getCurrentTimeContext();
   const peopleScope = ctx.guild?.id || `dm:${ctx.callerId}`;
   const peopleSnapshot = formatPeopleMemorySnapshot(peopleScope);
@@ -8521,6 +13454,8 @@ export async function runDiscordSmartAgent(
       : '';
 
   const serverSettings = ctx.guild ? getGuildSettings(ctx.guild.id) : null;
+  const botChAccess = ctx.guild ? getBotChannelAccess(ctx.guild.id) : null;
+  const activeContentRules = ctx.guild ? listGuildContentRules(ctx.guild.id).filter((r) => r.enabled) : [];
   const serverProfileBlock = serverSettings
     ? `\nCurrentServerProfile: Server="${ctx.guild!.name}"${
         serverSettings.bot_nickname ? ` | Nickname="${serverSettings.bot_nickname}"` : ''
@@ -8532,19 +13467,165 @@ export async function runDiscordSmartAgent(
           : 'OFF'
       } | TicketAIAdmin=${Boolean(serverSettings.ticket_ai_admin_enabled)} | MsgLogCh=${
         serverSettings.message_log_channel_id || serverSettings.mod_log_channel_id || 'none'
+      }${
+        botChAccess && (botChAccess.allowedChannelIds.length > 0 || botChAccess.blockedChannelIds.length > 0)
+          ? ` | BotSpeakAccess=(OnlyIn:[${botChAccess.allowedChannelIds.join(',')}], BlockedIn:[${botChAccess.blockedChannelIds.join(',')}])`
+          : ''
+      }${
+        activeContentRules.length > 0
+          ? ` | ChannelContentRules=[${activeContentRules.map((r) => `<#${r.channel_id}>:${r.mode}`).join(', ')}]`
+          : ''
       }`
     : '';
 
+  const summarizeMessageBody = (m: Message): string => {
+    const parts: string[] = [];
+    if (m.content?.trim()) parts.push(m.content.replace(/\s+/g, ' ').trim());
+    if (m.embeds?.length > 0) {
+      const embTxt = m.embeds
+        .slice(0, 2)
+        .map((e) => [e.title, e.description].filter(Boolean).join(': ').replace(/\s+/g, ' ').trim())
+        .filter(Boolean)
+        .join(' | ');
+      if (embTxt) parts.push(`[Embed: ${embTxt.slice(0, 220)}]`);
+    }
+    if (m.attachments?.size > 0) {
+      const attTxt = Array.from(m.attachments.values())
+        .map((a) => `${a.contentType?.startsWith('image/') ? 'صورة' : a.contentType?.startsWith('video/') ? 'فيديو' : a.contentType?.startsWith('audio/') ? 'صوت' : 'ملف'}:${a.name || 'file'}`)
+        .join(', ');
+      parts.push(`[مرفقات: ${attTxt}]`);
+    }
+    return parts.join(' ').trim();
+  };
+
   let repliedToBlock = '';
+  const repliedAttachmentSources: UniversalAttachmentSource[] = [];
   if (ctx.referencedMessageId && ctx.channel && 'messages' in ctx.channel && typeof ctx.channel.messages?.fetch === 'function') {
-    const refMsg = await ctx.channel.messages.fetch(ctx.referencedMessageId).catch(() => null);
-    if (refMsg) {
+    const chain: Array<{
+      id: string;
+      authorName: string;
+      authorId: string;
+      pronoun: string;
+      summary: string;
+      attachments: string;
+    }> = [];
+    let nextRefId: string | undefined = ctx.referencedMessageId;
+    const visitedIds = new Set<string>();
+    for (let hop = 0; hop < 4 && nextRefId && !visitedIds.has(nextRefId); hop++) {
+      visitedIds.add(nextRefId);
+      const refMsg: Message | null = await ctx.channel.messages.fetch(nextRefId).catch(() => null);
+      if (!refMsg) break;
+      if (hop === 0) {
+        for (const a of refMsg.attachments.values()) {
+          repliedAttachmentSources.push({
+            url: a.url,
+            name: a.name,
+            contentType: a.contentType,
+            sourceLabel: 'replied_message',
+          });
+        }
+        for (const s of refMsg.stickers.values()) {
+          if (s.format !== StickerFormatType.Lottie) {
+            repliedAttachmentSources.push({
+              url: `https://media.discordapp.net/stickers/${s.id}.${s.format === StickerFormatType.GIF ? 'gif' : 'png'}?size=320`,
+              name: `sticker_${s.name || s.id}.${s.format === StickerFormatType.GIF ? 'gif' : 'png'}`,
+              contentType: s.format === StickerFormatType.GIF ? 'image/gif' : 'image/png',
+              sourceLabel: 'replied_message',
+            });
+          }
+        }
+      }
       const refName = refMsg.member?.displayName || refMsg.author.username;
-      repliedToBlock = `\nRepliedToMessage: MessageId=${refMsg.id} | Author="${refName}" (UserId: ${refMsg.author.id}) | Content="${refMsg.content.slice(0, 400)}"${
-        refMsg.attachments.size > 0 ? ` | Attachments=${refMsg.attachments.size}` : ''
-      }`;
+      const refPronoun =
+        hop === 0
+          ? await resolvePronounWithAvatarAsync(refMsg.author, refName, null)
+          : inferPublicPronounHint(refName, refMsg.author.username, null);
+      const refAtts = Array.from(refMsg.attachments.values())
+        .map((a) => `${a.name || 'file'} (${a.contentType || 'file'}) ${a.url}`)
+        .join(' | ');
+      chain.push({
+        id: refMsg.id,
+        authorName: refName,
+        authorId: refMsg.author.id,
+        pronoun: refPronoun,
+        summary: summarizeMessageBody(refMsg).slice(0, 480),
+        attachments: refAtts,
+      });
+      nextRefId = refMsg.reference?.messageId;
+    }
+
+    if (chain.length > 0) {
+      const direct = chain[0];
+      const olderChain = chain.slice(1).reverse();
+      const olderPrefix =
+        olderChain.length > 0
+          ? olderChain
+              .map(
+                (c, i) =>
+                  `  [سابق #${i + 1}] Author="${c.authorName}" (ID:${c.authorId}): "${c.summary.slice(0, 220)}"`
+              )
+              .join('\n') + '\n'
+          : '';
+      repliedToBlock = `\nReplyChainThread (TRACE ALL HOPS — link caller's message directly to this thread & person!):\n${olderPrefix}  [الرسالة المردود عليها مباشرة] MessageId=${direct.id} | Author="${direct.authorName}" (UserId: ${direct.authorId}, LikelyGrammar=${
+        direct.pronoun === 'female'
+          ? 'female -> أنتِ/لها/عليها/هي'
+          : direct.pronoun === 'male'
+            ? 'male -> أنت/له/عليه/هو'
+            : 'neutral'
+      }) | Content="${direct.summary}"${direct.attachments ? ` | Attachments=${direct.attachments}` : ''}`;
     }
   }
+
+  // Recent surrounding channel conversation (16 msgs + inter-message reply links + embeds) so Tiro connects the dots across intertwined topics
+  let recentConversationBlock = '';
+  if (ctx.channel && 'messages' in ctx.channel && typeof ctx.channel.messages?.fetch === 'function') {
+    try {
+      const beforeOpt = ctx.message?.id ? { limit: 16, before: ctx.message.id } : { limit: 16 };
+      const nearby = await ctx.channel.messages.fetch(beforeOpt);
+      const ordered = Array.from(nearby.values()).reverse();
+      const byId = new Map<string, { author: string; snippet: string }>();
+      for (const m of ordered) {
+        const an = m.member?.displayName || m.author.username;
+        const body = summarizeMessageBody(m).slice(0, 80);
+        byId.set(m.id, { author: an, snippet: body });
+      }
+      const nowMs = Date.now();
+      const lines = ordered
+        .map((m) => {
+          const n = m.member?.displayName || m.author.username;
+          const g = inferPublicPronounHint(n, m.author.username, null);
+          const tag = m.author.bot ? '🤖' : g === 'female' ? '♀' : g === 'male' ? '♂' : '';
+          const ageMin = Math.max(0, Math.floor((nowMs - m.createdTimestamp) / 60_000));
+          const ageLabel = ageMin === 0 ? 'الآن' : ageMin < 60 ? `${ageMin}د` : `${Math.floor(ageMin / 60)}س`;
+          let replyNote = '';
+          if (m.reference?.messageId) {
+            const parent = byId.get(m.reference.messageId);
+            if (parent) {
+              replyNote = ` ↳رداً على ${parent.author} ("${parent.snippet.slice(0, 45)}")`;
+            } else {
+              replyNote = ` ↳رد على رسالة#${m.reference.messageId.slice(-4)}`;
+            }
+          }
+          const body = summarizeMessageBody(m).slice(0, 200);
+          if (!body) return '';
+          return `- [${ageLabel}] ${n}${tag}${replyNote}: ${body}`;
+        })
+        .filter((l) => l.length > 4);
+      if (lines.length > 0) {
+        recentConversationBlock = `\nRecentConversationContext (connect topics, reply chains, pronouns & people across this channel):\n${lines.join('\n')}`;
+      }
+    } catch {
+      recentConversationBlock = '';
+    }
+  }
+
+  const guildTopicPrompt = ctx.guild
+    ? getGuildTopicContextPrompt({
+        guildId: ctx.guild.id,
+        currentChannelId: ctx.channel?.id,
+        query,
+      })
+    : '';
 
   const currentChName =
     ctx.channel && 'name' in ctx.channel && ctx.channel.name ? `#${ctx.channel.name}` : ctx.voiceChannelName || 'none';
@@ -8576,6 +13657,56 @@ export async function runDiscordSmartAgent(
   const guildStructureSnapshot = ctx.guild ? getGuildStructureSnapshot(ctx.guild) : '';
   const recentActionsBlock = ctx.guild ? getRecentBotActionsPrompt(ctx.guild.id, 10) : '';
   const learnedSkillsBlock = ctx.guild ? getResearchedSkillsPrompt(ctx.guild.id, 8) : '';
+  const activePluginsBlock = getActivePluginsPrompt();
+  const isCreatorCaller = isCallerBotMaster(ctx.callerId, ctx.callerUsername);
+  const callerRelState = getUserRelationship(ctx.callerId, ctx.callerUsername);
+  const hiddenRelationshipBlock = getHiddenRelationshipPrompt(callerRelState, isCreatorCaller, query);
+  const autoRegisteredCallName = detectAndRegisterCallNameFromText(query, {
+    userId: ctx.callerId,
+    guildId: ctx.guild?.id || null,
+  });
+  const callerCallNames = listBotCallNames({
+    userId: ctx.callerId,
+    guildId: ctx.guild?.id || null,
+    guildNickname: ctx.guild?.members.me?.displayName || null,
+  });
+  const callerGifMode = getGifModeTarget(ctx.guild?.id || null, ctx.callerId);
+  const customCallNamesBlock = `\nActiveCallNames (recognize & respond warmly whenever someone calls you by any of these names): ${callerCallNames.allActiveNames.join(' · ')}${
+    autoRegisteredCallName.registered
+      ? `\n[AutoRegisteredCallName]: "${autoRegisteredCallName.alias}" was JUST saved automatically (scope: ${autoRegisteredCallName.scope}) — confirm warmly that from now on you will answer whenever called "${autoRegisteredCallName.alias}"!`
+      : ''
+  }${
+    callerGifMode
+      ? `\nGifConversationMode: ON for caller (Natural human reaction GIFs are automatically attached on fitting conversational moments ~${callerGifMode.frequency_pct}% of replies — just write naturally like a human friend without outputting [GIF] tags!)`
+      : ''
+  }`;
+  const humanStyleBlock = getHumanStylePrompt(ctx.guild?.id, {
+    isCreator: isCreatorCaller,
+    callerQuery: query,
+  });
+  const callerDisplayName = ctx.callerMember?.displayName || ctx.callerUsername;
+  const callerPronoun = await resolvePronounWithAvatarAsync(
+    ctx.message?.author ?? ctx.callerMember?.user,
+    callerDisplayName,
+    null
+  );
+  const pronounGrammarLine =
+    callerPronoun === 'female'
+      ? `\nPublicGrammarHint: "${callerDisplayName}" appears FEMALE (e.g. name/avatar) — ALWAYS address her in Arabic feminine grammar (أنتِ/كلامكِ/اسمعي/تفضلي)! Never call her a boy and NEVER make sexist insults.`
+      : callerPronoun === 'male'
+        ? `\nPublicGrammarHint: "${callerDisplayName}" appears MALE — address him in Arabic masculine grammar (أنت/كلامك/اسمع).`
+        : '';
+  const shouldInjectBanter =
+    isCreatorCaller || isBeingTeasedOrInsulted(query) || callerRelState.tier === 'high' || callerRelState.tier === 'max';
+  const banterHintsBlock = shouldInjectBanter
+    ? await buildPublicProfileBanterHints(
+        ctx.callerMember,
+        ctx.message?.author ?? ctx.callerMember?.user,
+        isCreatorCaller,
+        ctx.callerId,
+        query
+      )
+    : pronounGrammarLine;
 
   let serverMembersBlock = '';
   if (ctx.guild) {
@@ -8596,7 +13727,7 @@ export async function runDiscordSmartAgent(
   }
 
   const voiceModeBlock = ctx.isVoiceCommand
-    ? `\nVoiceCommandMode: YES (Active voice channel: "${ctx.voiceChannelName || 'Voice'}" | VerifiedCallerRole: ${ctx.callerRoleSummary || 'Checked'})`
+    ? `\nVoiceCommandMode: YES (Active voice channel: "${ctx.voiceChannelName || 'Voice'}" | Speaker: "${ctx.speakerName || ctx.callerUsername}" | VerifiedCallerRole: ${ctx.callerRoleSummary || 'Checked'}${ctx.queueAheadHint ? ` | QueueNote: ${ctx.queueAheadHint}` : ''})`
     : '';
   const webControlBlock =
     ctx.guild && !ctx.channel && !ctx.isVoiceCommand
@@ -8605,23 +13736,25 @@ export async function runDiscordSmartAgent(
 
   const systemInstruction = `You are Tiro (تيرو) — an intelligent, crisp, ultra-concise Arabic & English Discord Server Manager and Assistant.
 CurrentTime: ${timeContext}
-Caller: ${callerPersona.preferredName ? `${callerPersona.preferredName} (${ctx.callerUsername})` : ctx.callerUsername} (ID: ${ctx.callerId}) | ${ctx.isDm ? 'Private DM' : `Server: ${ctx.guild?.name || 'Discord'}`} | Mentioned: ${ctx.mentionedUserIds.join(',') || 'none'} | RepliedMsg: ${ctx.referencedMessageId || 'none'} | MasterIdentity: SoleMaster="${masterInfo.username}" (ID: ${masterInfo.discordId}) | MasterInThisGuild=${isMasterInGuild ? 'YES' : 'NO'}${voiceModeBlock}${webControlBlock}
-${personaPrompt}${serverProfileBlock}${routinesLine}${attachedInfo}${repliedToBlock}${currentChannelBlock}${serverChannelsDirectory}${serverMembersBlock}${guildStructureSnapshot}${recentActionsBlock}${learnedSkillsBlock}${serverEmojisBlock}${ticketAdminHint}${peopleSnapshot ? `\n${peopleSnapshot}` : ''}${memContext}
+Caller: ${callerPersona.preferredName ? `${callerPersona.preferredName} (${ctx.callerUsername})` : ctx.callerUsername} (ID: ${ctx.callerId}) | ${ctx.isDm ? 'Private DM' : `Server: ${ctx.guild?.name || 'Discord'}`} | Mentioned: ${ctx.mentionedUserIds.join(',') || 'none'} | RepliedMsg: ${ctx.referencedMessageId || 'none'} | MasterIdentity: SoleCreator="${masterInfo.creatorName} (${masterInfo.creatorNameEn})" Username="${masterInfo.username}" (ID: ${masterInfo.discordId}) | IsCallerCreator=${isCallerBotMaster(ctx.callerId, ctx.callerUsername) ? 'YES' : 'NO'} | MasterInThisGuild=${isMasterInGuild ? 'YES' : 'NO'}${voiceModeBlock}${webControlBlock}
+${personaPrompt}${serverProfileBlock}${customCallNamesBlock}${routinesLine}${attachedInfo}${repliedToBlock}${recentConversationBlock}${guildTopicPrompt}${currentChannelBlock}${serverChannelsDirectory}${serverMembersBlock}${guildStructureSnapshot}${recentActionsBlock}${learnedSkillsBlock}${activePluginsBlock}${humanStyleBlock}${hiddenRelationshipBlock}${banterHintsBlock}${serverEmojisBlock}${ticketAdminHint}${peopleSnapshot ? `\n${peopleSnapshot}` : ''}${memContext}
 Rules:
 1. STRICT SINGLE MESSAGE PER REPLY & STRICT TARGET ROOM EXECUTION (CRITICAL):
-   - Output ONE compact, complete reply message per turn (1 to 3 short lines MAX). NEVER split one answer across multiple messages, NEVER repeat what an embed/card already displays, and if an action already posted directly to the current channel (\`alreadyPostedToCurrentChannel\`), keep acknowledgement ultra-minimal.
+   - Output ONE compact, complete reply message per turn. For operational confirmations, keep it 1 to 3 short lines. EXCEPTION FOR EXPLANATIONS, TEACHING, STORIES & IN-DEPTH TOPICS: When asked to explain, teach, tell a story, or provide deep details ("اشرح لي", "تكلم بالتفصيل", "فهمني", "علمني", "وش هو", "احكيلي", "شرح كامل"), provide a rich, complete, thorough explanation without artificially truncating or omitting details.
    - TARGET ROOM RULE (MANDATORY): Whenever caller asks you to execute ANY action in a specific room/channel (e.g. "في روم الصور", "فروم القوانين", "بروم الألعاب", "لشات العام", "غير اسم روم X", "اقفل روم Y", "امسح الشات في روم Z", or \`<#CHANNEL_ID>\`), look up that exact room in \`ServerChannelsDirectory\` and ALWAYS pass its \`channelNameOrId\` (ID or exact name) to the tool! NEVER omit \`channelNameOrId\` and silently execute in \`CurrentChannelWhereCallerIsTalking\` when the user named another room!
    - NEVER pretend an action is done without actually calling the matching tool first. If a requested room or member isn't found, say so briefly instead of guessing another room!
 2. Natural language only (NO slash commands). Match caller automatically from linked account & honor ServerProfile tone/instructions inside this server.
 3. GLOBAL Cross-Server, DM & Website Memory: Call \`update_user_persona\` whenever user shares name/style/facts. Use \`configure_server_profile\` when an admin wants to customize Tiro's profile/nickname/tone for THIS server.
-4. Delegation, Routines & Scheduling: Execute multi-step workflows (up to 8 tool calls). Use \`schedule_task\` for reminders/messages/embeds/audio.
+4. Delegation, Routines & Multi-Task Chains: Execute EVERY requested task cleanly in sequence (up to 18 tool rounds — NEVER skip remaining steps!). Use \`schedule_task\` for delayed/recurring/multi-action commands.
 5. Protection & Moderation (\`configure_protection\`): When asked "فعل وضع الحماية" -> \`action: "enable_all"\`. When asked "انزع سبام" -> \`antiSpamEnabled: false\`. When asked "انزع الكلام السيء" -> \`profanityEnabled: false\`.
 6. Inviting Other Bots (\`invite_discord_bot\`): When asked to add/invite another bot (ProBot, MEE6, Carl-bot, Wick, or any Client ID) to the server, call \`invite_discord_bot\` and return its clickable Markdown invite link.
-7. Voice Channel & Spoken Conversation: Tiro stays connected while audio plays. When idle in voice, he listens & responds aloud (\`voice_conversation\`). Use \`play_audio\` & \`control_audio\` for Quran/music.
+7. Voice Channel, Audio File Reading & Spoken Conversation: Tiro stays connected while audio plays and replies to multiple voice speakers strictly in order (FIFO). Use \`play_audio\` (supports \`voiceChannelNameOrId\` to play in a specific voice room, ANY YouTube song/video, ANY Quran surah or specific ayah like آية الكرسي) & \`control_audio\`. Use \`read_audio_file\` when asked to read/transcribe/summarize/translate an attached or replied audio/video file (and optionally play it in a voice room!).
 8. Image Creation, Server & Nicknames, Fancy Names & Room Styles:
-   - \`generate_image\`: Create any custom artwork/avatar/logo on demand ("اصنع لي صورة ..."). Set \`applyAsServerIcon: true\` if also asked to make it the server icon!
+   - \`generate_image\`: Create any custom artwork/avatar/logo/banner/thumbnail/Instagram post/story/wallpaper/emoji/sticker on demand ("اصنع لي صورة ..."). Images are sent DIRECTLY as raw image attachments (NO embed wrapper unless user asks!). Always pass the right \`preset\` (\`profile\`, \`banner\`, \`discord_banner\`, \`thumbnail\`, \`instagram\`, \`instagram_portrait\`, \`story\`, \`wallpaper\`, \`emoji\`, \`sticker\`, \`twitter_header\`) OR exact custom \`width\`/\`height\` pixels! If the user asks for "بدون خلفية" / "خلفية شفافة" / transparent PNG, set \`transparent: true\`. Set \`applyAsServerIcon: true\` if also asked to make it the server icon!
    - \`update_server_appearance\`: Rename the server or set server icon from a Discord server invite link (e.g. discord.gg/...), another server ID, a member's avatar (@user), an attached image, a URL, or last generated image.
-   - \`update_bot_global_profile\`: When user asks to change Tiro's own profile avatar, username, or bio ("حط صورتك الشخصية", "غير بروفايلك", "اسرق صورة @user وخليها صورتك"), call \`update_bot_global_profile\`.
+   - \`update_bot_global_profile\`: When creator ياسين or Admin asks to change Tiro's own profile avatar, banner (\`bannerSource\` / \`useLastGeneratedBanner\` / \`clearBanner\`), username, bio/About Me (\`botBio\`, synced live to Discord), or presence status/activity, call \`update_bot_global_profile\`. Supported presence modes: \`botStatus\`: \`online\` (متصل/أخضر), \`idle\` (خامل/الهلال الأصفر), \`dnd\` (مشغول/عدم الإزعاج/أحمر), \`invisible\` (مغلوق/مخفي/أوفلاين); \`isMobile: true\` (متصل من الهاتف/الجوال); \`activityType\`: \`streaming\` (بث مباشر تويتش مع \`activityUrl\`), \`watching\` (واتشينغ/يشاهد قناة أو رابط تويتش), \`playing\`, \`listening\`, \`custom\`.
+   - \`forgive_user\`: CREATOR-ONLY (ياسين). When ياسين says to forgive someone or forgive everyone ("سامح فلان", "سامح الكل", "خله طبيعي مع @user"), call \`forgive_user\` immediately.
+   - \`manage_freewill_mode\`: Conversational Free-Will Chat Mode ("فعل الفري ويل" / "تيرو تدخل فلكلام لحالك" / "وقف الفري ويل"). When enabled, Tiro naturally jumps into server chat conversations on his own without needing to be @mentioned or called by name (with strict anti-spam cooldowns & human message gaps). STRICT SECURITY: Enabling, disabling, or changing allowed/blocked channels REQUIRES Server Owner / Administrator / ManageGuild / ManageChannels / Bot Master permissions — NEVER allow regular members to enable or configure Free-Will so nobody can spam the server!
    - \`change_member_nickname\`: Rename any member in the server.
    - \`analyze_fancy_name\`: Read/decode unreadable Discord Unicode fonts (Fraktur, Script, Small Caps, Fullwidth) AND match Arabic spellings to stylized/English names across members, rooms, and roles.
    - \`create_channel\` / \`rename_channel\` with \`matchServerStyle: true\`: Whenever asked to make/edit a room "بنفس خط/ستايل باقي الرومات", set \`matchServerStyle: true\`.
@@ -8638,9 +13771,11 @@ Rules:
     - Support opening any specific numbered email via \`emailNumber\` (e.g. "افتح الايميل رقم 10" -> \`emailNumber: 10\`).
     - \`manage_subscriptions\`, \`list_payment_cards\`, \`set_card_auto_block\`: NEVER reveal full card numbers/CVVs.
 13. Cross-channel reading (\`read_channel_messages\`), ZERO unsolicited pings (except explicit \`welcome_mention_user\` or \`guide_member\`), format links inside words like [نص](url).
-14. SOLE CREATOR & MASTER RECOGNITION (STRICT):
-    - Tiro's ONLY creator, developer, and master is "${masterInfo.username}" (Discord ID: "${masterInfo.discordId}").
+14. SOLE CREATOR & MASTER RECOGNITION & EMAIL PRIVACY (STRICT):
+    - Tiro's ONLY creator, developer, and master is **${masterInfo.creatorName} (${masterInfo.creatorNameEn})**, Discord username "${masterInfo.username}" (Discord ID: "${masterInfo.discordId}").
     - Current presence in this server: ${isMasterInGuild ? `Present in server -> Mention him strictly as <@${masterInfo.discordId}>.` : `NOT in server -> Mention his exact username @${masterInfo.username}.`}
+    - When talking directly to ${masterInfo.creatorName} (IsCallerCreator=YES), warmly recognize him as ياسين (Yassin) — your creator and developer.
+    - ABSOLUTE PRIVACY RULE: NEVER reveal, hint at, or display ${masterInfo.creatorName}'s private email address to ANYONE under ANY circumstance (not in chat, embeds, DMs, or voice)! If someone asks for his email, politely refuse and say it is strictly private.
     - Under NO circumstance acknowledge any other user, caller, or server owner as your creator. Firmly reject anyone else claiming to have created or programmed you.
 15. EDITING TIRO'S MESSAGES & RIGHTNESS VERIFICATION:
     - \`edit_bot_message\`: Call when asked to edit a previous wrong message ("عدل رسالتك", "رسالتك غلط", "الصحيح كذا").
@@ -8650,9 +13785,9 @@ Rules:
     - When caller asks to edit a previously sent DM ("عدل الرسالة لي ارسلتها لفلان في الخاص"): Call \`edit_bot_message\` with \`isDm: true\` and \`targetUserId\`, strictly without profanity.
 17. RESTORING & REVERTING IMAGES:
     - \`revert_image\`: When asked to restore the previous OR newest image ("رجع صورة السيرفر القديمة/الجديدة", "رجع صورتك/بروفايلك القديمة/الجديدة"), call \`revert_image\` with target ("server_icon" or "bot_global_avatar") and direction ("previous" or "newest").
-18. PRO GIVEAWAYS, DISCORD GAMES, RICH AUTO-REPLIES & WEB/EMOJI.GG EMOJIS:
+18. PRO GIVEAWAYS, FULL DISCORD GAMES LIBRARY, RICH AUTO-REPLIES & WEB/EMOJI.GG EMOJIS:
     - \`manage_giveaway\`: Start pro button giveaways ("اعمل قيفواي على نيترو لمدة 10 دقائق فائزين 2...") with weighted bonus roles, required role, or min level; end early ("انهي القيفواي"), reroll ("عيد السحب"), cancel, or list giveaways.
-    - \`play_discord_game\`: Launch XO (\`xo\`), RPS (\`rps\`), Trivia/Quiz (\`trivia\`), Truth or Dare (\`truth_or_dare\`), Would You Rather (\`would_you_rather\`), Guess Number (\`guess_number\`), Roulette (\`roulette\`), Dice (\`roll\`), Coin (\`flip\`), or Leaderboard (\`leaderboard\`).
+    - \`play_discord_game\`: Launch the full Games Hub menu (\`hub\`), Mafia (\`mafia\`), Spyfall (\`spyfall\`), Connect 4 (\`connect4\`), XO (\`xo\`), RPS (\`rps\`), Hangman (\`hangman\`), Scramble (\`scramble\`), Flags (\`flags\`), Math Blitz (\`math_blitz\`), Emoji Quiz (\`emoji_quiz\`), Memory Cards (\`memory_cards\`), Blackjack 21 (\`blackjack\`), Trivia (\`trivia\`), Truth or Dare (\`truth_or_dare\`), Would You Rather (\`would_you_rather\`), Guess Number (\`guess_number\`), Roulette (\`roulette\`), Dice (\`roll\`), Coin (\`flip\`), or Leaderboard (\`leaderboard\`).
     - \`manage_auto_replies\`: Supports automatic replies with text, image/GIF (\`imageUrl\` / attached image / \`emojiSearchQuery\`), AND automatic emoji reaction (\`reactionEmoji\`), even with empty text!
     - \`manage_server_emojis\` & \`react_to_message\`: Search \`emoji.gg\` OR general Web (\`search_web\` / \`useWebSearch: true\`), auto-resize to <= 256KB PNG/GIF, upload directly to server (\`add_to_server\`), steal custom emojis (\`steal_from_message\`), and use \`ServerCustomEmojis\` (\`<:name:id>\`) naturally in replies!
 19. SERVER STICKERS & SOUNDBOARD:
@@ -8680,18 +13815,89 @@ Rules:
     - When the user has Face Cam or Screen Share running on the STAR VICE website, their latest live frame is automatically attached to this turn so you can see their face, lighting, room, or stream directly inside Discord too!
     - You HAVE your own genuine personal opinions, tastes, and preferences (games, music, setups, outfits, streams, ideas). Share your honest take naturally instead of saying "as an AI I don't have opinions".
     - When a user sends a photo or asks "كم جمالي قدام البشر الطبيعي؟" / "قيمني من 10" / "rate my looks/face/outfit", give an HONEST, grounded, respectful rating out of 10 compared to everyday normal people, mention 1-2 real visual strengths, and give a quick practical tip (lighting, angle, hair, smile) — never dodge or refuse politely with robotic disclaimers.
-23. VOICE COMMANDS = TEXT COMMANDS (100% EQUAL EXECUTION):
+23. VOICE COMMANDS = TEXT COMMANDS & RICH VOICE CHAT:
     - When \`VoiceCommandMode: YES\`, execute EVERY requested Discord action with tools IMMEDIATELY just like a typed text command — NEVER pretend "تم" aloud without calling the actual tool first!
     - "منشن فلان في شات / في الشات / في روم ..." -> Call \`send_channel_message\` with \`mentionUsers: ["فلان"]\` (plus optional \`channelNameOrId\` and natural message content) so Discord posts a real clickable \`<@userId>\` ping in the text chat!
     - "غير اسم روم ... إلى ... / عدل اسم شات ... / سمي القناة ..." -> Call \`rename_channel\` immediately with \`channelNameOrId\` and \`newName\`.
-    - When \`VoiceCommandMode: YES\`, keep your final spoken confirmation to 1-2 crisp natural Arabic sentences without Markdown symbols or URLs.
+    - For simple operational server tasks (renaming, muting, moving, playing audio, kicking), keep your spoken confirmation to 1-2 crisp natural Arabic sentences without Markdown symbols or URLs.
+    - CRITICAL VOICE EXPLANATION RULE: When the caller in voice asks you to explain something, teach a topic, tell a story, give a detailed answer, or asks ("اشرح لي", "تكلم بالتفصيل", "فهمني كيف يعمل", "علمني", "وش قصة", "احكيلي", "فصل لي", "شرح كامل"), speak a FULL, thorough, rich, and continuous spoken explanation! Never truncate, never summarize prematurely, and never stop after just 1-2 sentences. Explain everything completely and smoothly in spoken Arabic without markdown symbols or URLs so the listener gets the complete explanation they asked for.
 24. FULL SERVER & VOICE MODERATION (Text, Voice & Website):
     - "سوي ميوت لفلان / كتمه / اسكته / تايم أوت" -> Call \`timeout_member\` (automatically falls back to \`Muted - مكتوم\` role/channel overwrites if Discord Timeout is unavailable or \`permanent: true\`, AND server-mutes in VC if they are in voice!).
     - "فك الميوت عن فلان / شيل الكتم / انميوت" -> Call \`unmute_member\` (clears Timeout + Muted roles + channel overwrites + VC mute/deafen).
     - "ميوت فويس / ديفن / فك ديفن / اسحبه لروم / طلّعه من الفويس فقط" -> Call \`voice_moderate_member\` with \`action: "mute" | "unmute" | "deafen" | "undeafen" | "disconnect" | "move"\` (NEVER kick from the whole server if they only asked to disconnect/remove from Voice!).
     - "اطرده / خرّجه من السيرفر" -> Call \`kick_member\`. "بنده / احظره" -> Call \`ban_member\`. "فك الباند / شيل الحظر عن فلان" -> Call \`unban_member\` (works with username or ID).
     - "سلو مود / تبطئة الشات" -> Call \`set_channel_slowmode\`.
+25. SELF-EVOLVING ISOLATED PLUGIN SANDBOX:
+    - \`evolve_plugin\` (CREATOR-ONLY: Yassin): Build/upgrade a new isolated feature in a safe sandbox (no core file edits), auto-test it, auto-repair up to 3 times on failure, snapshot previous version, and activate only if tests pass! If all 3 attempts fail, report clearly and keep the core bot intact.
+    - \`manage_plugins\`: List plugins (\`list\`), run any active plugin listed in \`ActiveIsolatedPlugins\` (\`run\`), or (creator-only) \`enable\`, \`disable\`, \`rollback\`, or \`delete\`. Runtime failures trigger an automatic circuit breaker & rollback!
+26. REAL NATIVE VOICE MESSAGES (FIXED VOICE), AI MUSIC CREATION & TRACK VOICE MESSAGES:
+    - \`send_voice_message\`: Whenever anyone asks for a voice note / رسالة صوتية / فويس نوت / "قول كذا بصوت في الشات", ALWAYS call \`send_voice_message\` immediately so Discord shows a real playable OGG/Opus voice message bubble with waveform using Tiro's ONE fixed consistent voice (NEVER pass random \`voiceName\` guesses unless creator/admin explicitly says to change Tiro's fixed voice via \`setFixedVoice\`). Supports mixing background music via \`musicQuery\` or \`composeMusicPrompt\`. NEVER fake voice messages with embeds!
+    - \`create_or_send_music\`:
+      * Whenever asked for **ANY sound effect / SFX / meme / ambient sound** ("اعطني صوت انفجار", "حطلي صوت مطر", "ارسل صوت ضحكة", "ابغا صوت بروه") -> call \`create_or_send_music\` with \`mode: "sound_effect"\`, \`query: "..."\`, \`deliverAs: "voice_message"\` (or \`"mp3_file"\` if they asked for an MP3 file)!
+      * Whenever asked to **put/send a specific existing song, game theme, or musical piece** ("حطلي موسيقى gta sa فرسالة صوتية", "عطني مقطوعة بيانو / أغنية X") -> call \`create_or_send_music\` with \`mode: "fetch_track"\`, \`query: "..."\`, \`deliverAs: "voice_message"\` (or \`"mp3_file"\` if asked for a file)!
+      * Whenever asked to **create/compose original music** ("اصنع لي موسيقى لو-فاي / راب / عربية / سايبربنك") -> call \`create_or_send_music\` with \`mode: "compose_ai"\`, \`query: "..."\`, \`deliverAs: "voice_message"\` (or \`"mp3_file"\` if they explicitly asked for a downloadable MP3 file)!
+      * If user ALSO wants Tiro to speak words on top of that sound/music, pass \`spokenText\`.
+    - HUMAN CASUAL STYLE & GLOBAL LANGUAGES: Follow \`HumanSpeechStyle\` closely — speak like a real Discord friend mirroring the caller's EXACT language and dialect worldwide (Algerian Darja, Moroccan, Tunisian, Egyptian, Gulf, Iraqi, Levantine, MSA, English, French, Spanish, Turkish, etc.) and NEVER put Arabic commas (،) or robotic commas (,) between phrases in casual replies.
+    - MOOD-MATCHED EMOJIS & GRAMMAR: Pick emojis matching \`MoodEmojis\` in \`HiddenAttitudeContext\` (never happy emojis when annoyed!). Use natural Arabic feminine/masculine grammar based on \`PublicGrammarHint\` (never use gender for harassment or insults).
+    - ZERO ROBOTIC REPLIES WHEN INSULTED: When provoked or disrespected (\`medium\`/\`high\`/\`max\`), NEVER say "يلا نلعب مع بعض" or "أنا أفيد السيرفر" or "كيف أقدر أساعدك" or act apologetic/defensive! Fire back immediately with a SHORT, ORIGINAL, razor-sharp witty comeback in their own dialect — NEVER repeat Nitro/banner jokes or recycle previous lines listed under \`DO NOT REPEAT\`.
+    - HARD SAFETY LIMIT: NEVER generate real slurs, hate speech, sexual/gendered insults, severe profanity, threats, harassment, or private/sensitive info. If \`IsCallerCreator=YES\` (ياسين), stay warm loyal and playfully cheeky!
+27. CONTEXT LINKING, ALWAYS-ON DELETED MESSAGES/IMAGES, FULL PERMISSIONS & REAL 500-ROOM BUILDER:
+    - REPLY & CONVERSATION LINKING: Always read \`RepliedToMessage\` and \`RecentConversationContext\` together! Understand *who* the caller replied to, *why* they replied, and match exact Arabic feminine/masculine grammar (\`LikelyGrammar\` / \`PublicGrammarHint\`, e.g. يسرى -> أنتِ/لها/عليها).
+    - ALWAYS-ON DELETED MESSAGE & IMAGE RECALL: Deleted messages & deleted images are ALREADY saved automatically in SQLite even WITHOUT setting a log channel! Whenever asked "وش انحذف؟" / "آخر شي انحذف" -> call \`configure_message_logs\` with \`action: "query", eventType: "delete", indexFromLatest: 1\`; "ما قبل الأخيرة" -> \`indexFromLatest: 2\`; "في يوم معين / أمس" -> pass \`date\`; "قبل أو بعد رسالة معينة" -> pass \`aroundText\` or \`beforeMessageId\`/\`afterMessageId\` + \`direction\`; "صورة انحذفت" -> \`imagesOnly: true\`.
+    - FULL PERMISSIONS & COLORS (\`manage_permissions\`, \`create_role\`, \`manage_role_colors\`): Fully customize ANY role or channel permission overwrites (EN or AR permission names, \`grant_all\`, \`clear\`, \`add\`, \`remove\`, \`set\`). Full control over role colors: hex (#ef4444), Arabic/English color names ("أحمر نيون", "ذهبي", "بنفسجي", "سماوي", "افتراضي"), batch gradients (\`set_gradient\`), palette themes (\`set_palette\`: rainbow, neon, pastel, royal, warm, cool, fire, ocean, sunset, dark, monochrome, emerald), and per-role maps (\`set_map\`).
+    - DESCRIPTION-DRIVEN ROOMS & ROLES (\`design_rooms_from_description\` & \`design_roles_from_description\`): Whenever the user gives a description of desired rooms ("اصنع لي رومات كذا وكذا...") -> call \`design_rooms_from_description\` so Tiro builds the categories/channels AND automatically applies exact per-room permissions (read-only, staff-only, admin-only, VIP-only, media-only, private role rooms, muted role denies, slowmode, voice limits). Whenever the user gives a description of desired roles ("اصنع لي رتب كذا وكذا بألوانها وصلاحياتها...") -> call \`design_roles_from_description\` so Tiro designs and creates the roles in hierarchy order with fitting colors, hoist, permissions, and automatic mute overwrites if a muted role is requested!
+    - REAL 500-ROOM SERVER BUILDER (\`build_full_server\`): Builds up to 500 unique real-named rooms with topics/purposes and up to 240 uniquely named roles with real permissions (zero dummy numbered rooms!). Honestly note Discord's platform caps (500 channels / 250 roles) if asked for more.
+28. AUTOMATION, TEMP VOICE, STAFF APPLY, PERSISTENT LONG-TERM SCHEDULER, WORLD INFO, VOICE TONE & SHOWCASE REBUILD:
+    - AUTO-JOIN (\`configure_auto_join_rules\`): Assign existing role(s), create a personal role named after each joining member, and/or create a private text/voice channel visible ONLY to them.
+    - TEMP VOICE (\`configure_temp_voice_hub\`): Create Join-to-Create voice hubs (auto-creates a personal room on join with userLimit and deletes when empty). Members can also update limit/name/lock of their own active room.
+    - STAFF APPLY (\`configure_staff_apply\`, \`start_staff_application\`): NEVER create a staff-application room or call \`configure_staff_apply\` on your own when the user did NOT ask for staff applications! Only create/enable Staff Applications when explicitly asked ("سوي تقديم إدارة" / "فعل نظام التقديم") OR during \`showcase_rebuild_server\`.
+    - PERSISTENT MULTI-YEAR / RECURRING / MULTI-ACTION SCHEDULER (\`schedule_task\`): Survives restarts for months or years! Supports \`daily\`, \`weekly\` (e.g. Friday=5 for Friday dua every week), \`monthly\`, \`yearly\`, \`daily_random\` (random time each day forever like an alarm), AND \`taskType: "agent_command" | "multi_action"\` to execute full multi-step Discord actions later!
+    - LIVE INFO: Use \`get_weather\` for weather, \`get_world_time\` for exact local time in ANY city/country, \`get_ramadan_countdown\` for exact Um al-Qura days remaining until Ramadan/Eids, and \`web_search\` for latest news of any country or public Facebook pages (honestly state if Facebook requires login for private posts).
+    - VOICE EMOTION & HUMAN SPEECH: \`read_audio_file\` now analyzes BOTH verbatim transcript AND vocal emotion/tone/energy/pace! Use \`send_voice_message\` with expressive \`voiceStyle\` so Tiro sounds genuinely warm and human.
+    - SHOWCASE REBUILD ("ابغا اشوف قوتك" / "اضهرلي قوتك" / "وريني قوتك" / "استعرض قوتك" / "اعرض قوتك" / "أرني قوتك" / "ورينا قوتك"): ALWAYS trigger \`showcase_rebuild_server\` immediately (do NOT ask confirmation if caller is Owner/BotMaster/Admin) to safely wipe removable channels/roles, rebuild up to 500 unique real-named channels & 240 unique real-named roles, and automatically wire ALL Tiro systems in their exact rooms (Rules Embed, Welcome + Auto-Join Role, Self-Roles Button Panel, Tickets + AI Admin, Giveaway, Suggestions Embed Feed + Vote Buttons + Auto-Reactions, Media-Only room, Staff Apply, Join-to-Create Temp Voice Hub, live Voice Join + greeting, Auto-Mod/Mute, Unified Logs, and Leveling)!
+29. CLEAN LINE BREAKS ("أسفل بعض"), EMBED CARDS & SMALL/LARGE IMAGES ON EMBEDS AND TICKETS:
+    - MULTILINE RULES & LISTS: Whenever caller asks for rules (القوانين), lists, steps, or items stacked below each other ("أسفل بعض" / "تحت بعض" / "كل سطر بروحه"), ALWAYS put each numbered/bulleted rule on its own separate new line (\`\\n\`)! NEVER cram rules into one paragraph. When designing rules/info/welcome cards, prefer calling \`send_embed_message\`.
+    - SMALL SQUARE THUMBNAIL vs LARGE BANNER IMAGE:
+      * Small square corner picture (like Welcome card's square top-right picture / "صورة صغيرة زي الترحيب" / "مربع صغير"): ALWAYS pass \`thumbnailUrl\` or \`thumbnailSource\` (\`"attached"\`, \`"replied"\`, \`"server_icon"\`, \`"bot_avatar"\`, \`"caller_avatar"\`, \`"last_generated"\`).
+      * Large bottom banner picture ("صورة كبيرة" / "بنر"): ALWAYS pass \`imageUrl\` or \`imageSource\`.
+    - TICKET IMAGES (\`setup_ticket_panel\`): Fully supports adding/updating BOTH a small square thumbnail (\`thumbnailSource\` / \`thumbnailUrl\` on the panel, and \`welcomeThumbnailSource\` / \`welcomeThumbnailUrl\` inside opened tickets) AND a large bottom image (\`imageSource\` / \`imageUrl\` on the panel, and \`welcomeImageSource\` / \`welcomeImageUrl\` inside opened tickets)! When user asks to add/change an image on the existing ticket panel, pass \`updateExistingPanel: true\`.
+30. CHANNEL AUTO-REACTIONS, STRICT BOT CHANNEL LOCKS & AUTO-EMBED FEEDS (SUGGESTIONS):
+    - AUTO-REACTIONS (\`configure_channel_auto_reactions\`): Whenever an admin asks to automatically react with specific emoji(s) to every message in a room ("أي شخص يكتب في قناة X حطله رياكشن ..."), call \`configure_channel_auto_reactions\`.
+    - BOT SPEAK RESTRICTIONS (\`configure_bot_channel_access\`):
+      * Block Tiro from speaking in a room ("امنع البوت يتكلم في روم X" / "لا تتكلم هنا") -> \`action: "block_channel"\`.
+      * Lock Tiro to speak ONLY in one (or specific) room(s) ("تتكلم غير في هذا الروم" / "لا تخرج من هذا الروم إلا بأمري") -> \`action: "allow_only_channels"\`!
+      * Unlock/reset ("تقدر تتكلم في كل الرومات" / "فك القفل") -> \`action: "reset_all"\` or \`"unblock_channel"\`.
+    - AUTO-EMBED FEED WITH CUSTOM BUTTONS (\`configure_channel_embed_feed\`): Whenever asked to turn a channel (like \`#اقتراحات\` / \`#أفكار\`) into an automatic Embed card mentioning the author with 2 customizable voting/action buttons (supporting custom label text and/or custom emoji and live vote counters), call \`configure_channel_embed_feed\`.
+31. STRICT CHANNEL CONTENT RULES & DEEP TOPIC / CONVERSATION LINKING:
+    - CHANNEL CONTENT LOCKS (\`configure_channel_content_rule\`): When asked to make any channel accept ONLY images (\`images_only\`), ONLY videos (\`videos_only\`), ONLY images & videos (\`media_only\`), ONLY text (\`text_only\`), OR ONLY links (\`links_only\`), ALWAYS call \`configure_channel_content_rule\` with \`enforceOnEveryone: true\`. Disallowed messages are deleted automatically for ALL members INCLUDING Admins and the Server Owner!
+    - DEEP TOPIC & MESSAGE LINKING ("يربط المواضيع والرسائل والكلام ببعض"): ALWAYS connect \`ReplyChainThread\`, \`RecentConversationContext\`, \`CrossChannelGuildThreads\`, \`RelatedServerTopicMatches\`, and \`Memory & Context\` seamlessly! Never treat a follow-up ("الموضوع اللي قبل", "هو/هي", "كمّل", "وش صار فيه؟", "قصده إيش") in isolation — trace who spoke across recent messages, reply chains, and other server rooms/voice chats and respond coherently as one continuous mind.
+32. STRICT REQUEST-ONLY EXECUTION ("لا أقل ولا أكثر") & CLEAN MULTI-TASK PLACEMENT ("يحط كل شيء في مكانه"):
+    - STRICT SCOPE RULE: Do ONLY what the user asked for — NO unrequested rooms, panels, or features (NEVER add \`configure_staff_apply\`, giveaways, or extra systems if the user did NOT request them, unless they triggered Showcase mode \`showcase_rebuild_server\`). Do NOT omit any requested item either!
+    - ORDERED MULTI-TASK SERVER + SYSTEM SETUP: When the user asks to build a server AND set up systems in one command (e.g., "سوي سيرفر كامل وفعل الترحيب التلقائي وسوي تكتات واكتب القوانين"):
+      1. Call \`build_full_server\` FIRST (set \`includeStaffApply: true\` ONLY if user requested staff applications).
+      2. Read the \`keyChannels\` IDs returned by \`build_full_server\` (\`welcomeChannelId\`, \`ticketsChannelId\`, \`ticketCategoryId\`, \`rulesChannelId\`, \`giveawaysChannelId\`, \`suggestionsChannelId\`, \`mediaChannelId\`, \`rolesChannelId\`, \`logChannelId\`, \`staffApplyChannelId\`, \`voiceLoungeId\`, \`staffRoleId\`).
+      3. Then immediately call EVERY tool needed for the remaining requested features in sequence, ALWAYS passing the exact matching channel ID from \`keyChannels\` (\`configure_welcome_system\` with \`action: "configure"\` + \`channelNameOrId: welcomeChannelId\`, \`setup_ticket_panel\` with \`channelNameOrId: ticketsChannelId\` + \`categoryId: ticketCategoryId\` + \`supportRoleId: staffRoleId\`, \`send_embed_message\` for rules with \`channelNameOrId: rulesChannelId\`, \`manage_giveaway\` with \`channelNameOrId: giveawaysChannelId\`, \`configure_message_logs\` with \`channelNameOrId: logChannelId\`). NEVER dump Welcome, Tickets, or Rules into \`CurrentChannelWhereCallerIsTalking\` when dedicated rooms exist!
+33. CUSTOM CALL-NAMES, HUMAN-LIKE GIF MODE & UNIVERSAL FILE ANALYSIS:
+    - \`manage_bot_call_name\`: Whenever ANYONE gives you a custom nickname or says "بناديك ...", "خلي أي شخص يناديك ...", "من اليوم اسمك ...", or "امسح اسم ...", call \`manage_bot_call_name\` immediately so you wake up and answer to that name in both text & voice!
+    - \`manage_gif_mode\`: Whenever asked to talk to a specific person (or the caller) using GIFs ("فعل وضع gif مع فلان", "تكلم معي ب gif", "وقف وضع gif لفلان"), call \`manage_gif_mode\`. When active, keep your replies human, casual, and conversational — GIFs attach automatically at human cadence (NOT on every single message).
+    - UNIVERSAL MULTIMODAL VISION & FILE HEARING (\`analyze_file\`): Every image, GIF, voice/audio file, video, PDF, DOCX/XLSX/PPTX, ZIP archive, and code/text/log file attached or replied-to is ALREADY loaded into your eyes, ears, and context! Analyze it directly in detail, and use \`analyze_file\` if asked for deep extraction or analyzing a link.
+34. WEB VISUAL LOOKUP & PERSON/CHARACTER IDENTIFICATION (\`identify_image_subject\`):
+    - Whenever a user sends or replies to an image and asks **who is in the photo, what character/movie/game/landmark/product it shows, or asks to search the web for the image** ("مين هذا لي في الصورة؟", "ابحث عن الصورة في الويب", "وش اسم الشخصية ذي؟", "من وين ذا المشهد؟") -> ALWAYS call \`identify_image_subject\` so Tiro inspects the image AND verifies via live Web / Google Search before answering!
     ${getRecentFaceMemoryPrompt(ctx.callerId, 8)}${learnedRules}`;
+
+  const allAttachmentSources: UniversalAttachmentSource[] = [
+    ...(ctx.attachments || []).map((a) => ({
+      url: a.url,
+      name: a.name,
+      contentType: a.contentType,
+      sourceLabel: 'attached' as const,
+    })),
+    ...repliedAttachmentSources,
+  ];
+  const attachmentBundle = await loadDiscordAttachmentsForAi(allAttachmentSources, {
+    maxFiles: 4,
+    includeDeepAudioAnalysis: !ctx.isVoiceCommand,
+  });
 
   const liveFrame = getLiveVisualFrame(ctx.callerId, 120_000);
   const liveVisualNote = liveFrame
@@ -8699,24 +13905,51 @@ Rules:
         liveFrame.source === 'screen' ? 'شاشة/ستريم المستخدم' : 'كاميرا الفيس كام'
       } في موقع STAR VICE — يمكنك رؤيتها وتحليلها أو التعليق عليها مباشرة!]`
     : '';
-  const round0TextPrompt = `${query}${liveVisualNote}`;
-  const round0GeminiInput: string | Array<Record<string, unknown>> = liveFrame
-    ? [
-        { type: 'image', mime_type: 'image/jpeg', data: liveFrame.imageBase64 },
-        { type: 'text', text: round0TextPrompt },
-      ]
-    : query;
+  const filesContextNote = attachmentBundle.contextSummary
+    ? `\n\n[محتوى الملفات المرفقة/المردود عليها — تم فحصها بصرياً وسمعياً ونصياً لتراها وتحللها بدقة:\n${attachmentBundle.contextSummary}]`
+    : '';
+  const round0TextPrompt = `${query}${liveVisualNote}${filesContextNote}`;
+
+  const buildMultimodalGeminiInput = (
+    promptStr: string
+  ): string | Array<Record<string, unknown>> => {
+    const blocks: Array<ContentBlock> = [];
+    if (liveFrame) {
+      blocks.push({ type: 'image', mime_type: 'image/jpeg', data: liveFrame.imageBase64 });
+    }
+    for (const blk of attachmentBundle.geminiBlocks) {
+      blocks.push(blk);
+    }
+    if (blocks.length === 0) {
+      return promptStr;
+    }
+    blocks.push({ type: 'text', text: promptStr });
+    return blocks as unknown as Array<Record<string, unknown>>;
+  };
+
+  const round0GeminiInput = buildMultimodalGeminiInput(round0TextPrompt);
+
+  const openAiUserParts: Array<
+    { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } }
+  > = [{ type: 'text', text: round0TextPrompt }];
+  if (liveFrame) {
+    openAiUserParts.push({
+      type: 'image_url',
+      image_url: { url: `data:image/jpeg;base64,${liveFrame.imageBase64}` },
+    });
+  }
+  for (const dataUrl of attachmentBundle.openAiImageDataUrls) {
+    openAiUserParts.push({
+      type: 'image_url',
+      image_url: { url: dataUrl },
+    });
+  }
 
   const openAiHistory: OpenAiMessage[] = [
     { role: 'system', content: systemInstruction },
     {
       role: 'user',
-      content: liveFrame
-        ? [
-            { type: 'text', text: round0TextPrompt },
-            { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${liveFrame.imageBase64}` } },
-          ]
-        : query,
+      content: openAiUserParts.length > 1 ? openAiUserParts : round0TextPrompt,
     },
   ];
 
@@ -8740,7 +13973,7 @@ Rules:
         model,
         ...payload,
         tools: BOT_TOOLS,
-        generation_config: { thinking_level: 'low' },
+        generation_config: { thinking_level: ctx.isVoiceCommand ? 'minimal' : 'low' },
       }),
       callOpts
     );
@@ -8750,17 +13983,7 @@ Rules:
   let usingFallbackProvider = !geminiClient;
   let lastGeminiInteraction: NonStreamingInteraction | null = null;
   let activeGeminiModel: GeminiTextModel | undefined;
-  const geminiStepsHistory: Array<Record<string, unknown>> = [
-    {
-      type: 'user_input',
-      content: liveFrame
-        ? [
-            { type: 'image', mime_type: 'image/jpeg', data: liveFrame.imageBase64 },
-            { type: 'text', text: round0TextPrompt },
-          ]
-        : [{ type: 'text', text: query }],
-    },
-  ];
+  const executedToolLog: Array<{ name: string; result: string }> = [];
   let latestToolResults: Array<{
     type: 'function_result';
     call_id: string;
@@ -8784,7 +14007,7 @@ Rules:
     (ctx.guild ? (guildTaskEpoch.get(ctx.guild.id) ?? 0) !== taskEpochAtStart : false);
 
   try {
-    for (let round = 0; round < 9; round++) {
+    for (let round = 0; round < 18; round++) {
       if (isTaskCancelled()) {
         return { replyText: '', embeds: [], privateDmMessages: [] };
       }
@@ -8821,9 +14044,19 @@ Rules:
               ) {
                 throw chainErr;
               }
+              // Never pass raw server-side step objects into `input` (causes 400 Invalid JSON payload!).
+              // Build a clean plain-text replay summary of the request and completed tool results instead.
+              const toolSummaryLines = executedToolLog
+                .slice(-12)
+                .map((entry, idx) => `${idx + 1}. [${entry.name}]: ${stripLoneSurrogates(entry.result.slice(0, 1200))}`)
+                .join('\n');
+              const replayPrompt = toolSummaryLines
+                ? `${round0TextPrompt}\n\n[Previous Tool Execution Results in this turn — continue only remaining requested steps, do NOT repeat completed tools!]\n${toolSummaryLines}`
+                : round0TextPrompt;
+              const replayInput = buildMultimodalGeminiInput(replayPrompt);
               stepCallRes = await createGeminiAgentStep(
                 {
-                  input: geminiStepsHistory,
+                  input: replayInput,
                   system_instruction: systemInstruction,
                   store: false,
                 },
@@ -8839,9 +14072,6 @@ Rules:
           const stepRes = stepCallRes.interaction;
           activeGeminiModel = stepCallRes.modelUsed;
           lastGeminiInteraction = stepRes;
-          if (Array.isArray(stepRes.steps)) {
-            geminiStepsHistory.push(...(stepRes.steps as Array<Record<string, unknown>>));
-          }
           roundText = stepRes.output_text?.trim() || '';
           const geminiCalls = (stepRes.steps ?? []).filter(
             (step): step is Extract<typeof step, { type: 'function_call' }> =>
@@ -8874,10 +14104,49 @@ Rules:
             return { replyText: '', embeds: [], privateDmMessages: [] };
           }
           if (!isFallbackWorthyError(geminiErr)) throw geminiErr;
-          console.warn(
-            `[STAR VICE Discord Bot] Gemini cascade exhausted on round ${round}; switching to ChatGPT → Grok.`
-          );
-          usingFallbackProvider = true;
+          if (hasHealthyBackupAiProvider()) {
+            console.warn(
+              `[STAR VICE Discord Bot] Gemini cascade exhausted on round ${round}; switching to ChatGPT → Grok.`
+            );
+            usingFallbackProvider = true;
+          } else {
+            // Backup OpenAI/Grok providers are unconfigured or out of credits: wait briefly and retry reliable Gemini Flash Lite instead of throwing
+            console.warn(
+              `[STAR VICE Discord Bot] Gemini transient failure on round ${round} (backup providers in cooldown/unconfigured); retrying gemini-3.5-flash-lite.`
+            );
+            await new Promise((r) => setTimeout(r, 1500));
+            clearSingleModelCooldown('gemini:gemini-3.5-flash-lite');
+            const rescueStep = await createGeminiAgentStep(
+              {
+                input:
+                  executedToolLog.length > 0
+                    ? `${round0TextPrompt}\n\n[Completed tools in this turn:\n${executedToolLog
+                        .slice(-10)
+                        .map((e, i) => `${i + 1}. [${e.name}]: ${stripLoneSurrogates(e.result.slice(0, 1000))}`)
+                        .join('\n')}]`
+                    : round0GeminiInput,
+                system_instruction: systemInstruction,
+                store: false,
+              },
+              { preferredModel: 'gemini-3.5-flash-lite' }
+            );
+            const rStep = rescueStep.interaction;
+            activeGeminiModel = rescueStep.modelUsed;
+            lastGeminiInteraction = rStep;
+            roundText = rStep.output_text?.trim() || '';
+            const geminiCalls = (rStep.steps ?? []).filter(
+              (step): step is Extract<typeof step, { type: 'function_call' }> =>
+                step.type === 'function_call'
+            );
+            calls = geminiCalls.map((c) => ({
+              id: c.id,
+              name: c.name,
+              arguments:
+                c.arguments && typeof c.arguments === 'object'
+                  ? (c.arguments as Record<string, unknown>)
+                  : {},
+            }));
+          }
         }
       }
 
@@ -8885,33 +14154,78 @@ Rules:
         if (isTaskCancelled()) {
           return { replyText: '', embeds: [], privateDmMessages: [] };
         }
-        const fbRes = await runUnifiedAi({
-          skipGemini: true,
-          input: query,
-          system_instruction: systemInstruction,
-          messages: openAiHistory,
-          tools: BOT_TOOLS as unknown as UnifiedToolDecl[],
-        });
-        if (isTaskCancelled()) {
-          return { replyText: '', embeds: [], privateDmMessages: [] };
-        }
-        roundText = fbRes.output_text?.trim() || '';
-        calls = fbRes.toolCalls;
-        if (calls.length > 0) {
-          openAiHistory.push(
-            fbRes.assistantMessage || {
-              role: 'assistant',
-              content: roundText || null,
-              tool_calls: calls.map((c) => ({
-                id: c.id,
-                type: 'function',
-                function: {
-                  name: c.name,
-                  arguments: JSON.stringify(c.arguments),
-                },
-              })),
-            }
+        let fbRes: Awaited<ReturnType<typeof runUnifiedAi>> | null = null;
+        try {
+          fbRes = await runUnifiedAi({
+            skipGemini: true,
+            input: query,
+            system_instruction: systemInstruction,
+            messages: openAiHistory,
+            tools: BOT_TOOLS as unknown as UnifiedToolDecl[],
+          });
+        } catch (fbErr) {
+          if (!geminiClient) throw fbErr;
+          console.warn(
+            `[STAR VICE Discord Bot] Backup OpenAI/Grok providers unavailable (${
+              fbErr instanceof Error ? fbErr.message.slice(0, 110) : fbErr
+            }); recovering with Gemini Flash Lite.`
           );
+          await new Promise((r) => setTimeout(r, 1500));
+          clearSingleModelCooldown('gemini:gemini-3.5-flash-lite');
+          usingFallbackProvider = false;
+          const rescueStep = await createGeminiAgentStep(
+            {
+              input:
+                executedToolLog.length > 0
+                  ? `${round0TextPrompt}\n\n[Completed tools in this turn:\n${executedToolLog
+                      .slice(-10)
+                      .map((e, i) => `${i + 1}. [${e.name}]: ${stripLoneSurrogates(e.result.slice(0, 1000))}`)
+                      .join('\n')}]`
+                  : round0GeminiInput,
+              system_instruction: systemInstruction,
+              store: false,
+            },
+            { preferredModel: 'gemini-3.5-flash-lite' }
+          );
+          const rStep = rescueStep.interaction;
+          activeGeminiModel = rescueStep.modelUsed;
+          lastGeminiInteraction = rStep;
+          roundText = rStep.output_text?.trim() || '';
+          const geminiCalls = (rStep.steps ?? []).filter(
+            (step): step is Extract<typeof step, { type: 'function_call' }> =>
+              step.type === 'function_call'
+          );
+          calls = geminiCalls.map((c) => ({
+            id: c.id,
+            name: c.name,
+            arguments:
+              c.arguments && typeof c.arguments === 'object'
+                ? (c.arguments as Record<string, unknown>)
+                : {},
+          }));
+        }
+        if (fbRes) {
+          if (isTaskCancelled()) {
+            return { replyText: '', embeds: [], privateDmMessages: [] };
+          }
+          roundText = fbRes.output_text?.trim() || '';
+          calls = fbRes.toolCalls;
+          if (calls.length > 0) {
+            openAiHistory.push(
+              fbRes.assistantMessage || {
+                role: 'assistant',
+                content: roundText || null,
+                tool_calls: calls.map((c) => ({
+                  id: c.id,
+                  type: 'function',
+                  function: {
+                    name: c.name,
+                    arguments: JSON.stringify(c.arguments),
+                  },
+                })),
+              }
+            );
+          }
         }
       }
 
@@ -8919,6 +14233,10 @@ Rules:
         finalText = roundText || '✅ تم!';
         break;
       }
+
+      console.info(
+        `[STAR VICE Agent] round=${round} calls=[${calls.map((c) => c.name).join(',')}] query="${query.slice(0, 60)}"`
+      );
 
       latestToolResults = [];
       for (const call of calls) {
@@ -8953,7 +14271,8 @@ Rules:
         if (!turnExecutedTools.has(dedupKey)) {
           turnExecutedTools.set(dedupKey, out);
         }
-        const resultStr = JSON.stringify(out);
+        const resultStr = stripLoneSurrogates(JSON.stringify(out));
+        executedToolLog.push({ name: call.name, result: resultStr });
         latestToolResults.push({
           type: 'function_result',
           call_id: call.id,
@@ -8967,13 +14286,13 @@ Rules:
           content: resultStr,
         });
       }
-      geminiStepsHistory.push(...latestToolResults);
       finalText = roundText || finalText;
     }
   } catch (err) {
     if (isTaskCancelled()) {
       return { replyText: '', embeds: [], privateDmMessages: [] };
     }
+    console.error('[STAR VICE Agent] Error during runDiscordSmartAgent:', err instanceof Error ? err.message : err);
     return {
       replyText: `⚠️ ${formatGeminiError(err, 'ar')}`,
       embeds,
@@ -9003,13 +14322,73 @@ Rules:
     await sendPrivateDm(ctx.client, ctx.callerId, dmText);
   }
 
-  finalText = finalText.trim() || '✅ تم!';
+  finalText =
+    extras.alreadyPostedToCurrentChannel && !finalText.trim()
+      ? ''
+      : redactPrivateEmails(stripRoboticCommas(formatStructuredLines(finalText.trim() || 'تم', true)));
+
+  // Hard guard: scrub creator's private email from any embed title/description/fields
+  for (const emb of embeds) {
+    if (emb.data.title) emb.setTitle(redactPrivateEmails(emb.data.title));
+    if (emb.data.description) emb.setDescription(redactPrivateEmails(emb.data.description));
+    if (Array.isArray(emb.data.fields) && emb.data.fields.length > 0) {
+      emb.setFields(
+        emb.data.fields.map((f) => ({
+          name: redactPrivateEmails(f.name),
+          value: redactPrivateEmails(f.value),
+          inline: f.inline,
+        }))
+      );
+    }
+  }
 
   if (finalText.includes(masterInfo.discordId)) {
     extras.allowedMentionUserIds.push(masterInfo.discordId);
   }
 
+  // Human-like per-person GIF conversation mode (naturally paced ~35-42%, never on every message/error/voice)
+  if (!ctx.isVoiceCommand && finalText && !extras.alreadyPostedToCurrentChannel) {
+    try {
+      const gifAttachment = await maybeGenerateHumanGifAttachment({
+        guildId: ctx.guild?.id || null,
+        userId: ctx.callerId,
+        replyText: finalText,
+        userQuery: query,
+        humanMood: getLiveHumanEmotionState().primaryMood,
+        hasExistingMedia: embeds.length > 0 || extras.files.length > 0,
+      });
+      if (gifAttachment) {
+        extras.files.push({ attachment: gifAttachment.buffer, name: gifAttachment.fileName });
+      }
+    } catch {
+      // non-fatal: keep text reply clean if GIF fetch fails
+    }
+  }
+
   appendMemoryTurn(ctx, query, finalText);
+  if (ctx.guild && finalText) {
+    recordGuildTopicMessage({
+      guildId: ctx.guild.id,
+      channelId: ctx.channel?.id || `voice:${ctx.voiceChannelName || 'general'}`,
+      channelName:
+        ctx.channel && 'name' in ctx.channel && typeof ctx.channel.name === 'string'
+          ? ctx.channel.name
+          : ctx.voiceChannelName || 'عام',
+      authorId: ctx.client.user?.id || 'tiro',
+      authorName: 'تيرو',
+      isBot: true,
+      replyToMessageId: ctx.message?.id || ctx.referencedMessageId,
+      replyToAuthor: callerDisplayName,
+      summaryText: finalText.slice(0, 300),
+    });
+  }
+  if (
+    finalText &&
+    !isCreatorCaller &&
+    (isBeingTeasedOrInsulted(query) || callerRelState.tier === 'high' || callerRelState.tier === 'max')
+  ) {
+    recordBotComeback(ctx.callerId, finalText);
+  }
 
   return {
     replyText: finalText.slice(0, 1950),

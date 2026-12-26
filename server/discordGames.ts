@@ -9,14 +9,45 @@ import {
 } from 'discord.js';
 import { runUnifiedAi } from './aiCascade.ts';
 import { db } from './db.ts';
+import {
+  buildGamesHubPayload,
+  handleExtraGameButtonInteraction,
+  startBlackjackGame,
+  startConnect4Game,
+  startHangmanGame,
+  startMafiaGame,
+  startQuizChoiceGame,
+  startSpyfallGame,
+} from './discordGamesExtra.ts';
+
+export {
+  buildGamesHubPayload,
+  startBlackjackGame,
+  startConnect4Game,
+  startHangmanGame,
+  startMafiaGame,
+  startQuizChoiceGame,
+  startSpyfallGame,
+};
 
 export type DiscordGameType =
+  | 'hub'
   | 'xo'
   | 'rps'
   | 'trivia'
   | 'truth_or_dare'
   | 'would_you_rather'
-  | 'guess_number';
+  | 'guess_number'
+  | 'mafia'
+  | 'spyfall'
+  | 'connect4'
+  | 'hangman'
+  | 'scramble'
+  | 'flags'
+  | 'math_blitz'
+  | 'emoji_quiz'
+  | 'memory_cards'
+  | 'blackjack';
 
 export interface GameSessionRow {
   id: number;
@@ -1070,6 +1101,63 @@ export async function playQuickCasualGame(input: {
 export async function handleGameButtonInteraction(
   interaction: ButtonInteraction
 ): Promise<boolean> {
+  if (interaction.customId.startsWith('tiro_game_hub:')) {
+    if (!interaction.guild || !interaction.channel) {
+      await interaction.reply({ content: '⚠️ هذه الألعاب متاحة داخل السيرفر فقط.', ephemeral: true });
+      return true;
+    }
+    const gameKey = interaction.customId.slice('tiro_game_hub:'.length);
+    const guildId = interaction.guild.id;
+    const channelId = interaction.channel.id;
+    const hostUserId = interaction.user.id;
+    try {
+      let payload:
+        | { embed: EmbedBuilder; components: ActionRowBuilder<ButtonBuilder>[] }
+        | null = null;
+      if (gameKey === 'mafia') payload = startMafiaGame({ guildId, channelId, hostUserId });
+      else if (gameKey === 'spyfall') payload = startSpyfallGame({ guildId, channelId, hostUserId });
+      else if (gameKey === 'connect4') payload = startConnect4Game({ guildId, channelId, hostUserId });
+      else if (gameKey === 'xo') payload = startXoGame({ guildId, channelId, hostUserId });
+      else if (gameKey === 'rps') payload = startRpsGame({ guildId, channelId, hostUserId });
+      else if (gameKey === 'hangman') payload = startHangmanGame({ guildId, channelId, hostUserId });
+      else if (
+        gameKey === 'scramble' ||
+        gameKey === 'flags' ||
+        gameKey === 'math_blitz' ||
+        gameKey === 'emoji_quiz' ||
+        gameKey === 'memory_cards'
+      ) {
+        payload = startQuizChoiceGame(gameKey, { guildId, channelId, hostUserId });
+      } else if (gameKey === 'blackjack') payload = startBlackjackGame({ guildId, channelId, hostUserId });
+      else if (gameKey === 'trivia') {
+        await interaction.deferReply();
+        const t = await startTriviaGame({ guildId, channelId, hostUserId });
+        await interaction.editReply({ embeds: [t.embed], components: t.components });
+        return true;
+      } else if (gameKey === 'truth_or_dare') {
+        payload = startTruthOrDareGame({ guildId, channelId, hostUserId, targetUserId: hostUserId });
+      } else if (gameKey === 'would_you_rather') {
+        payload = startWouldYouRatherGame({ guildId, channelId, hostUserId });
+      } else if (gameKey === 'guess_number') {
+        payload = startGuessNumberGame({ guildId, channelId, hostUserId });
+      }
+      if (!payload) {
+        await interaction.reply({ content: '⚠️ هذه اللعبة غير متوفرة حالياً.', ephemeral: true });
+        return true;
+      }
+      await interaction.reply({ embeds: [payload.embed], components: payload.components });
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'تعذر تشغيل اللعبة.';
+      if (interaction.deferred || interaction.replied) {
+        await interaction.editReply({ content: `⚠️ ${msg}` }).catch(() => {});
+      } else {
+        await interaction.reply({ content: `⚠️ ${msg}`, ephemeral: true }).catch(() => {});
+      }
+      return true;
+    }
+  }
+
   if (!interaction.customId.startsWith('tiro_game:')) return false;
   const parts = interaction.customId.split(':');
   const code = parts[1];
@@ -1386,6 +1474,22 @@ export async function handleGameButtonInteraction(
       await interaction.update({ embeds: [rendered.embed], components: rendered.components }).catch(() => {});
       return true;
     }
+  }
+
+  // Delegate all extra games (Mafia, Spyfall, Connect4, Hangman, Scramble, Flags, Math Blitz, Emoji Quiz, Memory Cards, Blackjack)
+  if (
+    row.game_type === 'mafia' ||
+    row.game_type === 'spyfall' ||
+    row.game_type === 'connect4' ||
+    row.game_type === 'hangman' ||
+    row.game_type === 'scramble' ||
+    row.game_type === 'flags' ||
+    row.game_type === 'math_blitz' ||
+    row.game_type === 'emoji_quiz' ||
+    row.game_type === 'memory_cards' ||
+    row.game_type === 'blackjack'
+  ) {
+    return handleExtraGameButtonInteraction(interaction, row, parts);
   }
 
   return true;

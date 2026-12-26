@@ -1,4 +1,5 @@
 import ytSearch from 'yt-search';
+import sharp from 'sharp';
 import { runUnifiedAi } from './aiCascade.ts';
 
 export interface WebImageResult {
@@ -398,28 +399,48 @@ export async function searchYouTubeChannels(query: string, limit = 4): Promise<Y
   }
 }
 
+function normArLight(s: string): string {
+  return s
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه');
+}
+
 export async function isAddressingTiroDirectly(
   text: string,
-  recentChannelContext?: string
+  recentChannelContext?: string,
+  customAlias?: string | null
 ): Promise<boolean> {
-  const t = text.trim();
+  const t = normArLight(text.trim());
   if (!t) return false;
 
-  // Fast positive heuristics: direct vocative or starting with "تيرو" / "tiro"
-  if (/^(?:يا\s+)?(?:تيرو|تييرو|tiro)(?:[\s،,!.؟?:]|$)/i.test(t)) return true;
-  if (/(?:يا\s+تيرو|يا\s+تييرو|hey\s+tiro|hi\s+tiro|yo\s+tiro|ok\s+tiro)/i.test(t)) return true;
+  const cleanAlias = customAlias ? normArLight(customAlias.trim()) : '';
+  const escAlias = cleanAlias
+    ? cleanAlias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    : null;
+  const activePattern = escAlias ? `(?:تيرو|تييرو|tiro|${escAlias}|ال${escAlias})` : `(?:تيرو|تييرو|tiro)`;
+
+  // Fast positive heuristics: direct vocative or starting with "تيرو" / custom alias
+  if (new RegExp(`^(?:يا\\s*)?${activePattern}(?:[\\s،,!.؟?:-]|$)`, 'iu').test(t)) return true;
+  if (new RegExp(`(?:يا\\s*${activePattern}|(?:hey|hi|yo|ok|hello|هلا|اهلا|مرحبا|وينك|وين)\\s+${activePattern})`, 'iu').test(t)) return true;
 
   // Fast negative heuristics: obvious 3rd-person Arabic/English references about Tiro
-  if (/(?:قلت\s*ل[ـ]?\s*(?:تيرو|tiro)|كلمت\s*(?:تيرو|tiro)|شفت\s*(?:تيرو|tiro)|(?:تيرو|tiro)\s*(?:سوى|قال|راح|خرب|كويس|رهيب|حلو|ممتاز|غبي|بطيء|سريع|مو|مش|ما|يعرف|يقدر|هو)|عن\s*(?:تيرو|tiro)|بخصوص\s*(?:تيرو|tiro)|مع\s*(?:تيرو|tiro)|من\s*(?:تيرو|tiro)|like\s+tiro|about\s+tiro|tiro\s+(?:is|was|did|can|always|never))/i.test(t)) {
+  if (
+    new RegExp(
+      `(?:قلت\\s*ل[ـ]?\\s*${activePattern}|كلمت\\s*${activePattern}|شفت\\s*${activePattern}|${activePattern}\\s*(?:سوى|قال|راح|خرب|كويس|رهيب|حلو|ممتاز|غبي|بطيء|سريع|مو|مش|ما|يعرف|يقدر|هو)|عن\\s*${activePattern}|بخصوص\\s*${activePattern}|مع\\s*${activePattern}|من\\s*${activePattern}|like\\s+${activePattern}|about\\s+${activePattern})`,
+      'iu'
+    ).test(t)
+  ) {
     return false;
   }
 
   // Context-aware LLM micro-check for ambiguous mentions (~350ms on gemini-3.5-flash-lite)
   try {
+    const aliasDesc = customAlias ? `"${customAlias}" or "Tiro" (تيرو)` : `"Tiro" (تيرو)`;
     const interaction = await runUnifiedAi({
       startGeminiModel: 'gemini-3.5-flash-lite',
-      system_instruction:
-        'You decide whether a Discord message is directly addressing/calling the bot named "Tiro" (تيرو), OR merely talking ABOUT Tiro to another human. Reply with EXACTLY one word: YES or NO.',
+      system_instruction: `You decide whether a Discord message is directly addressing/calling the bot known as ${aliasDesc}, OR merely talking ABOUT it to another human. Reply with EXACTLY one word: YES or NO.`,
       input: `${recentChannelContext ? `Recent chat:\n${recentChannelContext}\n\n` : ''}Message: ${t}`,
       thinking_level: 'minimal',
     });
@@ -502,3 +523,192 @@ export async function runGoogleGroundedSearch(
     };
   }
 }
+
+export interface ImageIdentificationResult {
+  ok: boolean;
+  category?: string;
+  identifiedName?: string;
+  isPublicFigureOrKnown?: boolean;
+  visualClues?: string;
+  searchQueryUsed?: string;
+  summaryAr: string;
+  links: Array<{ title: string; url: string }>;
+  error?: string;
+}
+
+export async function identifyImageViaWebSearch(params: {
+  imageUrl?: string;
+  base64?: string;
+  mimeType?: string;
+  question?: string;
+}): Promise<ImageIdentificationResult> {
+  let b64 = params.base64?.trim() || '';
+  let mime = (params.mimeType || 'image/png').split(';')[0].trim().toLowerCase();
+
+  if (!b64 && params.imageUrl) {
+    try {
+      const res = await fetch(params.imageUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+          Accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+        },
+        signal: AbortSignal.timeout(12_000),
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          summaryAr: `تعذر تحميل الصورة للبحث عنها (HTTP ${res.status}).`,
+          links: [],
+          error: `HTTP ${res.status}`,
+        };
+      }
+      const rawBuf = Buffer.from(await res.arrayBuffer());
+      if (rawBuf.length === 0 || rawBuf.length > 15 * 1024 * 1024) {
+        return {
+          ok: false,
+          summaryAr: 'حجم الصورة غير مناسب للتحليل.',
+          links: [],
+          error: 'Invalid image size',
+        };
+      }
+      const ct = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (ct.startsWith('image/')) mime = ct;
+      if (!['image/png', 'image/jpeg', 'image/webp'].includes(mime)) {
+        const pngBuf = await sharp(rawBuf, { animated: false }).png().toBuffer();
+        b64 = pngBuf.toString('base64');
+        mime = 'image/png';
+      } else {
+        b64 = rawBuf.toString('base64');
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        summaryAr: 'تعذر تحميل الصورة لفحصها.',
+        links: [],
+        error: err instanceof Error ? err.message : 'Download failed',
+      };
+    }
+  }
+
+  if (!b64) {
+    return {
+      ok: false,
+      summaryAr: 'ما لقيت صورة مرفقة أو رابط صورة للبحث عنها في الويب.',
+      links: [],
+      error: 'Missing image',
+    };
+  }
+
+  try {
+    const visionRes = await runUnifiedAi({
+      startGeminiModel: 'gemini-4-hydrogen',
+      tryGoogleSearch: true,
+      thinking_level: 'low',
+      system_instruction: `You are an expert visual OSINT & reverse-image researcher.
+Analyze the attached image carefully (face, hair, clothing, jersey/logo, watermark, text, scene, game/anime style, landmark, or product) and identify WHO or WHAT appears in it using your visual recognition and Google Search grounding.
+- If the person is a public figure (streamer, YouTuber, footballer, actor, singer, esports player, politician, meme figure) or fictional character/game/landmark/product: identify their exact full name accurately!
+- If the photo clearly shows an ordinary private person with no public fame, set "isPublicFigureOrKnown": false and NEVER invent or falsely claim they are a celebrity.
+Return STRICT JSON ONLY:
+{
+  "category": "person" | "character" | "landmark" | "product" | "scene" | "meme" | "other",
+  "identifiedName": "Exact Name / Title (or 'شخص غير مشهور / صورة خاصة' if private person)",
+  "isPublicFigureOrKnown": true | false,
+  "confidence": "high" | "medium" | "low",
+  "visualClues": "Short description of distinctive visual clues seen in the image",
+  "searchQuery": "Concise 3-7 word English Google Search query to verify facts & links (empty string if private person)",
+  "initialAnswerAr": "Concise accurate explanation in Arabic"
+}`,
+      input: [
+        { type: 'image', data: b64, mime_type: mime },
+        {
+          type: 'text',
+          text: params.question?.trim() || 'من الشخص أو ما الشيء الموجود في هذه الصورة؟ ابحث وتأكد بدقة.',
+        },
+      ],
+    });
+
+    const rawText = (visionRes.output_text || '').trim();
+    const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+    let parsed: {
+      category?: string;
+      identifiedName?: string;
+      isPublicFigureOrKnown?: boolean;
+      confidence?: string;
+      visualClues?: string;
+      searchQuery?: string;
+      initialAnswerAr?: string;
+    } = {};
+    if (jsonMatch) {
+      try {
+        parsed = JSON.parse(jsonMatch[0]);
+      } catch {
+        parsed = { initialAnswerAr: rawText };
+      }
+    } else {
+      parsed = { initialAnswerAr: rawText };
+    }
+
+    const searchQ = (parsed.searchQuery || '').trim();
+    let webLinks: Array<{ title: string; url: string }> = [];
+    let webVerifiedAnswer = '';
+
+    // Extract any grounding chunks directly attached to the Vision interaction first
+    const typed = (visionRes.rawInteraction || {}) as {
+      outputs?: Array<{
+        grounding_metadata?: {
+          grounding_chunks?: Array<{ web?: { uri?: string; title?: string } }>;
+        };
+      }>;
+    };
+    const seenUrls = new Set<string>();
+    for (const out of typed.outputs ?? []) {
+      for (const ch of out.grounding_metadata?.grounding_chunks ?? []) {
+        const uri = ch.web?.uri;
+        if (uri && !seenUrls.has(uri)) {
+          seenUrls.add(uri);
+          webLinks.push({ title: ch.web?.title || uri, url: uri });
+        }
+      }
+    }
+
+    // Run live Google Search verification query to confirm identity, bio/context, and authoritative links
+    if (searchQ && parsed.isPublicFigureOrKnown !== false) {
+      const grounded = await runGoogleGroundedSearch(searchQ, 'general').catch(() => null);
+      if (grounded?.ok) {
+        webVerifiedAnswer = grounded.answer;
+        for (const l of grounded.links) {
+          if (l.url && !seenUrls.has(l.url)) {
+            seenUrls.add(l.url);
+            webLinks.push(l);
+          }
+        }
+      }
+    }
+
+    const summaryParts = [
+      parsed.identifiedName ? `**التعرف:** ${parsed.identifiedName}` : '',
+      parsed.initialAnswerAr || '',
+      webVerifiedAnswer && webVerifiedAnswer !== parsed.initialAnswerAr ? `\n**تأكيد الويب:** ${webVerifiedAnswer}` : '',
+    ].filter(Boolean);
+
+    return {
+      ok: true,
+      category: parsed.category || 'other',
+      identifiedName: parsed.identifiedName || undefined,
+      isPublicFigureOrKnown: parsed.isPublicFigureOrKnown,
+      visualClues: parsed.visualClues || undefined,
+      searchQueryUsed: searchQ || undefined,
+      summaryAr: summaryParts.join('\n').trim() || rawText || 'تم فحص الصورة.',
+      links: webLinks.slice(0, 5),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      summaryAr: err instanceof Error ? err.message : 'تعذر البحث عن الصورة عبر الويب حالياً.',
+      links: [],
+      error: err instanceof Error ? err.message : 'Identification error',
+    };
+  }
+}
+

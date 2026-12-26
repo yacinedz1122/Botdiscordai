@@ -19,6 +19,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import {
   PermissionFlagsBits,
+  Routes,
   type Client,
   type Guild,
   type VoiceBasedChannel,
@@ -28,8 +29,33 @@ import sodium from 'libsodium-wrappers';
 import prism from 'prism-media';
 import ytSearch from 'yt-search';
 import { Ytdl, chooseFormat } from '@distube/ytdl-core';
-import { db } from './db.ts';
-import { getUserTiroVoice, type TiroVoiceName } from './tiroSharedMemory.ts';
+import { db, getBotMasterInfo, getSetting, setSetting } from './db.ts';
+import { getUserTiroVoice, normalizeTiroVoice, type TiroVoiceName } from './tiroSharedMemory.ts';
+
+const FIXED_VOICE_SETTING_KEY = 'tiro_fixed_voice_name';
+
+export function getFixedBotVoiceName(): TiroVoiceName {
+  try {
+    const saved = getSetting(FIXED_VOICE_SETTING_KEY);
+    if (saved) return normalizeTiroVoice(saved);
+    const masterId = getBotMasterInfo().discordId;
+    const seeded = getUserTiroVoice(masterId);
+    setSetting(FIXED_VOICE_SETTING_KEY, seeded);
+    return seeded;
+  } catch {
+    return 'Zephyr';
+  }
+}
+
+export function setFixedBotVoiceName(rawVoice: unknown): TiroVoiceName {
+  const voice = normalizeTiroVoice(rawVoice);
+  try {
+    setSetting(FIXED_VOICE_SETTING_KEY, voice);
+  } catch {
+    // non-fatal
+  }
+  return voice;
+}
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS voice_stay_channels (
@@ -141,6 +167,8 @@ function primeVoiceUdp(session: GuildVoiceSession): void {
 
 export interface VoiceSpeechMeta {
   isPlayingAudio: boolean;
+  speakerName?: string;
+  queueAheadHint?: string;
 }
 
 export type VoiceSpeechCallback = (
@@ -179,6 +207,14 @@ interface QueuedTrack {
   retriedOnce?: boolean;
 }
 
+export interface QueuedVoiceTurn {
+  userId: string;
+  speakerName: string;
+  transcript: string;
+  startedWhilePlaying: boolean;
+  queuedAt: number;
+}
+
 interface GuildVoiceSession {
   guild: Guild;
   connection: VoiceConnection;
@@ -199,8 +235,12 @@ interface GuildVoiceSession {
   voiceChatEnabled: boolean;
   isListening: boolean;
   listeningStartedAt: number;
+  activeCaptures: Map<string, number>;
+  voiceTurnQueue: QueuedVoiceTurn[];
+  isProcessingTurnQueue: boolean;
   isSpeakingTts: boolean;
   speakingTtsStartedAt: number;
+  expectedTtsDurationMs?: number;
   ttsRunId: number;
 }
 
@@ -224,44 +264,92 @@ export function getActiveVoiceSessionsSummary(): Array<{
   }));
 }
 
-const RECITERS: Array<{ id: string; nameAr: string; aliases: RegExp; baseUrl: string }> = [
+const RECITERS: Array<{
+  id: string;
+  nameAr: string;
+  aliases: RegExp;
+  baseUrl: string;
+  everyAyahFolder: string;
+}> = [
   {
     id: 'afs',
     nameAr: 'مشاري العفاسي',
     aliases: /(العفاسي|مشاري|afasy|alafasy|mishary)/i,
     baseUrl: 'https://cdn.mp3quran.net/audio/mishary-alafasy/r1',
+    everyAyahFolder: 'Alafasy_128kbps',
   },
   {
     id: 'maher',
     nameAr: 'ماهر المعيقلي',
     aliases: /(ماهر|المعيقلي|maher|muaiqly)/i,
     baseUrl: 'https://cdn.mp3quran.net/audio/maher-muaiqly/r1',
+    everyAyahFolder: 'MaherAlMuaiqly128kbps',
   },
   {
     id: 'yasser',
     nameAr: 'ياسر الدوسري',
     aliases: /(ياسر|الدوسري|yasser|dosari)/i,
     baseUrl: 'https://server11.mp3quran.net/yasser',
+    everyAyahFolder: 'Yasser_Ad-Dussary_128kbps',
   },
   {
     id: 'sds',
     nameAr: 'عبدالرحمن السديس',
     aliases: /(السديس|سديس|sudais)/i,
     baseUrl: 'https://server11.mp3quran.net/sds',
+    everyAyahFolder: 'Abdurrahmaan_As-Sudais_192kbps',
   },
   {
     id: 'basit',
     nameAr: 'عبدالباسط عبدالصمد',
     aliases: /(عبد\s*الباسط|الباسط|basit)/i,
     baseUrl: 'https://server7.mp3quran.net/basit',
+    everyAyahFolder: 'Abdul_Basit_Murattal_192kbps',
   },
   {
     id: 's_gmd',
     nameAr: 'سعد الغامدي',
     aliases: /(الغامدي|سعد|ghamdi|saad)/i,
     baseUrl: 'https://server7.mp3quran.net/s_gmd',
+    everyAyahFolder: 'Ghamadi_40kbps',
   },
 ];
+
+function parseSpecificAyahRequest(query: string): { surah: number; ayah: number; label: string } | null {
+  const norm = normalizeArabic(query);
+  // Well-known named verses
+  if (/(ايه|آيه|اية|آية)\s*(ال)?كرسي|ayat\s*al[\s-]*kursi/i.test(norm)) {
+    return { surah: 2, ayah: 255, label: 'آية الكرسي (البقرة: 255)' };
+  }
+  if (/(ايه|آيه|اية|آية)\s*(ال)?نور/i.test(norm)) {
+    return { surah: 24, ayah: 35, label: 'آية النور (النور: 35)' };
+  }
+  if (/(ايه|آيه|اية|آية)\s*(ال)?دين/i.test(norm)) {
+    return { surah: 2, ayah: 282, label: 'آية الدَّين (البقرة: 282)' };
+  }
+  // Numeric shorthand e.g. "2:255"
+  const colonMatch = norm.match(/\b(\d{1,3})\s*:\s*(\d{1,3})\b/);
+  if (colonMatch) {
+    const s = Number(colonMatch[1]);
+    const a = Number(colonMatch[2]);
+    if (s >= 1 && s <= 114 && a >= 1 && a <= 286) {
+      return { surah: s, ayah: a, label: `سورة ${SURAHS[s - 1][0]} — آية ${a}` };
+    }
+  }
+  // Arabic "سورة البقرة آية 255" or "آية 255 من سورة البقرة"
+  const ayahMatch = norm.match(/(?:ايه|آيه|اية|آية|رقم|ayah|verse)\s*(\d{1,3})/i);
+  if (ayahMatch) {
+    const a = Number(ayahMatch[1]);
+    if (a >= 1 && a <= 286) {
+      const stripped = norm.replace(/(?:ايه|آيه|اية|آية|رقم|ayah|verse)\s*\d{1,3}/gi, ' ');
+      const surah = findSurah(stripped);
+      if (surah) {
+        return { surah: surah.number, ayah: a, label: `سورة ${surah.nameAr} — آية ${a}` };
+      }
+    }
+  }
+  return null;
+}
 
 // Complete 114 Surah table: [arabicName, englishName]
 const SURAHS: ReadonlyArray<readonly [string, string]> = [
@@ -553,6 +641,8 @@ function getTrackElapsedSeconds(track: QueuedTrack | null): number {
 
 function cleanupSessionResources(session: GuildVoiceSession, destroyConn = true): void {
   session.manualLeave = true;
+  session.voiceTurnQueue = [];
+  session.activeCaptures.clear();
   clearKeepalive(session);
   killFfmpeg(session);
   try {
@@ -656,6 +746,9 @@ async function transcribeWithOpenAiWhisper(wavBuffer: Buffer): Promise<string | 
   }
 }
 
+const STT_ACCURATE_PROMPT =
+  'Transcribe ONLY the clear foreground human speech verbatim in Arabic (including Algerian, Gulf, Egyptian, Levantine dialects or Modern Standard Arabic) or English. Preserve Discord command names, Tiro/تيرو, song/surah/reciter names, and usernames accurately. Return empty string if silence, background music, breathing, or noise only.';
+
 async function transcribeVoiceBuffer(wavBuffer: Buffer): Promise<{ text: string; modelUsed: string }> {
   const b64 = wavBuffer.toString('base64');
   const candidates: Array<{
@@ -666,37 +759,27 @@ async function transcribeVoiceBuffer(wavBuffer: Buffer): Promise<{ text: string;
     {
       model: 'gemini-3.5-transcribe',
       thinkingLevel: null,
-      prompt: 'Transcribe this audio verbatim.',
+      prompt: STT_ACCURATE_PROMPT,
     },
     {
       model: 'gemini-helium',
       thinkingLevel: 'minimal',
-      prompt:
-        'Transcribe ONLY the foreground human speaker words verbatim in Arabic or English. Return empty string if only silence/noise.',
+      prompt: STT_ACCURATE_PROMPT,
     },
     {
       model: 'gemini-3.5-flash-lite',
       thinkingLevel: 'minimal',
-      prompt:
-        'Transcribe ONLY the foreground human speaker words verbatim in Arabic or English. Return empty string if only silence/noise.',
+      prompt: STT_ACCURATE_PROMPT,
     },
     {
       model: 'gemini-3-flash-preview',
       thinkingLevel: 'minimal',
-      prompt:
-        'Transcribe ONLY the foreground human speaker words verbatim in Arabic or English. Return empty string if only silence/noise.',
-    },
-    {
-      model: 'gemini-3.1-flash-lite-preview',
-      thinkingLevel: 'minimal',
-      prompt:
-        'Transcribe ONLY the foreground human speaker words verbatim in Arabic or English. Return empty string if only silence/noise.',
+      prompt: STT_ACCURATE_PROMPT,
     },
     {
       model: 'gemini-4-hydrogen',
       thinkingLevel: 'low',
-      prompt:
-        'Transcribe ONLY the foreground human speaker words verbatim in Arabic or English. Return empty string if only silence/noise.',
+      prompt: STT_ACCURATE_PROMPT,
     },
   ];
 
@@ -722,7 +805,7 @@ async function transcribeVoiceBuffer(wavBuffer: Buffer): Promise<{ text: string;
   let lastErr: unknown = null;
   for (const c of runOrder) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error(`STT timeout after 9500ms (${c.model})`)), 9_500);
+    const timer = setTimeout(() => controller.abort(new Error(`STT timeout after 12000ms (${c.model})`)), 12_000);
     try {
       const payload: Record<string, unknown> = {
         model: c.model,
@@ -745,7 +828,7 @@ async function transcribeVoiceBuffer(wavBuffer: Buffer): Promise<{ text: string;
 
       const transcription = (await getAudioAi().interactions.create(
         { ...payload, stream: false } as Parameters<ReturnType<typeof getAudioAi>['interactions']['create']>[0],
-        { maxRetries: 0, timeout: 9_500, signal: controller.signal }
+        { maxRetries: 0, timeout: 12_000, signal: controller.signal }
       )) as { output_text?: string };
 
       sttModelCooldownUntil.delete(c.model);
@@ -779,35 +862,343 @@ async function transcribeVoiceBuffer(wavBuffer: Buffer): Promise<{ text: string;
   throw lastErr instanceof Error ? lastErr : new Error('All STT models temporarily unavailable.');
 }
 
+/**
+ * Download and transcribe any Discord audio/voice/video attachment URL using FFmpeg + Gemini STT.
+ * Supports .ogg, .mp3, .wav, .m4a, .opus, .aac, .flac, .mp4, .mov, .webm.
+ */
+export async function transcribeAudioFromUrl(
+  mediaUrl: string,
+  options?: { maxDurationSeconds?: number }
+): Promise<{ ok: boolean; transcript?: string; modelUsed?: string; error?: string }> {
+  if (!/^https?:\/\//i.test(mediaUrl)) {
+    return { ok: false, error: 'رابط الملف الصوتي غير صالح.' };
+  }
+  const maxSecs = Math.max(5, Math.min(300, Math.floor(options?.maxDurationSeconds || 180)));
+  const tempIn = path.join(
+    '/tmp',
+    `tiro_stt_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.media`
+  );
+  try {
+    const res = await fetch(mediaUrl, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(25_000),
+    });
+    if (!res.ok) {
+      return { ok: false, error: `تعذر تحميل الملف الصوتي (HTTP ${res.status}).` };
+    }
+    const arr = await res.arrayBuffer();
+    if (arr.byteLength < 100) {
+      return { ok: false, error: 'الملف الصوتي فارغ أو صغير جداً.' };
+    }
+    if (arr.byteLength > 25 * 1024 * 1024) {
+      return { ok: false, error: 'حجم الملف الصوتي يتجاوز الحد المسموح (25 ميجابايت).' };
+    }
+    fs.writeFileSync(tempIn, Buffer.from(arr));
+
+    const pcm16k = await new Promise<Buffer>((resolve, reject) => {
+      const ff = spawn(
+        'ffmpeg',
+        [
+          '-hide_banner',
+          '-loglevel', 'error',
+          '-i', tempIn,
+          '-t', String(maxSecs),
+          '-vn',
+          '-ac', '1',
+          '-ar', '16000',
+          '-f', 's16le',
+          'pipe:1',
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      const chunks: Buffer[] = [];
+      let errStr = '';
+      ff.stdout.on('data', (d: Buffer) => chunks.push(d));
+      ff.stderr.on('data', (d: Buffer) => {
+        errStr += d.toString();
+      });
+      ff.on('error', reject);
+      ff.once('close', (code) => {
+        if (chunks.length > 0) resolve(Buffer.concat(chunks));
+        else reject(new Error(errStr.trim() || `FFmpeg exited with code ${code}`));
+      });
+    });
+
+    if (pcm16k.length < 3_200) {
+      return { ok: false, error: 'لم أجد مسار صوتي قابل للقراءة داخل الملف.' };
+    }
+
+    const wavBuffer = buildWavBufferFromPcm(pcm16k, 16000, 1, 16);
+    const { text, modelUsed } = await transcribeVoiceBuffer(wavBuffer);
+    if (!text || /^EMPTY$/i.test(text) || NOISE_ONLY_REGEX.test(text)) {
+      return { ok: true, transcript: '', modelUsed };
+    }
+    return { ok: true, transcript: text.trim(), modelUsed };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'تعذر تحليل الملف الصوتي.',
+    };
+  } finally {
+    try {
+      if (fs.existsSync(tempIn)) fs.unlinkSync(tempIn);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export interface VoiceToneAnalysisResult {
+  ok: boolean;
+  transcript?: string;
+  emotion?: string;
+  toneSummary?: string;
+  energyLevel?: string;
+  speakingPace?: string;
+  modelUsed?: string;
+  error?: string;
+}
+
+/**
+ * Listen to a Discord voice message / audio file and analyze BOTH verbatim speech AND vocal tone/emotion.
+ */
+export async function analyzeVoiceAudioFromUrl(
+  mediaUrl: string,
+  options?: { maxDurationSeconds?: number }
+): Promise<VoiceToneAnalysisResult> {
+  if (!/^https?:\/\//i.test(mediaUrl)) {
+    return { ok: false, error: 'رابط الملف الصوتي غير صالح.' };
+  }
+  const maxSecs = Math.max(5, Math.min(240, Math.floor(options?.maxDurationSeconds || 120)));
+  const tempIn = path.join(
+    '/tmp',
+    `tiro_tone_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.media`
+  );
+  try {
+    const res = await fetch(mediaUrl, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+      },
+      signal: AbortSignal.timeout(25_000),
+    });
+    if (!res.ok) return { ok: false, error: `تعذر تحميل الرسالة الصوتية (HTTP ${res.status}).` };
+    const arr = await res.arrayBuffer();
+    if (arr.byteLength < 100 || arr.byteLength > 25 * 1024 * 1024) {
+      return { ok: false, error: 'حجم الملف الصوتي غير صالح.' };
+    }
+    fs.writeFileSync(tempIn, Buffer.from(arr));
+
+    const pcm16k = await new Promise<Buffer>((resolve, reject) => {
+      const ff = spawn(
+        'ffmpeg',
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-i',
+          tempIn,
+          '-t',
+          String(maxSecs),
+          '-vn',
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          '-f',
+          's16le',
+          'pipe:1',
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+      const chunks: Buffer[] = [];
+      let errStr = '';
+      ff.stdout.on('data', (d: Buffer) => chunks.push(d));
+      ff.stderr.on('data', (d: Buffer) => {
+        errStr += d.toString();
+      });
+      ff.on('error', reject);
+      ff.once('close', (code) => {
+        if (chunks.length > 0) resolve(Buffer.concat(chunks));
+        else reject(new Error(errStr.trim() || `FFmpeg exited with code ${code}`));
+      });
+    });
+
+    if (pcm16k.length < 3_200) {
+      return { ok: false, error: 'لم أجد مسار صوتي قابل للتحليل داخل الملف.' };
+    }
+
+    const wavBuffer = buildWavBufferFromPcm(pcm16k, 16000, 1, 16);
+    const b64 = wavBuffer.toString('base64');
+    const prompt =
+      'Listen carefully to this voice message. Return STRICT JSON ONLY (no markdown fences) with:\n' +
+      '{\n' +
+      '  "transcript": "exact verbatim transcript in the original spoken language/dialect (Arabic/English/etc)",\n' +
+      '  "emotion": "one concise Arabic label e.g. هادئ، سعيد، متحمس، غاضب، حزين، مازح، متعب، متوتر، ساخر، واثق",\n' +
+      '  "energyLevel": "منخفضة | متوسطة | عالية",\n' +
+      '  "speakingPace": "بطيئة | طبيعية | سريعة",\n' +
+      '  "toneSummary": "وصف قصير وطبيعي بالعربية لنبرة الصوت والإحساس وطريقة الإلقاء"\n' +
+      '}';
+
+    for (const model of ['gemini-helium', 'gemini-3.5-flash-lite'] as const) {
+      try {
+        const resAi = (await getAudioAi().interactions.create(
+          {
+            model,
+            input: [
+              { type: 'audio', data: b64, mime_type: 'audio/wav' },
+              { type: 'text', text: prompt },
+            ],
+            generation_config: { thinking_level: 'minimal' },
+            store: false,
+          } as Parameters<ReturnType<typeof getAudioAi>['interactions']['create']>[0],
+          { maxRetries: 0, timeout: 18_000 }
+        )) as { output_text?: string };
+
+        const raw = (resAi.output_text || '').trim();
+        const jsonMatch = raw.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+          const parsed = JSON.parse(jsonMatch[0]) as {
+            transcript?: string;
+            emotion?: string;
+            energyLevel?: string;
+            speakingPace?: string;
+            toneSummary?: string;
+          };
+          if (parsed.transcript || parsed.toneSummary) {
+            return {
+              ok: true,
+              transcript: (parsed.transcript || '').trim(),
+              emotion: (parsed.emotion || 'طبيعي').trim(),
+              energyLevel: (parsed.energyLevel || 'متوسطة').trim(),
+              speakingPace: (parsed.speakingPace || 'طبيعية').trim(),
+              toneSummary: (parsed.toneSummary || '').trim(),
+              modelUsed: model,
+            };
+          }
+        }
+      } catch {
+        // try fallback model or plain STT below
+      }
+    }
+
+    const stt = await transcribeVoiceBuffer(wavBuffer);
+    return {
+      ok: true,
+      transcript: stt.text.trim(),
+      emotion: 'طبيعي',
+      energyLevel: 'متوسطة',
+      speakingPace: 'طبيعية',
+      toneSummary: 'تم تفريغ الكلام بنجاح.',
+      modelUsed: stt.modelUsed,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'تعذر تحليل الصوت ونبرته.',
+    };
+  } finally {
+    try {
+      if (fs.existsSync(tempIn)) fs.unlinkSync(tempIn);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+const URGENT_STOP_REGEX =
+  /^(?:يا\s+)?(?:تيرو|تييرو|tiro)?[\s،,:-]*(?:وقف|وقّف|اوقف|أوقف|توقف|ايقاف|إيقاف|اسكت|اسكتي|طفي|طفّي|اقطع|الغ|ألغ|stop|cancel|abort|halt|shut\s*up)(?:\s+(?:ال)?(?:صوت|تشغيل|مقطع|كلام|شرح|سورة|اغنية|موسيقى|مهمة|كل\s*شي).*)?$/i;
+
+async function processVoiceTurnQueue(session: GuildVoiceSession): Promise<void> {
+  if (session.isProcessingTurnQueue || session.manualLeave) return;
+  session.isProcessingTurnQueue = true;
+  try {
+    while (session.voiceTurnQueue.length > 0 && !session.manualLeave) {
+      const turn = session.voiceTurnQueue.shift()!;
+      if (!voiceSpeechHandler) continue;
+      const tReplyStart = Date.now();
+      const speakerHint =
+        session.voiceTurnQueue.length > 0
+          ? `[المتحدث الحالي بالترتيب: ${turn.speakerName} | يوجد ${session.voiceTurnQueue.length} أشخاص ينتظرون دورهم بعده]`
+          : '';
+      try {
+        const reply = await voiceSpeechHandler(
+          session.guild,
+          turn.userId,
+          session.channelId,
+          turn.transcript,
+          {
+            isPlayingAudio: turn.startedWhilePlaying || Boolean(session.nowPlaying),
+            speakerName: turn.speakerName,
+            queueAheadHint: speakerHint,
+          }
+        );
+        if (reply && !session.manualLeave) {
+          console.log(
+            `[STAR VICE Voice] Ordered reply ready in ${Date.now() - tReplyStart}ms for "${turn.speakerName}" (remaining in queue: ${session.voiceTurnQueue.length})`
+          );
+          const speakRes = await speakTextInVoiceGuild(session.guild.id, reply, {
+            allowDuringPlayback: true,
+            userId: turn.userId,
+          });
+          if (!speakRes.ok) {
+            console.warn('[STAR VICE Voice] Could not speak reply:', speakRes.error);
+          }
+        }
+      } catch (err) {
+        console.warn(
+          '[STAR VICE Voice Queue] Turn failed:',
+          err instanceof Error ? err.message : err
+        );
+      }
+    }
+  } finally {
+    session.isProcessingTurnQueue = false;
+  }
+}
+
 function attachVoiceReceiver(session: GuildVoiceSession): void {
   const receiver = session.connection.receiver;
   receiver.speaking.on('start', (userId) => {
     const nowMs = Date.now();
-    // Self-heal stale locks so voice chat can never freeze permanently
-    if (session.isSpeakingTts && session.speakingTtsStartedAt > 0 && nowMs - session.speakingTtsStartedAt > 32_000) {
+    // Self-heal stale TTS lock while respecting long explanations
+    const maxTtsDuration = Math.max(session.expectedTtsDurationMs || 30_000, 30_000) + 15_000;
+    if (session.isSpeakingTts && session.speakingTtsStartedAt > 0 && nowMs - session.speakingTtsStartedAt > maxTtsDuration) {
       session.isSpeakingTts = false;
       session.speakingTtsStartedAt = 0;
+      session.expectedTtsDurationMs = 0;
     }
-    if (session.isListening && session.listeningStartedAt > 0 && nowMs - session.listeningStartedAt > 10_000) {
-      session.isListening = false;
-      session.listeningStartedAt = 0;
+
+    // Clean up any stale per-user capture locks older than 18s
+    for (const [uid, started] of session.activeCaptures.entries()) {
+      if (nowMs - started > 18_000) {
+        session.activeCaptures.delete(uid);
+      }
     }
 
     if (
       session.manualLeave ||
       !session.voiceChatEnabled ||
-      session.isSpeakingTts ||
-      session.isListening ||
+      session.activeCaptures.has(userId) ||
       !voiceSpeechHandler
     ) {
       return;
     }
 
+    // Ignore bot's own TTS echo unless multiple people are actively queueing or user says stop
     const cachedMember = session.guild.members.cache.get(userId);
     if (cachedMember?.user.bot || userId === session.guild.client.user?.id) return;
 
+    // Limit concurrent captures to 4 speakers so CPU/memory stay ultra-snappy
+    if (session.activeCaptures.size >= 4) return;
+
+    session.activeCaptures.set(userId, nowMs);
     session.isListening = true;
     session.listeningStartedAt = nowMs;
+
     const pcmChunks: Buffer[] = [];
     const chunkRms: number[] = [];
     let finished = false;
@@ -819,24 +1210,25 @@ function attachVoiceReceiver(session: GuildVoiceSession): void {
     let silenceTimer: NodeJS.Timeout | null = null;
     const startedAt = Date.now();
     const startedWhilePlaying = Boolean(session.nowPlaying || session.activeTrack);
+    const startedWhileTts = Boolean(session.isSpeakingTts);
 
-    // Ultra-snappy adaptive VAD constants for fast voice commands + immediate interruption
-    const BASE_SPEECH_RMS = 105;
-    const MIN_PEAK_RMS = 95;
-    const END_OF_SPEECH_MS = 280;
-    const NO_SPEECH_ABORT_MS = 900;
+    // Balanced Arabic/English VAD constants: stops chopping sentences mid-phrase while staying fast!
+    const BASE_SPEECH_RMS = 135;
+    const MIN_PEAK_RMS = 120;
+    const END_OF_SPEECH_MS = 650;
+    const NO_SPEECH_ABORT_MS = 1_400;
 
     const opusStream = receiver.subscribe(userId, {
       end: {
         behavior: EndBehaviorType.AfterSilence,
-        duration: 300,
+        duration: 750,
       },
     });
 
     const DecoderCtor = (prism as unknown as { opus?: { Decoder: new (opts: any) => any } }).opus?.Decoder;
     if (!DecoderCtor) {
-      session.isListening = false;
-      session.listeningStartedAt = 0;
+      session.activeCaptures.delete(userId);
+      session.isListening = session.activeCaptures.size > 0;
       opusStream.destroy();
       return;
     }
@@ -866,21 +1258,19 @@ function attachVoiceReceiver(session: GuildVoiceSession): void {
       } catch {
         // ignore
       }
-      // Immediately release listening lock so user can interrupt / issue stop commands mid-turn!
-      session.isListening = false;
-      session.listeningStartedAt = 0;
+      // Release only THIS speaker's capture lock so other speakers remain cleanly isolated
+      session.activeCaptures.delete(userId);
+      session.isListening = session.activeCaptures.size > 0;
+      if (!session.isListening) {
+        session.listeningStartedAt = 0;
+      }
 
       try {
         if (session.manualLeave || !session.voiceChatEnabled) {
           return;
         }
-        // Only skip genuine silence / ultra-quiet clicks without calling STT API
-        if (pcmChunks.length === 0 || (activeFrames < 2 && peakRms < MIN_PEAK_RMS)) {
-          if (totalBytes > 24_000) {
-            console.log(
-              `[STAR VICE Voice] Ignored low-energy clip (peakRms=${Math.round(peakRms)}, bytes=${totalBytes})`
-            );
-          }
+        // Skip genuine silence / ultra-quiet clicks without wasting STT latency
+        if (pcmChunks.length === 0 || (activeFrames < 3 && peakRms < MIN_PEAK_RMS)) {
           return;
         }
 
@@ -888,9 +1278,10 @@ function attachVoiceReceiver(session: GuildVoiceSession): void {
           session.guild.members.cache.get(userId) ??
           (await session.guild.members.fetch(userId).catch(() => null));
         if (member?.user.bot) return;
+        const speakerName = member?.displayName || member?.user.username || 'المتحدث';
 
-        // Trim leading & trailing silence relative to the speaker's own peak level
-        const trimThreshold = Math.max(85, peakRms * 0.16);
+        // Trim leading & trailing silence relative to this speaker's own peak level
+        const trimThreshold = Math.max(95, peakRms * 0.16);
         let firstIdx = -1;
         let lastIdx = -1;
         for (let i = 0; i < chunkRms.length; i++) {
@@ -900,11 +1291,11 @@ function attachVoiceReceiver(session: GuildVoiceSession): void {
           }
         }
         const startIdx = firstIdx >= 0 ? Math.max(0, firstIdx - 8) : 0;
-        const endIdx = lastIdx >= firstIdx ? Math.min(pcmChunks.length, lastIdx + 10) : pcmChunks.length;
+        const endIdx = lastIdx >= firstIdx ? Math.min(pcmChunks.length, lastIdx + 12) : pcmChunks.length;
         const trimmedStereo = Buffer.concat(pcmChunks.slice(startIdx, endIdx));
 
-        // Require at least ~0.09s of trimmed speech audio
-        if (trimmedStereo.length < 16_000) {
+        // Require at least ~0.18s of trimmed speech audio so pops/clicks never trigger STT
+        if (trimmedStereo.length < 32_000) {
           return;
         }
 
@@ -916,42 +1307,56 @@ function attachVoiceReceiver(session: GuildVoiceSession): void {
         const { text: rawTranscript, modelUsed } = await transcribeVoiceBuffer(wavBuffer);
         const transcript = rawTranscript.trim();
         if (!transcript || /^EMPTY$/i.test(transcript) || NOISE_ONLY_REGEX.test(transcript)) {
-          console.log(
-            `[STAR VICE Voice] Empty/noise STT (${Date.now() - t0}ms via ${modelUsed} | peakRms=${Math.round(peakRms)} | raw="${transcript}")`
-          );
           return;
         }
 
         console.log(
-          `[STAR VICE Voice] Heard (${Date.now() - t0}ms STT via ${modelUsed} | peakRms=${Math.round(peakRms)} | ${session.guild.name} / ${member?.user.tag || userId}): "${transcript}"`
+          `[STAR VICE Voice] Heard (${Date.now() - t0}ms STT via ${modelUsed} | peakRms=${Math.round(peakRms)} | ${session.guild.name} / ${speakerName}): "${transcript}"`
         );
 
         if (session.manualLeave || !voiceSpeechHandler) return;
-        const tReplyStart = Date.now();
-        const reply = await voiceSpeechHandler(
-          session.guild,
-          userId,
-          session.channelId,
-          transcript,
-          { isPlayingAudio: startedWhilePlaying || Boolean(session.nowPlaying) }
-        );
-        if (reply && !session.manualLeave) {
-          console.log(`[STAR VICE Voice] Reply ready in ${Date.now() - tReplyStart}ms`);
-          const speakRes = await speakTextInVoiceGuild(session.guild.id, reply, {
-            allowDuringPlayback: true,
+
+        // If user explicitly yells "STOP" / "وقف" / "اسكت" while bot is speaking or queued, interrupt IMMEDIATELY!
+        const isUrgentStop = URGENT_STOP_REGEX.test(transcript.replace(/[.,!?؟،…]+/g, '').trim());
+        if (isUrgentStop) {
+          session.voiceTurnQueue = [];
+          interruptVoiceOutputInGuild(session.guild.id);
+          const reply = await voiceSpeechHandler(
+            session.guild,
             userId,
-          });
-          if (!speakRes.ok) {
-            console.warn('[STAR VICE Voice] Could not speak reply:', speakRes.error);
+            session.channelId,
+            transcript,
+            { isPlayingAudio: startedWhilePlaying || Boolean(session.nowPlaying), speakerName }
+          );
+          if (reply && !session.manualLeave) {
+            await speakTextInVoiceGuild(session.guild.id, reply, { allowDuringPlayback: true, userId });
           }
+          return;
         }
+
+        // Ignore incidental echo if captured purely during Tiro's own TTS unless speaker clearly asked something
+        if (startedWhileTts && transcript.split(/\s+/).length < 2) {
+          return;
+        }
+
+        // Queue this speaker's complete turn in strict FIFO order (max 8 queued so it never stalls forever)
+        if (session.voiceTurnQueue.length >= 8) {
+          session.voiceTurnQueue.shift();
+        }
+        session.voiceTurnQueue.push({
+          userId,
+          speakerName,
+          transcript,
+          startedWhilePlaying,
+          queuedAt: Date.now(),
+        });
+
+        void processVoiceTurnQueue(session);
       } catch (err) {
         console.warn(
-          '[STAR VICE Voice Chat] STT/Reply skipped:',
+          '[STAR VICE Voice Chat] STT/Queue skipped:',
           err instanceof Error ? err.message : err
         );
-      } finally {
-        session.isListening = false;
       }
     };
 
@@ -961,21 +1366,19 @@ function attachVoiceReceiver(session: GuildVoiceSession): void {
         return;
       }
       const now = Date.now();
-      // Abort early if mic opened from pure silence / low hum with no real speech
       if (activeFrames === 0 && peakRms < MIN_PEAK_RMS && now - startedAt > NO_SPEECH_ABORT_MS) {
         void finalizeCapture();
         return;
       }
-      // Once foreground speaker pauses >= 260ms relative to their own voice level, finalize immediately
-      if (activeFrames >= 2 && lastActiveAt > 0 && now - lastActiveAt >= END_OF_SPEECH_MS) {
+      if (activeFrames >= 3 && lastActiveAt > 0 && now - lastActiveAt >= END_OF_SPEECH_MS) {
         void finalizeCapture();
       }
-    }, 45);
+    }, 60);
 
-    // Hard cap per spoken turn so continuous chatter never blocks replies past 7s
+    // Up to 14 seconds per continuous spoken turn per person
     const safetyTimeout = setTimeout(() => {
       void finalizeCapture();
-    }, 7_000);
+    }, 14_000);
 
     opusStream.pipe(decoder);
 
@@ -988,9 +1391,7 @@ function attachVoiceReceiver(session: GuildVoiceSession): void {
       chunkRms.push(rms);
       if (rms > peakRms) peakRms = rms;
 
-      // Adaptive cutoff: quiet mics still pass BASE_SPEECH_RMS (160),
-      // while loud mics ignore low background hum below ~22% of peak volume.
-      const adaptiveThreshold = Math.max(BASE_SPEECH_RMS, peakRms * 0.22);
+      const adaptiveThreshold = Math.max(BASE_SPEECH_RMS, peakRms * 0.2);
       if (rms >= adaptiveThreshold) {
         activeFrames++;
         lastActiveAt = Date.now();
@@ -999,8 +1400,8 @@ function attachVoiceReceiver(session: GuildVoiceSession): void {
         lastActiveAt = Date.now();
       }
 
-      // Safety cap at ~7s of 48kHz stereo PCM (~1.35 MB)
-      if (totalBytes >= 1_350_000) {
+      // Safety cap at ~14s of 48kHz stereo PCM (~2.7 MB)
+      if (totalBytes >= 2_700_000) {
         void finalizeCapture();
       }
     });
@@ -1195,17 +1596,123 @@ async function generateLiveFallbackTtsAudio(
   };
 }
 
-async function generateTtsAudioBuffer(
+export function splitTextIntoSpeechChunks(text: string, maxChunkLen = 280): string[] {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxChunkLen) {
+    return clean ? [clean] : [];
+  }
+
+  // Split on strong punctuation marks: . ! ؟ ? \n
+  const rawParts = clean.split(/(?<=[.!?؟\n])\s+/);
+  const chunks: string[] = [];
+  let current = '';
+
+  for (const part of rawParts) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+
+    if (trimmed.length > maxChunkLen) {
+      if (current) {
+        chunks.push(current.trim());
+        current = '';
+      }
+      let sub = trimmed;
+      while (sub.length > maxChunkLen) {
+        const slice = sub.slice(0, maxChunkLen);
+        let cut = Math.max(
+          slice.lastIndexOf('،'),
+          slice.lastIndexOf('؛'),
+          slice.lastIndexOf(','),
+          slice.lastIndexOf(';')
+        );
+        if (cut < Math.floor(maxChunkLen * 0.4)) {
+          cut = slice.lastIndexOf(' ');
+        }
+        if (cut <= 0) cut = maxChunkLen;
+        const piece = sub.slice(0, cut + 1).trim();
+        if (piece) chunks.push(piece);
+        sub = sub.slice(cut + 1).trim();
+      }
+      if (sub) {
+        current = sub;
+      }
+      continue;
+    }
+
+    if (current && current.length + trimmed.length + 1 > maxChunkLen) {
+      chunks.push(current.trim());
+      current = trimmed;
+    } else {
+      current = current ? `${current} ${trimmed}` : trimmed;
+    }
+  }
+
+  if (current.trim()) {
+    chunks.push(current.trim());
+  }
+
+  return chunks;
+}
+
+export function cleanTextForVoiceExplanation(text: string): string {
+  return text
+    .replace(/https?:\/\/\S+/g, 'رابط')
+    .replace(/<@!?\d+>/g, '')
+    .replace(/<#\d+>/g, '')
+    .replace(/<@&\d+>/g, '')
+    .replace(/<a?:\w+:\d+>/g, '')
+    .replace(/```[\s\S]*?```/g, 'كود برمجي')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/[*_~#>]+/g, ' ')
+    .replace(/[-*•]\s+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function convertTo48kStereoPcm(buffer: Buffer, inputArgs: string[]): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    const ff = spawn(
+      'ffmpeg',
+      ['-hide_banner', '-loglevel', 'error', ...inputArgs, '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'],
+      { stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+    const chunks: Buffer[] = [];
+    ff.stdout.on('data', (d: Buffer) => chunks.push(d));
+    let err = '';
+    ff.stderr.on('data', (d: Buffer) => {
+      err += d.toString();
+    });
+    ff.on('error', reject);
+    ff.on('close', (code) => {
+      if (code === 0 || chunks.length > 0) {
+        resolve(Buffer.concat(chunks));
+      } else {
+        reject(new Error(`FFmpeg PCM conversion failed (code ${code}): ${err}`));
+      }
+    });
+    const s = Readable.from(buffer);
+    s.on('error', () => {});
+    s.pipe(ff.stdin);
+  });
+}
+
+async function generateSingleChunkTtsAudio(
   text: string,
-  preferredVoice?: TiroVoiceName
+  preferredVoice?: TiroVoiceName,
+  voiceStyle?: string
 ): Promise<CachedTtsAudio> {
   const isArabic = /[\u0600-\u06FF]/.test(text);
-  const voiceName: TiroVoiceName = preferredVoice || getUserTiroVoice();
-  const cacheKey = `${voiceName}:${isArabic ? 'ar' : 'en'}:${text.trim()}`;
+  const voiceName: TiroVoiceName = preferredVoice || getFixedBotVoiceName();
+  const baseVoiceIdentity =
+    'Speak with Tiro single steady, natural, warm personal Discord voice signature (consistent pitch, consistent timbre, relaxed conversational Arabic/English friend flow).';
+  const effectiveStyle =
+    voiceStyle && voiceStyle.trim()
+      ? `${baseVoiceIdentity} Light mood nuance: ${voiceStyle.trim().slice(0, 100)}`
+      : baseVoiceIdentity;
+  const cacheKey = `${voiceName}:${isArabic ? 'ar' : 'en'}:${effectiveStyle.slice(0, 36)}:${text.trim()}`;
   const cached = ttsAudioCache.get(cacheKey);
   if (cached) return cached;
 
-  // Prefer gemini-3.8-flash-tts first (active quota), then lite TTS, then gemini-4-live exact same voice!
   const models: Array<'gemini-3.8-flash-tts' | 'gemini-3.8-flash-lite-tts'> = [
     'gemini-3.8-flash-tts',
     'gemini-3.8-flash-lite-tts',
@@ -1220,7 +1727,7 @@ async function generateTtsAudioBuffer(
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error(`TTS timeout after 6000ms (${model})`)), 6_000);
+    const timer = setTimeout(() => controller.abort(new Error(`TTS timeout after 10000ms (${model})`)), 10_000);
     try {
       const ttsRes = await getAudioAi().interactions.create(
         {
@@ -1232,7 +1739,7 @@ async function generateTtsAudioBuffer(
               annotations: [
                 {
                   type: 'speech_metadata',
-                  style: 'Natural, friendly, warm conversational assistant',
+                  style: effectiveStyle,
                 },
               ],
             },
@@ -1248,7 +1755,7 @@ async function generateTtsAudioBuffer(
           },
           store: false,
         },
-        { maxRetries: 0, timeout: 6_000, signal: controller.signal }
+        { maxRetries: 0, timeout: 10_000, signal: controller.signal }
       );
 
       const audioData = ttsRes.output_audio?.data;
@@ -1289,7 +1796,7 @@ async function generateTtsAudioBuffer(
     }
   }
 
-  // Exact same Gemini Live voice (Zephyr/Puck/Charon/Fenrir/Kore) fallback!
+  // Exact same Gemini Live voice fallback
   const liveCooldown = ttsModelCooldownUntil.get('gemini-4-live-tts') ?? 0;
   if (liveCooldown <= Date.now()) {
     try {
@@ -1318,6 +1825,54 @@ async function generateTtsAudioBuffer(
   }
 
   throw lastError instanceof Error ? lastError : new Error('TTS generation failed.');
+}
+
+async function generateTtsAudioBuffer(
+  text: string,
+  preferredVoice?: TiroVoiceName,
+  voiceStyle?: string
+): Promise<CachedTtsAudio> {
+  const isArabic = /[\u0600-\u06FF]/.test(text);
+  const voiceName: TiroVoiceName = preferredVoice || getFixedBotVoiceName();
+  const cacheKey = `${voiceName}:${isArabic ? 'ar' : 'en'}:${(voiceStyle || '').slice(0, 36)}:${text.trim()}`;
+  const cached = ttsAudioCache.get(cacheKey);
+  if (cached) return cached;
+
+  const chunks = splitTextIntoSpeechChunks(text, 280);
+  if (chunks.length <= 1) {
+    return generateSingleChunkTtsAudio(text, voiceName, voiceStyle);
+  }
+
+  // Synthesize multi-sentence speech chunks in batches of 3 for fast generation
+  const pcmBuffers: Buffer[] = [];
+  const BATCH_SIZE = 3;
+  const SILENCE_BETWEEN_SENTENCES = Buffer.alloc(24_000); // ~125ms natural breath pause at 48kHz stereo s16le
+
+  for (let i = 0; i < chunks.length; i += BATCH_SIZE) {
+    const batch = chunks.slice(i, i + BATCH_SIZE);
+    const audioBatch = await Promise.all(
+      batch.map((chunk) => generateSingleChunkTtsAudio(chunk, voiceName, voiceStyle))
+    );
+    const convertedBatch = await Promise.all(
+      audioBatch.map((audio) => convertTo48kStereoPcm(audio.buffer, audio.inputArgs))
+    );
+    for (const pcm of convertedBatch) {
+      if (pcmBuffers.length > 0) {
+        pcmBuffers.push(SILENCE_BETWEEN_SENTENCES);
+      }
+      pcmBuffers.push(pcm);
+    }
+  }
+
+  const combinedPcm = Buffer.concat(pcmBuffers);
+  const result: CachedTtsAudio = {
+    buffer: combinedPcm,
+    inputArgs: ['-f', 's16le', '-ar', '48000', '-ac', '2', '-i', 'pipe:0'],
+    mimeType: 'audio/pcm;rate=48000',
+  };
+
+  storeTtsCache(cacheKey, result);
+  return result;
 }
 
 export async function ensureVoiceSessionForGuild(guild: Guild): Promise<GuildVoiceSession | null> {
@@ -1402,12 +1957,7 @@ export async function speakTextInVoiceGuild(
     return { ok: false, error: 'لا يمكن التحدث صوتياً أثناء تشغيل سورة أو مقطع صوتي.' };
   }
 
-  const cleanSpeech = text
-    .replace(/https?:\/\/\S+/g, 'رابط')
-    .replace(/[*_`~#>]+/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 420);
+  const cleanSpeech = cleanTextForVoiceExplanation(text).slice(0, 4500);
   if (!cleanSpeech) return { ok: false, error: 'النص فارغ.' };
 
   const runId = ++session.ttsRunId;
@@ -1415,15 +1965,25 @@ export async function speakTextInVoiceGuild(
   session.speakingTtsStartedAt = Date.now();
 
   try {
-    const preferredVoice = getUserTiroVoice(options?.userId);
+    const preferredVoice = getFixedBotVoiceName();
     const { buffer, inputArgs } = await generateTtsAudioBuffer(cleanSpeech, preferredVoice);
     if (session.manualLeave || session.ttsRunId !== runId) {
       if (session.ttsRunId === runId) {
         session.isSpeakingTts = false;
         session.speakingTtsStartedAt = 0;
+        session.expectedTtsDurationMs = 0;
       }
       return { ok: false };
     }
+
+    // Estimate speech duration based on 48kHz stereo s16le bytes (192,000 bytes/sec) or minimum
+    const durationMs = Math.max(
+      1000,
+      inputArgs.includes('48000') && inputArgs.includes('2')
+        ? Math.round((buffer.length / 192_000) * 1000)
+        : Math.round(cleanSpeech.length * 80)
+    );
+    session.expectedTtsDurationMs = durationMs;
 
     if (wasPlayingTrack && session.ffmpeg) {
       // Pause the background track briefly so the spoken reply is heard clearly
@@ -1471,7 +2031,9 @@ export async function speakTextInVoiceGuild(
     resource.volume?.setVolume(1.0);
     session.player.play(resource);
 
-    console.log(`[STAR VICE Voice] Speaking in ${session.guild.name}/${session.channelName}: "${cleanSpeech.slice(0, 80)}"`);
+    console.log(
+      `[STAR VICE Voice] Speaking in ${session.guild.name}/${session.channelName} (${Math.round(durationMs / 1000)}s speech, ${cleanSpeech.length} chars): "${cleanSpeech.slice(0, 100)}..."`
+    );
 
     await new Promise<void>((resolve) => {
       let settled = false;
@@ -1490,6 +2052,7 @@ export async function speakTextInVoiceGuild(
         if (session.ttsRunId === runId) {
           session.isSpeakingTts = false;
           session.speakingTtsStartedAt = 0;
+          session.expectedTtsDurationMs = 0;
         }
         resolve();
       };
@@ -1509,11 +2072,11 @@ export async function speakTextInVoiceGuild(
           }, 500);
         }
       };
-      timer = setTimeout(finish, 25_000);
+      const safetyTimeoutMs = Math.max(durationMs + 15_000, 40_000);
+      timer = setTimeout(finish, safetyTimeoutMs);
 
       session.player.on('stateChange', onState as any);
       session.player.once('error', onPlayerErr);
-      ff.once('close', onFfClose);
     });
 
     if (trackToResume && !session.manualLeave && session.ttsRunId === runId) {
@@ -1525,6 +2088,7 @@ export async function speakTextInVoiceGuild(
     if (session.ttsRunId === runId) {
       session.isSpeakingTts = false;
       session.speakingTtsStartedAt = 0;
+      session.expectedTtsDurationMs = 0;
       session.ttsFfmpeg = null;
     }
     const msg = err instanceof Error ? err.message : 'TTS failed';
@@ -1644,8 +2208,12 @@ export async function joinGuildVoiceChannel(
       voiceChatEnabled: true,
       isListening: false,
       listeningStartedAt: 0,
+      activeCaptures: new Map(),
+      voiceTurnQueue: [],
+      isProcessingTurnQueue: false,
       isSpeakingTts: false,
       speakingTtsStartedAt: 0,
+      expectedTtsDurationMs: 0,
       ttsRunId: 0,
     };
 
@@ -1856,11 +2424,62 @@ async function resolveStreamUrl(
         source: 'Radiojar Quran Live',
       };
     }
-    const surah = findSurah(q) ?? { number: 18, nameAr: 'الكهف' };
-    const padded = String(surah.number).padStart(3, '0');
+
+    // Specific Quran verse / ayah support via EveryAyah direct MP3 CDN (instant & reliable!)
+    const specificAyah = parseSpecificAyahRequest(q);
+    if (specificAyah) {
+      const sPad = String(specificAyah.surah).padStart(3, '0');
+      const aPad = String(specificAyah.ayah).padStart(3, '0');
+      const ayahUrl = `https://everyayah.com/data/${reciter.everyAyahFolder}/${sPad}${aPad}.mp3`;
+      return {
+        url: ayahUrl,
+        title: specificAyah.label,
+        subtitle: `بصوت القارئ ${reciter.nameAr}`,
+        kind: 'quran',
+        source: 'everyayah.com',
+      };
+    }
+
+    const surah = findSurah(q);
+    if (surah) {
+      const padded = String(surah.number).padStart(3, '0');
+      return {
+        url: `${reciter.baseUrl}/${padded}.mp3`,
+        title: `سورة ${surah.nameAr}`,
+        subtitle: `بصوت القارئ ${reciter.nameAr}`,
+        kind: 'quran',
+        source: 'mp3quran.net',
+      };
+    }
+
+    // Unknown Quran phrase/verse text -> search YouTube directly for exact recitation!
+    try {
+      const ytResults = await ytSearch(q);
+      const vid = ytResults.videos?.[0];
+      if (vid?.url) {
+        const ytdl = new Ytdl();
+        const info = await ytdl.getInfo(vid.url);
+        const format = chooseFormat(info.formats, {
+          quality: 'highestaudio',
+          filter: (f: any) => Boolean(f?.hasAudio),
+        });
+        if (format?.url) {
+          return {
+            url: format.url,
+            title: vid.title || q,
+            subtitle: vid.author?.name || `بصوت ${reciter.nameAr}`,
+            kind: 'quran',
+            source: 'YouTube Quran',
+          };
+        }
+      }
+    } catch {
+      // fall through to default Surah Al-Kahf only if explicitly asked for general quran
+    }
+
     return {
-      url: `${reciter.baseUrl}/${padded}.mp3`,
-      title: `سورة ${surah.nameAr}`,
+      url: `${reciter.baseUrl}/018.mp3`,
+      title: 'سورة الكهف',
       subtitle: `بصوت القارئ ${reciter.nameAr}`,
       kind: 'quran',
       source: 'mp3quran.net',
@@ -1940,15 +2559,29 @@ async function resolveStreamUrl(
     const effectiveQuery = resolvedTitle || q;
     if (isQuranQuery(effectiveQuery, explicitKind)) {
       const reciter = findReciter(effectiveQuery);
-      const surah = findSurah(effectiveQuery) ?? { number: 18, nameAr: 'الكهف' };
-      const padded = String(surah.number).padStart(3, '0');
-      return {
-        url: `${reciter.baseUrl}/${padded}.mp3`,
-        title: `سورة ${surah.nameAr}`,
-        subtitle: `بصوت القارئ ${reciter.nameAr} (${resolvedTitle || 'تلاوة قرآنية'})`,
-        kind: 'quran',
-        source: 'mp3quran.net',
-      };
+      const specificAyah = parseSpecificAyahRequest(effectiveQuery);
+      if (specificAyah) {
+        const sPad = String(specificAyah.surah).padStart(3, '0');
+        const aPad = String(specificAyah.ayah).padStart(3, '0');
+        return {
+          url: `https://everyayah.com/data/${reciter.everyAyahFolder}/${sPad}${aPad}.mp3`,
+          title: specificAyah.label,
+          subtitle: `بصوت القارئ ${reciter.nameAr}`,
+          kind: 'quran',
+          source: 'everyayah.com',
+        };
+      }
+      const surah = findSurah(effectiveQuery);
+      if (surah) {
+        const padded = String(surah.number).padStart(3, '0');
+        return {
+          url: `${reciter.baseUrl}/${padded}.mp3`,
+          title: `سورة ${surah.nameAr}`,
+          subtitle: `بصوت القارئ ${reciter.nameAr} (${resolvedTitle || 'تلاوة قرآنية'})`,
+          kind: 'quran',
+          source: 'mp3quran.net',
+        };
+      }
     }
 
     // Try @distube/ytdl-core direct audio stream format
@@ -1978,9 +2611,41 @@ async function resolveStreamUrl(
   }
 
   const cleanedMusicQuery = searchQuery
-    .replace(/(شغل|اسمعني|موسيقي|موسيقى|اغنيه|أغنية|اغاني|أغاني|انشوده|أنشودة|تراك|play|music|song|track)/gi, ' ')
+    .replace(/(شغل|اسمعني|موسيقي|موسيقى|اغنيه|أغنية|اغاني|أغاني|انشوده|أنشودة|تراك|من\s*يوتيوب|على\s*يوتيوب|يوتيوب|play|music|song|track|from\s*youtube|youtube)/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim() || searchQuery;
+
+  // FIRST: Search YouTube directly via yt-search + @distube/ytdl-core for ANY requested song/video!
+  try {
+    const ytRes = await ytSearch(cleanedMusicQuery);
+    const candidates = (ytRes.videos || []).slice(0, 3);
+    if (candidates.length > 0) {
+      const ytdl = new Ytdl();
+      for (const vid of candidates) {
+        if (!vid?.url) continue;
+        try {
+          const info = await ytdl.getInfo(vid.url);
+          const format = chooseFormat(info.formats, {
+            quality: 'highestaudio',
+            filter: (f: any) => Boolean(f?.hasAudio),
+          });
+          if (format?.url) {
+            return {
+              url: format.url,
+              title: vid.title || cleanedMusicQuery,
+              subtitle: vid.author?.name || 'YouTube',
+              kind: isQuranQuery(vid.title || '', explicitKind) ? 'quran' : 'music',
+              source: 'YouTube',
+            };
+          }
+        } catch {
+          // try next YouTube result
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[STAR VICE Voice] YouTube search fallback:', err instanceof Error ? err.message : err);
+  }
 
   try {
     const audiusRes = await fetch(
@@ -2143,7 +2808,13 @@ export async function playAudioInGuild(
   guild: Guild,
   query: string,
   explicitKind?: string,
-  options?: { enqueue?: boolean; queries?: string[]; count?: number; reciter?: string }
+  options?: {
+    enqueue?: boolean;
+    queries?: string[];
+    count?: number;
+    reciter?: string;
+    targetVoiceChannelId?: string;
+  }
 ): Promise<{
   ok: boolean;
   error?: string;
@@ -2152,12 +2823,27 @@ export async function playAudioInGuild(
   queuedTitles?: string[];
   totalQueued?: number;
 }> {
+  // Auto-join explicit target voice channel if specified (e.g. "شغل هذا الملف في روم موسيقى")
+  if (options?.targetVoiceChannelId) {
+    const targetVc =
+      guild.channels.cache.get(options.targetVoiceChannelId) ??
+      (await guild.channels.fetch(options.targetVoiceChannelId).catch(() => null));
+    if (targetVc && targetVc.isVoiceBased()) {
+      const joinedTarget = await joinGuildVoiceChannel(guild, targetVc, false);
+      if (!joinedTarget.ok) {
+        return { ok: false, error: `تعذر دخول الروم الصوتي المحدد: ${joinedTarget.error}` };
+      }
+    } else {
+      return { ok: false, error: 'لم أجد الروم الصوتي المحدد لتشغيل الملف فيه.' };
+    }
+  }
+
   const voiceState = isBotInVoiceChannel(guild);
   if (!voiceState.connected || !voiceState.channelId) {
     return {
       ok: false,
       needsVoiceFirst: true,
-      error: 'ادخل روم صوتي وقل «ادخل الروم الصوتي» أولاً.',
+      error: 'ادخل روم صوتي وقل «ادخل الروم الصوتي» أولاً أو حدد اسم الروم الصوتي.',
     };
   }
 
@@ -2313,8 +2999,10 @@ export function interruptVoiceOutputInGuild(guildId: string): boolean {
   const session = sessions.get(guildId);
   if (!session) return false;
   session.ttsRunId++;
+  session.voiceTurnQueue = [];
   session.isSpeakingTts = false;
   session.speakingTtsStartedAt = 0;
+  session.expectedTtsDurationMs = 0;
   if (session.ttsFfmpeg) {
     try {
       session.ttsFfmpeg.kill('SIGKILL');
@@ -2325,3 +3013,349 @@ export function interruptVoiceOutputInGuild(guildId: string): boolean {
   }
   return true;
 }
+
+// ==========================================
+// NATIVE DISCORD VOICE MESSAGES (REAL PLAYABLE OGG/OPUS WAVEFORM BUBBLE)
+// ==========================================
+
+function computeDiscordWaveformBase64(pcm48kStereoS16: Buffer, buckets = 256): string {
+  const bytesPerFrame = 4; // 2 channels * 2 bytes (s16le)
+  const totalFrames = Math.floor(pcm48kStereoS16.length / bytesPerFrame);
+  const waveform = new Uint8Array(buckets);
+  if (totalFrames <= 0) {
+    return Buffer.from(waveform).toString('base64');
+  }
+
+  let maxRms = 1;
+  const rmsValues = new Float64Array(buckets);
+  for (let b = 0; b < buckets; b++) {
+    const startFrame = Math.floor((b * totalFrames) / buckets);
+    const endFrame = Math.max(startFrame + 1, Math.floor(((b + 1) * totalFrames) / buckets));
+    // Sample up to 400 frames per bucket for speed
+    const step = Math.max(1, Math.floor((endFrame - startFrame) / 400));
+    let sumSq = 0;
+    let count = 0;
+    for (let f = startFrame; f < endFrame && f < totalFrames; f += step) {
+      const s = pcm48kStereoS16.readInt16LE(f * bytesPerFrame);
+      sumSq += s * s;
+      count++;
+    }
+    const rms = count > 0 ? Math.sqrt(sumSq / count) : 0;
+    rmsValues[b] = rms;
+    if (rms > maxRms) maxRms = rms;
+  }
+
+  for (let b = 0; b < buckets; b++) {
+    const scaled = Math.round((rmsValues[b] / maxRms) * 245);
+    waveform[b] = Math.max(6, Math.min(255, scaled));
+  }
+  return Buffer.from(waveform).toString('base64');
+}
+
+function encodePcmToOggOpus(
+  pcm48kStereoS16: Buffer,
+  options?: { isMusic?: boolean }
+): Promise<Buffer> {
+  const isMusic = Boolean(options?.isMusic);
+  return new Promise((resolve, reject) => {
+    const ff = spawn(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        's16le',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-i',
+        'pipe:0',
+        '-ac',
+        isMusic ? '2' : '1',
+        '-c:a',
+        'libopus',
+        '-b:a',
+        isMusic ? '96k' : '48k',
+        '-application',
+        isMusic ? 'audio' : 'voip',
+        '-f',
+        'ogg',
+        'pipe:1',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+
+    const chunks: Buffer[] = [];
+    let errText = '';
+    const timeout = setTimeout(() => {
+      try {
+        ff.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      reject(new Error('OGG/Opus encoding timed out'));
+    }, 30_000);
+
+    ff.stdout.on('data', (d: Buffer) => chunks.push(d));
+    ff.stderr.on('data', (d: Buffer) => {
+      if (errText.length < 400) errText += d.toString('utf8');
+    });
+    ff.on('error', (err) => {
+      clearTimeout(timeout);
+      reject(err);
+    });
+    ff.on('close', (code) => {
+      clearTimeout(timeout);
+      const out = Buffer.concat(chunks);
+      if (code === 0 && out.length > 200) {
+        resolve(out);
+      } else {
+        reject(new Error(errText.trim() || `ffmpeg opus failed (code ${code})`));
+      }
+    });
+
+    ff.stdin.on('error', () => {
+      // ignore EPIPE if process exits early
+    });
+    ff.stdin.end(pcm48kStereoS16);
+  });
+}
+
+export function encodePcmToMp3Buffer(pcm48kStereoS16: Buffer): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const ff = spawn(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        's16le',
+        '-ar',
+        '48000',
+        '-ac',
+        '2',
+        '-i',
+        'pipe:0',
+        '-c:a',
+        'libmp3lame',
+        '-b:a',
+        '192k',
+        '-f',
+        'mp3',
+        'pipe:1',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+    const chunks: Buffer[] = [];
+    let errText = '';
+    ff.stdout.on('data', (d: Buffer) => chunks.push(d));
+    ff.stderr.on('data', (d: Buffer) => {
+      if (errText.length < 400) errText += d.toString('utf8');
+    });
+    ff.on('error', reject);
+    ff.on('close', (code) => {
+      const out = Buffer.concat(chunks);
+      if (code === 0 && out.length > 200) resolve(out);
+      else reject(new Error(errText.trim() || `ffmpeg mp3 failed (code ${code})`));
+    });
+    ff.stdin.on('error', () => {});
+    ff.stdin.end(pcm48kStereoS16);
+  });
+}
+
+export async function convertMediaBufferTo48kStereoPcm(
+  mediaBuffer: Buffer,
+  options?: { maxDurationSeconds?: number; startAtSeconds?: number; fadeInOut?: boolean }
+): Promise<Buffer> {
+  const maxSecs = Math.max(3, Math.min(90, Math.round(options?.maxDurationSeconds ?? 42)));
+  const startSecs = Math.max(0, Math.round(options?.startAtSeconds ?? 0));
+  const tempIn = path.join(
+    '/tmp',
+    `tiro_conv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.media`
+  );
+  try {
+    fs.writeFileSync(tempIn, mediaBuffer);
+    const rawPcm = await new Promise<Buffer>((resolve, reject) => {
+      const args = [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        ...(startSecs > 0 ? ['-ss', String(startSecs)] : []),
+        '-i',
+        tempIn,
+        '-t',
+        String(maxSecs),
+        '-vn',
+        '-ac',
+        '2',
+        '-ar',
+        '48000',
+        '-f',
+        's16le',
+        'pipe:1',
+      ];
+      const ff = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const chunks: Buffer[] = [];
+      let errText = '';
+      ff.stdout.on('data', (d: Buffer) => chunks.push(d));
+      ff.stderr.on('data', (d: Buffer) => {
+        if (errText.length < 400) errText += d.toString('utf8');
+      });
+      ff.on('error', reject);
+      ff.on('close', (code) => {
+        const out = Buffer.concat(chunks);
+        if (out.length >= 4000) resolve(out);
+        else reject(new Error(errText.trim() || `FFmpeg decode failed (code ${code})`));
+      });
+    });
+
+    if (options?.fadeInOut !== false && rawPcm.length >= 48_000) {
+      const totalSamples = Math.floor(rawPcm.length / 4);
+      const fadeInSamples = Math.min(totalSamples, Math.floor(48_000 * 0.35));
+      const fadeOutSamples = Math.min(totalSamples, Math.floor(48_000 * 1.2));
+      for (let i = 0; i < fadeInSamples; i++) {
+        const g = i / fadeInSamples;
+        const l = Math.round(rawPcm.readInt16LE(i * 4) * g);
+        const r = Math.round(rawPcm.readInt16LE(i * 4 + 2) * g);
+        rawPcm.writeInt16LE(Math.max(-32768, Math.min(32767, l)), i * 4);
+        rawPcm.writeInt16LE(Math.max(-32768, Math.min(32767, r)), i * 4 + 2);
+      }
+      for (let j = 0; j < fadeOutSamples; j++) {
+        const idx = totalSamples - 1 - j;
+        if (idx < 0) break;
+        const g = j / fadeOutSamples;
+        const l = Math.round(rawPcm.readInt16LE(idx * 4) * g);
+        const r = Math.round(rawPcm.readInt16LE(idx * 4 + 2) * g);
+        rawPcm.writeInt16LE(Math.max(-32768, Math.min(32767, l)), idx * 4);
+        rawPcm.writeInt16LE(Math.max(-32768, Math.min(32767, r)), idx * 4 + 2);
+      }
+    }
+    return rawPcm;
+  } finally {
+    try {
+      if (fs.existsSync(tempIn)) fs.unlinkSync(tempIn);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function synthesizeTtsPcm48k(
+  text: string,
+  options?: { voiceStyle?: string; voiceName?: TiroVoiceName }
+): Promise<Buffer> {
+  const spoken = cleanTextForVoiceExplanation(text).slice(0, 1200);
+  if (!spoken) throw new Error('النص فارغ.');
+  const fixedVoice = options?.voiceName || getFixedBotVoiceName();
+  const audio = await generateTtsAudioBuffer(spoken, fixedVoice, options?.voiceStyle);
+  return convertTo48kStereoPcm(audio.buffer, audio.inputArgs);
+}
+
+/**
+ * Mixes spoken voice over background music cleanly (ducks music behind speech, swells afterward).
+ */
+export function mixVoiceOverMusicPcm(voicePcm: Buffer, musicPcm: Buffer): Buffer {
+  const voiceSamples = Math.floor(voicePcm.length / 4);
+  const musicSamples = Math.floor(musicPcm.length / 4);
+  const outSamples = Math.max(voiceSamples, musicSamples);
+  const out = Buffer.alloc(outSamples * 4);
+
+  for (let i = 0; i < outSamples; i++) {
+    const hasVoice = i < voiceSamples;
+    const vxL = hasVoice ? voicePcm.readInt16LE(i * 4) : 0;
+    const vxR = hasVoice ? voicePcm.readInt16LE(i * 4 + 2) : 0;
+    const mIdx = i % Math.max(1, musicSamples);
+    const mxL = musicSamples > 0 ? musicPcm.readInt16LE(mIdx * 4) : 0;
+    const mxR = musicSamples > 0 ? musicPcm.readInt16LE(mIdx * 4 + 2) : 0;
+
+    // Duck music smoothly when speech is active (~0.24), bring music up smoothly right after speech (~0.75)
+    const musicGain = hasVoice ? 0.24 : 0.72;
+    const sumL = Math.round(Math.tanh((vxL * 1.05 + mxL * musicGain) / 32768) * 32000);
+    const sumR = Math.round(Math.tanh((vxR * 1.05 + mxR * musicGain) / 32768) * 32000);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, sumL)), i * 4);
+    out.writeInt16LE(Math.max(-32768, Math.min(32767, sumR)), i * 4 + 2);
+  }
+  return out;
+}
+
+export async function sendPcmAsDiscordVoiceMessage(
+  client: Client,
+  channelId: string,
+  pcm48kStereoS16: Buffer,
+  options?: { replyToMessageId?: string; isMusic?: boolean }
+): Promise<{ ok: boolean; durationSecs?: number; messageId?: string; error?: string }> {
+  try {
+    if (pcm48kStereoS16.length < 4000) {
+      return { ok: false, error: 'تعذر توليد مقطع صوتي صالح.' };
+    }
+
+    const durationSecs = Number(Math.max(0.5, pcm48kStereoS16.length / (48000 * 2 * 2)).toFixed(2));
+    const waveform = computeDiscordWaveformBase64(pcm48kStereoS16, 256);
+    const oggBuffer = await encodePcmToOggOpus(pcm48kStereoS16, { isMusic: options?.isMusic });
+
+    // Discord official native Voice Message: flags = 8192 (MessageFlags.IsVoiceMessage)
+    const payload: Record<string, unknown> = {
+      flags: 8192,
+      attachments: [
+        {
+          id: '0',
+          filename: 'voice-message.ogg',
+          duration_secs: durationSecs,
+          waveform,
+        },
+      ],
+    };
+    if (options?.replyToMessageId && /^\d{17,21}$/.test(options.replyToMessageId)) {
+      payload.message_reference = { message_id: options.replyToMessageId };
+    }
+
+    const result = (await client.rest.post(Routes.channelMessages(channelId), {
+      body: payload,
+      files: [
+        {
+          name: 'voice-message.ogg',
+          data: oggBuffer,
+          contentType: 'audio/ogg',
+        },
+      ],
+    })) as { id?: string };
+
+    return { ok: true, durationSecs, messageId: result?.id };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export async function sendDiscordVoiceMessage(
+  client: Client,
+  channelId: string,
+  text: string,
+  options?: { replyToMessageId?: string; voiceStyle?: string; voiceName?: TiroVoiceName }
+): Promise<{ ok: boolean; durationSecs?: number; messageId?: string; error?: string }> {
+  const spoken = cleanTextForVoiceExplanation(text).slice(0, 1200);
+  if (!spoken) {
+    return { ok: false, error: 'النص المطلوب تحويله إلى رسالة صوتية فارغ.' };
+  }
+
+  try {
+    const fixedVoice = options?.voiceName || getFixedBotVoiceName();
+    const audio = await generateTtsAudioBuffer(spoken, fixedVoice, options?.voiceStyle);
+    const pcm = await convertTo48kStereoPcm(audio.buffer, audio.inputArgs);
+    return await sendPcmAsDiscordVoiceMessage(client, channelId, pcm, {
+      replyToMessageId: options?.replyToMessageId,
+      isMusic: false,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+

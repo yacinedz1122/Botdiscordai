@@ -2,7 +2,7 @@ import type { Request } from 'express';
 import multer from 'multer';
 import { Routes, type Client, type Guild } from 'discord.js';
 import { db, getSetting, setSetting, recordImageHistory } from './db.ts';
-import { getDiscordClient } from './discordBot.ts';
+import { getDiscordClient, restartDiscordBot } from './discordBot.ts';
 import { getLastGeneratedImage } from './discordStudio.ts';
 
 const upload = multer({
@@ -18,7 +18,12 @@ const upload = multer({
 
 export const uploadAvatarMiddleware = upload.single('avatar');
 
-export { getBotMasterInfo, isCallerBotMaster, type BotMasterInfo } from './db.ts';
+export {
+  getBotMasterInfo,
+  isCallerBotMaster,
+  redactPrivateEmails,
+  type BotMasterInfo,
+} from './db.ts';
 
 /**
  * Extract invite code from user text or URL.
@@ -259,11 +264,178 @@ export async function setGlobalBotAvatar(
   }
 }
 
+export async function setGlobalBotBanner(
+  bannerBuffer: Buffer | null,
+  appliedBy = 'system'
+): Promise<{ ok: boolean; error?: string }> {
+  const client = getDiscordClient();
+  if (!client || !client.user) {
+    return { ok: false, error: 'بوت ديسكورد غير متصل حالياً.' };
+  }
+  try {
+    const body = bannerBuffer
+      ? { banner: bufferToDataUri(bannerBuffer) }
+      : { banner: null };
+    await client.rest.patch(Routes.user('@me'), { body });
+    if (bannerBuffer) {
+      setSetting('global_bot_banner', `set_by:${appliedBy}:${Date.now()}`);
+    } else {
+      setSetting('global_bot_banner', '');
+    }
+    return { ok: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('429') || msg.toLowerCase().includes('rate limit') || msg.toLowerCase().includes('fast')) {
+      return {
+        ok: false,
+        error: 'ديسكورد يفرض حداً مؤقتاً لتغيير بنر البوت. انتظر بضع دقائق وحاول مرة أخرى.',
+      };
+    }
+    return { ok: false, error: `فشل تحديث بنر البوت: ${msg}` };
+  }
+}
+
+export type BotPresenceStatus = 'online' | 'idle' | 'dnd' | 'invisible';
+export type BotActivityKind = 'playing' | 'streaming' | 'watching' | 'listening' | 'competing' | 'custom';
+
+const ACTIVITY_TYPE_MAP: Record<BotActivityKind | 'streaming', number> = {
+  playing: 0,
+  streaming: 1,
+  listening: 2,
+  watching: 3,
+  custom: 4,
+  competing: 5,
+};
+
+export function setGlobalBotPresence(input: {
+  status?: BotPresenceStatus;
+  activityText?: string | null;
+  activityType?: BotActivityKind;
+  activityUrl?: string | null;
+  isMobile?: boolean;
+}): { ok: boolean; error?: string; status?: BotPresenceStatus; activityText?: string } {
+  const client = getDiscordClient();
+  if (!client || !client.user) {
+    return { ok: false, error: 'بوت ديسكورد غير متصل حالياً.' };
+  }
+
+  if (input.isMobile !== undefined) {
+    const prevMobile = getSetting('global_bot_mobile_mode') === 'true';
+    const newMobile = Boolean(input.isMobile);
+    setSetting('global_bot_mobile_mode', newMobile ? 'true' : 'false');
+    if (prevMobile !== newMobile) {
+      void restartDiscordBot().catch(() => {});
+    }
+  }
+
+  const savedStatus = (getSetting('global_bot_status') || 'online') as BotPresenceStatus;
+  const status: BotPresenceStatus =
+    input.status && ['online', 'idle', 'dnd', 'invisible'].includes(input.status)
+      ? input.status
+      : savedStatus;
+
+  let activityType: BotActivityKind =
+    input.activityType && input.activityType in ACTIVITY_TYPE_MAP
+      ? input.activityType
+      : ((getSetting('global_bot_activity_type') || 'custom') as BotActivityKind);
+
+  let activityText =
+    input.activityText !== undefined
+      ? (input.activityText || '').trim().slice(0, 128)
+      : getSetting('global_bot_activity_text') || '';
+
+  const rawUrl = (input.activityUrl || '').trim();
+  const twitchUrlMatch =
+    rawUrl.match(/(?:https?:\/\/)?(?:www\.)?twitch\.tv\/([a-zA-Z0-9_]+)/i) ||
+    activityText.match(/(?:https?:\/\/)?(?:www\.)?twitch\.tv\/([a-zA-Z0-9_]+)/i);
+
+  let finalActivityUrl: string | undefined = undefined;
+  if (twitchUrlMatch) {
+    finalActivityUrl = `https://www.twitch.tv/${twitchUrlMatch[1]}`;
+    if (!activityText || activityText.startsWith('http')) {
+      activityText = twitchUrlMatch[1];
+    }
+  } else if (rawUrl) {
+    finalActivityUrl = rawUrl;
+  }
+
+  const isStreaming = Boolean(finalActivityUrl) || activityType === 'streaming';
+  const finalType = isStreaming ? 'streaming' : activityType;
+
+  const activities = activityText
+    ? [
+        finalType === 'custom'
+          ? { name: activityText, state: activityText, type: ACTIVITY_TYPE_MAP.custom }
+          : {
+              name: activityText,
+              type: ACTIVITY_TYPE_MAP[finalType as BotActivityKind | 'streaming'] ?? 0,
+              ...(finalActivityUrl ? { url: finalActivityUrl } : {}),
+            },
+      ]
+    : [];
+
+  try {
+    client.user.setPresence({ status, activities });
+    setSetting('global_bot_status', status);
+    setSetting('global_bot_activity_type', finalType);
+    setSetting('global_bot_activity_text', activityText);
+    setSetting('global_bot_activity_url', finalActivityUrl || '');
+    const mobileChanged = input.isMobile !== undefined;
+    return {
+      ok: true,
+      status,
+      activityText,
+      ...(mobileChanged
+        ? {
+            note: 'تم تفعيل وضع الجوال (علامة الهاتف 📱) وإعادة اتصال البوت بالديسكورد بنجاح.',
+          }
+        : {}),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `فشل تحديث حالة البوت: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+}
+
+export function restoreGlobalBotPresence(readyClient: Client<true>): void {
+  try {
+    const status = (getSetting('global_bot_status') || 'online') as BotPresenceStatus;
+    const activityType = (getSetting('global_bot_activity_type') || 'custom') as BotActivityKind;
+    const activityText = (getSetting('global_bot_activity_text') || '').trim();
+    const activityUrl = (getSetting('global_bot_activity_url') || '').trim();
+    const isStreaming = activityType === 'streaming' || Boolean(activityUrl);
+
+    const activities = activityText
+      ? [
+          activityType === 'custom'
+            ? { name: activityText, state: activityText, type: ACTIVITY_TYPE_MAP.custom }
+            : {
+                name: activityText,
+                type: ACTIVITY_TYPE_MAP[isStreaming ? 'streaming' : activityType] ?? 0,
+                ...(activityUrl ? { url: activityUrl } : {}),
+              },
+        ]
+      : [];
+    readyClient.user.setPresence({
+      status: ['online', 'idle', 'dnd', 'invisible'].includes(status) ? status : 'online',
+      activities,
+    });
+  } catch {
+    // non-fatal
+  }
+}
+
 export async function updateGlobalBotIdentity(input: {
   username?: string;
   avatarBuffer?: Buffer;
+  bannerBuffer?: Buffer | null;
   bio?: string;
-}): Promise<{ ok: boolean; error?: string; username?: string; avatarUrl?: string }> {
+  status?: BotPresenceStatus;
+  activityText?: string | null;
+  activityType?: BotActivityKind;
+}): Promise<{ ok: boolean; error?: string; username?: string; avatarUrl?: string; updatedFields?: string[] }> {
   const client = getDiscordClient();
   if (!client || !client.user) {
     return { ok: false, error: 'بوت ديسكورد غير متصل حالياً.' };
@@ -294,10 +466,40 @@ export async function updateGlobalBotIdentity(input: {
     updatedFields.push('صورة البروفايل (avatar)');
   }
 
+  if (input.bannerBuffer !== undefined) {
+    const bannerRes = await setGlobalBotBanner(input.bannerBuffer);
+    if (!bannerRes.ok) {
+      return { ok: false, error: bannerRes.error };
+    }
+    updatedFields.push(input.bannerBuffer ? 'بنر البروفايل (banner)' : 'إزالة بنر البروفايل');
+  }
+
   if (typeof input.bio === 'string') {
-    const bio = input.bio.trim().slice(0, 190);
+    const bio = input.bio.trim().slice(0, 400);
+    try {
+      await client.rest.patch(Routes.currentApplication(), {
+        body: { description: bio },
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        error: `فشل تحديث بايو البوت في ديسكورد: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
     setSetting('global_bot_bio', bio);
-    updatedFields.push('البايو (bio)');
+    updatedFields.push('البايو (bio / About Me)');
+  }
+
+  if (input.status !== undefined || input.activityText !== undefined || input.activityType !== undefined) {
+    const presRes = setGlobalBotPresence({
+      status: input.status,
+      activityText: input.activityText,
+      activityType: input.activityType,
+    });
+    if (!presRes.ok) {
+      return { ok: false, error: presRes.error };
+    }
+    updatedFields.push('حالة البروفايل (status/activity)');
   }
 
   if (updatedFields.length === 0) {
@@ -309,6 +511,7 @@ export async function updateGlobalBotIdentity(input: {
     ok: true,
     username: user.username,
     avatarUrl: currentAvatar,
+    updatedFields,
   };
 }
 
@@ -316,6 +519,8 @@ export function getGlobalBotIdentityInfo(): {
   username: string;
   avatarUrl: string;
   bio: string;
+  status: string;
+  activityText: string;
 } {
   const client = getDiscordClient();
   const user = client?.user;
@@ -323,6 +528,8 @@ export function getGlobalBotIdentityInfo(): {
     username: user?.username || getSetting('global_bot_username') || 'Tiro',
     avatarUrl: user?.displayAvatarURL({ size: 512, extension: 'png' }) || getSetting('global_bot_avatar') || '',
     bio: getSetting('global_bot_bio') || 'STAR VICE AI Assistant',
+    status: getSetting('global_bot_status') || 'online',
+    activityText: getSetting('global_bot_activity_text') || '',
   };
 }
 

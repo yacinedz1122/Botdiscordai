@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import Database from 'better-sqlite3';
 import { seedHistoricalArchive } from './historicalArchive.ts';
@@ -101,10 +102,319 @@ export interface AiActivityLogRecord {
 }
 
 const DB_PATH = path.resolve(process.cwd(), 'starvice.db');
-export const db = new Database(DB_PATH);
+const BACKUP_DIR = path.resolve(process.cwd(), 'backups');
 
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+let lastBackupAt: string | null = null;
+let lastIntegrityOk = true;
+let lastIntegrityCheckAt: string | null = null;
+let recoveryCount = 0;
+
+export function isSqliteCorruptionError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /malformed|SQLITE_CORRUPT|SQLITE_NOTADB|disk image/i.test(msg);
+}
+
+function applySafePragmas(instance: Database.Database): void {
+  instance.pragma('busy_timeout = 10000');
+  try {
+    instance.pragma('journal_mode = WAL');
+  } catch {
+    // fallback if WAL cannot be toggled
+  }
+  // FULL sync + disabled mmap prevents torn schema pages on abrupt container restarts (SIGKILL)
+  instance.pragma('synchronous = FULL');
+  instance.pragma('wal_autocheckpoint = 200');
+  instance.pragma('temp_store = MEMORY');
+  instance.pragma('cache_size = -16000'); // 16 MB page cache
+  try {
+    instance.pragma('mmap_size = 0');
+  } catch {
+    // ignore
+  }
+  instance.pragma('foreign_keys = ON');
+}
+
+function backupCorruptFiles(dbPath: string): void {
+  try {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const dir = path.join(BACKUP_DIR, `auto_recovery_${stamp}`);
+    fs.mkdirSync(dir, { recursive: true });
+    for (const ext of ['', '-wal', '-shm']) {
+      const f = `${dbPath}${ext}`;
+      if (fs.existsSync(f)) {
+        fs.copyFileSync(f, path.join(dir, path.basename(f)));
+      }
+    }
+    console.warn(`[DB Self-Heal] Saved snapshot of damaged DB to ${dir}`);
+  } catch (err) {
+    console.warn('[DB Self-Heal] Failed saving backup snapshot:', err);
+  }
+}
+
+function salvageIntoCleanDb(srcPath: string, dstPath: string): { ok: boolean; salvagedRows: number } {
+  if (fs.existsSync(dstPath)) {
+    fs.rmSync(dstPath, { force: true });
+  }
+  const src = new Database(srcPath, { readonly: true });
+  const dst = new Database(dstPath);
+  let salvagedRows = 0;
+
+  let ok = false;
+  try {
+    dst.pragma('foreign_keys = OFF');
+    let schemaRows: Array<{ type: string; name: string; sql: string }> = [];
+    try {
+      schemaRows = src
+        .prepare(
+          `SELECT type, name, sql FROM sqlite_master
+           WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+           ORDER BY CASE type WHEN 'table' THEN 1 WHEN 'index' THEN 2 ELSE 3 END`
+        )
+        .all() as Array<{ type: string; name: string; sql: string }>;
+    } catch {
+      // Retry reading raw schema table if SQLite refuses schema parse due to a damaged index/trigger
+      src.pragma('writable_schema = ON');
+      schemaRows = src
+        .prepare(
+          `SELECT type, name, sql FROM sqlite_schema
+           WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+           ORDER BY CASE type WHEN 'table' THEN 1 WHEN 'index' THEN 2 ELSE 3 END`
+        )
+        .all() as Array<{ type: string; name: string; sql: string }>;
+    }
+
+    for (const row of schemaRows) {
+      if (row.type === 'table') {
+        try {
+          dst.exec(row.sql);
+        } catch {
+          // continue
+        }
+      }
+    }
+
+    for (const row of schemaRows) {
+      if (row.type !== 'table') continue;
+      const safeName = `"${row.name.replace(/"/g, '""')}"`;
+      let cols: string[] = [];
+      try {
+        cols = (src.prepare(`PRAGMA table_info(${safeName})`).all() as Array<{ name: string }>).map(
+          (c) => c.name
+        );
+      } catch {
+        continue;
+      }
+      if (cols.length === 0) continue;
+      const colList = cols.map((c) => `"${c.replace(/"/g, '""')}"`).join(', ');
+      const placeholders = cols.map(() => '?').join(', ');
+      const insertStmt = dst.prepare(
+        `INSERT OR REPLACE INTO ${safeName} (${colList}) VALUES (${placeholders})`
+      );
+
+      try {
+        const allRows = src.prepare(`SELECT ${colList} FROM ${safeName}`).all() as Record<
+          string,
+          unknown
+        >[];
+        const tx = dst.transaction((items: Record<string, unknown>[]) => {
+          for (const item of items) {
+            insertStmt.run(...cols.map((c) => item[c]));
+          }
+        });
+        tx(allRows);
+        salvagedRows += allRows.length;
+      } catch {
+        // Row-by-row salvage fallback for a damaged table
+        let maxId = 1500;
+        try {
+          const m = src.prepare(`SELECT MAX(rowid) as m FROM ${safeName}`).get() as
+            | { m: number | null }
+            | undefined;
+          if (m?.m && m.m > 0) maxId = Math.min(m.m + 100, 50_000);
+        } catch {
+          // keep bounded scan
+        }
+        const getOne = src.prepare(`SELECT ${colList} FROM ${safeName} WHERE rowid = ?`);
+        for (let rid = 1; rid <= maxId; rid++) {
+          try {
+            const item = getOne.get(rid) as Record<string, unknown> | undefined;
+            if (item) {
+              insertStmt.run(...cols.map((c) => item[c]));
+              salvagedRows += 1;
+            }
+          } catch {
+            // skip unreadable row
+          }
+        }
+      }
+    }
+
+    for (const row of schemaRows) {
+      if (row.type === 'index' || row.type === 'trigger') {
+        try {
+          dst.exec(row.sql);
+        } catch {
+          // continue
+        }
+      }
+    }
+
+    try {
+      const seqs = src.prepare('SELECT name, seq FROM sqlite_sequence').all() as Array<{
+        name: string;
+        seq: number;
+      }>;
+      for (const s of seqs) {
+        try {
+          const safe = `"${s.name.replace(/"/g, '""')}"`;
+          const cur = dst.prepare(`SELECT COALESCE(MAX(rowid), 0) as m FROM ${safe}`).get() as {
+            m: number;
+          };
+          dst.prepare('DELETE FROM sqlite_sequence WHERE name = ?').run(s.name);
+          dst.prepare('INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)').run(
+            s.name,
+            Math.max(s.seq || 0, cur?.m || 0)
+          );
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore if sqlite_sequence missing
+    }
+
+    dst.exec('VACUUM');
+    const ic = dst.pragma('integrity_check', { simple: true });
+    ok = ic === 'ok';
+    return { ok, salvagedRows };
+  } catch (err) {
+    console.error('[DB Self-Heal] Salvage failed:', err instanceof Error ? err.message : err);
+    return { ok: false, salvagedRows };
+  } finally {
+    try {
+      src.close();
+    } catch {
+      // ignore
+    }
+    try {
+      dst.close();
+    } catch {
+      // ignore
+    }
+    if (!ok) {
+      for (const ext of ['', '-wal', '-shm']) {
+        try {
+          if (fs.existsSync(`${dstPath}${ext}`)) fs.rmSync(`${dstPath}${ext}`, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+}
+
+function openAndHealDatabase(dbPath: string): Database.Database {
+  const verifyInstance = (candidate: Database.Database): 'ok' | 'busy' | 'corrupt' => {
+    try {
+      candidate.pragma('busy_timeout = 10000');
+      const qc = candidate.pragma('quick_check(1)', { simple: true });
+      return qc === 'ok' ? 'ok' : 'corrupt';
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || '');
+      if (/SQLITE_BUSY|SQLITE_LOCKED|database is locked|busy/i.test(msg)) {
+        return 'busy';
+      }
+      return isSqliteCorruptionError(err) ? 'corrupt' : 'busy';
+    }
+  };
+
+  try {
+    const candidate = new Database(dbPath);
+    const status = verifyInstance(candidate);
+    if (status === 'ok' || status === 'busy') {
+      // Never treat SQLITE_BUSY / locked contention as corruption!
+      applySafePragmas(candidate);
+      lastIntegrityOk = status === 'ok';
+      lastIntegrityCheckAt = new Date().toISOString();
+      if (status === 'busy') {
+        console.warn('[DB Self-Heal] Database temporarily busy during startup check; proceeding safely without overwriting.');
+      }
+      return candidate;
+    }
+    candidate.close();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    if (!isSqliteCorruptionError(err)) {
+      console.error('[DB Self-Heal] Initial open failed (non-corruption):', msg);
+      const retry = new Database(dbPath);
+      applySafePragmas(retry);
+      return retry;
+    }
+    console.error('[DB Self-Heal] Initial open failed:', msg);
+  }
+
+  // Self-healing path: snapshot damaged files, salvage rows cleanly, and swap in
+  console.warn('[DB Self-Heal] Detected SQLite corruption! Starting automatic recovery...');
+  recoveryCount += 1;
+  backupCorruptFiles(dbPath);
+
+  const tempClean = `${dbPath}.repaired.tmp`;
+  const salvaged = salvageIntoCleanDb(dbPath, tempClean);
+  if (salvaged.ok && fs.existsSync(tempClean)) {
+    for (const ext of ['-wal', '-shm']) {
+      if (fs.existsSync(`${dbPath}${ext}`)) {
+        fs.rmSync(`${dbPath}${ext}`, { force: true });
+      }
+    }
+    fs.renameSync(tempClean, dbPath);
+    console.log(`[DB Self-Heal] Recovered ${salvaged.salvagedRows} rows cleanly into fresh starvice.db!`);
+    const healed = new Database(dbPath);
+    applySafePragmas(healed);
+    lastIntegrityOk = true;
+    lastIntegrityCheckAt = new Date().toISOString();
+    return healed;
+  }
+
+  // Fallback: try restoring from latest verified rolling backup if salvage failed
+  const latestBackup = path.join(BACKUP_DIR, 'starvice_latest.db');
+  if (fs.existsSync(latestBackup)) {
+    for (const ext of ['-wal', '-shm']) {
+      if (fs.existsSync(`${dbPath}${ext}`)) {
+        fs.rmSync(`${dbPath}${ext}`, { force: true });
+      }
+    }
+    fs.copyFileSync(latestBackup, dbPath);
+    console.warn('[DB Self-Heal] Restored starvice.db from latest verified rolling backup.');
+    const restored = new Database(dbPath);
+    applySafePragmas(restored);
+    lastIntegrityOk = verifyInstance(restored) === 'ok';
+    lastIntegrityCheckAt = new Date().toISOString();
+    return restored;
+  }
+
+  // Last resort: drop corrupt WAL/SHM and open fresh if unrecoverable
+  for (const ext of ['-wal', '-shm']) {
+    if (fs.existsSync(`${dbPath}${ext}`)) {
+      fs.rmSync(`${dbPath}${ext}`, { force: true });
+    }
+  }
+  const fresh = new Database(dbPath);
+  if (verifyInstance(fresh) === 'corrupt') {
+    fresh.close();
+    fs.rmSync(dbPath, { force: true });
+    const rebuilt = new Database(dbPath);
+    applySafePragmas(rebuilt);
+    lastIntegrityOk = true;
+    lastIntegrityCheckAt = new Date().toISOString();
+    return rebuilt;
+  }
+  applySafePragmas(fresh);
+  lastIntegrityOk = true;
+  lastIntegrityCheckAt = new Date().toISOString();
+  return fresh;
+}
+
+export const db = openAndHealDatabase(DB_PATH);
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS articles (
@@ -549,6 +859,34 @@ db.exec(`
     reveal_image_url TEXT NOT NULL DEFAULT '',
     trigger_count INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS tiro_user_wallets (
+    user_id TEXT PRIMARY KEY,
+    username TEXT NOT NULL DEFAULT '',
+    balance REAL NOT NULL DEFAULT 1000.0,
+    rank_title TEXT NOT NULL DEFAULT 'عضو نشط',
+    updated_at TEXT NOT NULL DEFAULT ''
+  );
+
+  CREATE TABLE IF NOT EXISTS tiro_passive_corpus (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id TEXT NOT NULL DEFAULT '',
+    channel_id TEXT NOT NULL DEFAULT '',
+    user_id TEXT NOT NULL DEFAULT '',
+    username TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL DEFAULT '',
+    sentiment TEXT NOT NULL DEFAULT 'neutral',
+    extracted_slang TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT ''
+  );
+
+  CREATE TABLE IF NOT EXISTS tiro_evolution_memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    insight_key TEXT UNIQUE NOT NULL,
+    insight_value TEXT NOT NULL DEFAULT '',
+    confidence REAL NOT NULL DEFAULT 1.0,
+    updated_at TEXT NOT NULL DEFAULT ''
   );
 
   CREATE TABLE IF NOT EXISTS discord_message_logs (
@@ -1178,6 +1516,19 @@ export function seedInitialData(): void {
     ['message_log_channel_id', "TEXT NOT NULL DEFAULT ''"],
     ['bot_updates_channel_id', "TEXT NOT NULL DEFAULT ''"],
     ['bot_guild_avatar_url', "TEXT NOT NULL DEFAULT ''"],
+    ['welcome_thumbnail_url', "TEXT NOT NULL DEFAULT ''"],
+    ['ticket_panel_message_id', "TEXT NOT NULL DEFAULT ''"],
+    ['ticket_panel_title', "TEXT NOT NULL DEFAULT ''"],
+    ['ticket_panel_description', "TEXT NOT NULL DEFAULT ''"],
+    ['ticket_panel_color', "TEXT NOT NULL DEFAULT '#0ea5e9'"],
+    ['ticket_panel_thumbnail_url', "TEXT NOT NULL DEFAULT ''"],
+    ['ticket_panel_image_url', "TEXT NOT NULL DEFAULT ''"],
+    ['ticket_welcome_thumbnail_url', "TEXT NOT NULL DEFAULT ''"],
+    ['ticket_welcome_image_url', "TEXT NOT NULL DEFAULT ''"],
+    ['ticket_welcome_title', "TEXT NOT NULL DEFAULT ''"],
+    ['ticket_welcome_description', "TEXT NOT NULL DEFAULT ''"],
+    ['welcome_mention_auto_delete', 'INTEGER NOT NULL DEFAULT 0'],
+    ['welcome_mention_delete_delay_sec', 'INTEGER NOT NULL DEFAULT 5'],
   ];
   for (const [col, def] of guildMigrations) {
     if (!guildSettingsCols.has(col)) {
@@ -1564,10 +1915,20 @@ export interface BotMasterInfo {
   discordId: string;
   username: string;
   globalName: string;
+  creatorName: string;
+  creatorNameEn: string;
   email: string;
 }
 
 export function getBotMasterInfo(): BotMasterInfo {
+  const defaultMaster: BotMasterInfo = {
+    discordId: '1382052090796441753',
+    username: '0u2w.',
+    globalName: '🇻 🇪 🇰 🇳 🇴',
+    creatorName: 'ياسين',
+    creatorNameEn: 'Yassin',
+    email: 'dz8040231@gmail.com',
+  };
   try {
     const row = db
       .prepare(
@@ -1585,29 +1946,60 @@ export function getBotMasterInfo(): BotMasterInfo {
         }
       | undefined;
 
-    if (row && row.discord_id) {
+    if (row) {
+      const validSnowflake = /^\d{17,21}$/.test(row.discord_id || '');
+      const cleanUsername =
+        row.discord_username &&
+        !row.discord_username.toLowerCase().includes('dz8040231')
+          ? row.discord_username
+          : defaultMaster.username;
+      const cleanGlobal =
+        row.discord_global_name &&
+        !row.discord_global_name.toLowerCase().includes('dz8040231')
+          ? row.discord_global_name
+          : defaultMaster.globalName;
       return {
-        discordId: row.discord_id,
-        username: row.discord_username || '0u2w.',
-        globalName: row.discord_global_name || '🇻 🇪 🇰 🇳 🇴',
-        email: row.google_email || 'dz8040231@gmail.com',
+        discordId: validSnowflake ? row.discord_id : defaultMaster.discordId,
+        username: cleanUsername,
+        globalName: cleanGlobal,
+        creatorName: 'ياسين',
+        creatorNameEn: 'Yassin',
+        email: row.google_email || defaultMaster.email,
       };
     }
   } catch (err) {
     console.error('[getBotMasterInfo] Error loading master:', err);
   }
-  return {
-    discordId: '1382052090796441753',
-    username: '0u2w.',
-    globalName: '🇻 🇪 🇰 🇳 🇴',
-    email: 'dz8040231@gmail.com',
-  };
+  return defaultMaster;
 }
 
-export function isCallerBotMaster(callerId?: string | null): boolean {
-  if (!callerId) return false;
+export function isCallerBotMaster(
+  callerId?: string | null,
+  callerUsername?: string | null
+): boolean {
   const master = getBotMasterInfo();
-  return callerId === master.discordId;
+  if (callerId && callerId === master.discordId) return true;
+  if (callerUsername && master.username) {
+    const cleanCaller = callerUsername.replace(/#0$/, '').trim().toLowerCase();
+    const cleanMaster = master.username.replace(/#0$/, '').trim().toLowerCase();
+    if (cleanCaller && cleanMaster && cleanCaller === cleanMaster) return true;
+  }
+  return false;
+}
+
+export function redactPrivateEmails(text: string): string {
+  if (!text) return text;
+  const master = getBotMasterInfo();
+  let out = text;
+  const emailsToHide = new Set<string>(['dz8040231@gmail.com']);
+  if (master.email && master.email.includes('@')) {
+    emailsToHide.add(master.email.trim());
+  }
+  for (const em of emailsToHide) {
+    const escaped = em.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(new RegExp(escaped, 'gi'), '[بريد خاص محمي]');
+  }
+  return out;
 }
 
 export interface SentDmRecord {
@@ -1959,3 +2351,121 @@ export function deleteLearnedSkillById(id: number): boolean {
   return res.changes > 0;
 }
 
+// ==========================================
+// DATABASE HEALTH, CHECKPOINTING & ROLLING BACKUPS
+// ==========================================
+
+export interface DatabaseHealthInfo {
+  ok: boolean;
+  integrity: string;
+  sizeBytes: number;
+  walSizeBytes: number;
+  lastIntegrityCheckAt: string | null;
+  lastBackupAt: string | null;
+  recoveryCount: number;
+}
+
+export function getDatabaseHealth(): DatabaseHealthInfo {
+  let integrity = 'unknown';
+  try {
+    const qc = db.pragma('quick_check(1)', { simple: true });
+    integrity = String(qc);
+    lastIntegrityOk = qc === 'ok';
+    lastIntegrityCheckAt = new Date().toISOString();
+  } catch (err) {
+    integrity = err instanceof Error ? err.message : String(err);
+    lastIntegrityOk = false;
+  }
+  let sizeBytes = 0;
+  let walSizeBytes = 0;
+  try {
+    sizeBytes = fs.existsSync(DB_PATH) ? fs.statSync(DB_PATH).size : 0;
+    const walPath = `${DB_PATH}-wal`;
+    walSizeBytes = fs.existsSync(walPath) ? fs.statSync(walPath).size : 0;
+  } catch {
+    // ignore stat errors
+  }
+  return {
+    ok: lastIntegrityOk,
+    integrity,
+    sizeBytes,
+    walSizeBytes,
+    lastIntegrityCheckAt,
+    lastBackupAt,
+    recoveryCount,
+  };
+}
+
+export function checkpointDatabase(): void {
+  try {
+    db.pragma('wal_checkpoint(TRUNCATE)');
+    const qc = db.pragma('quick_check(1)', { simple: true });
+    lastIntegrityOk = qc === 'ok';
+    lastIntegrityCheckAt = new Date().toISOString();
+    if (!lastIntegrityOk) {
+      console.warn('[DB Watchdog] Integrity check returned:', qc);
+    }
+  } catch (err) {
+    console.warn('[DB Watchdog] Checkpoint warning:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function createRollingBackup(): Promise<boolean> {
+  const tmpBackup = path.join(BACKUP_DIR, 'starvice_latest.tmp.db');
+  const finalBackup = path.join(BACKUP_DIR, 'starvice_latest.db');
+  const cleanTmpFiles = (includeDb = true) => {
+    const exts = includeDb ? ['', '-wal', '-shm'] : ['-wal', '-shm'];
+    for (const ext of exts) {
+      try {
+        if (fs.existsSync(`${tmpBackup}${ext}`)) fs.rmSync(`${tmpBackup}${ext}`, { force: true });
+      } catch {
+        // ignore
+      }
+    }
+  };
+  try {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    cleanTmpFiles(true);
+    await db.backup(tmpBackup);
+    const check = new Database(tmpBackup, { readonly: true });
+    const ok = check.pragma('quick_check(1)', { simple: true }) === 'ok';
+    check.close();
+    if (!ok) {
+      cleanTmpFiles(true);
+      return false;
+    }
+    cleanTmpFiles(false);
+    fs.renameSync(tmpBackup, finalBackup);
+    lastBackupAt = new Date().toISOString();
+    return true;
+  } catch (err) {
+    cleanTmpFiles(true);
+    console.warn('[DB Backup] Rolling backup failed:', err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
+export function closeDatabaseGracefully(): void {
+  try {
+    db.pragma('wal_checkpoint(TRUNCATE)');
+    db.pragma('optimize');
+    db.close();
+    console.log('[DB] Closed SQLite cleanly with WAL flushed.');
+  } catch {
+    // already closed or closing
+  }
+}
+
+// Background WAL checkpoint & rolling verified backup (unref so timers never block exit)
+const checkpointTimer = setInterval(checkpointDatabase, 15 * 60 * 1000);
+checkpointTimer.unref?.();
+
+const initialBackupTimer = setTimeout(() => {
+  void createRollingBackup();
+}, 15_000);
+initialBackupTimer.unref?.();
+
+const rollingBackupTimer = setInterval(() => {
+  void createRollingBackup();
+}, 6 * 60 * 60 * 1000);
+rollingBackupTimer.unref?.();

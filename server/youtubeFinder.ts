@@ -56,8 +56,11 @@ export function extractYouTubeVideoId(input: string): string | null {
   return null;
 }
 
-async function verifyYouTubeEmbeddable(videoId: string): Promise<{ title: string; author: string } | null> {
-  if (BLOCKED_MUSIC_VIDEO_IDS.has(videoId)) return null;
+async function verifyYouTubeEmbeddable(
+  videoId: string,
+  allowAny = false
+): Promise<{ title: string; author: string } | null> {
+  if (!allowAny && BLOCKED_MUSIC_VIDEO_IDS.has(videoId)) return null;
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 3500);
@@ -69,7 +72,8 @@ async function verifyYouTubeEmbeddable(videoId: string): Promise<{ title: string
     if (!res.ok) return null;
     const data = (await res.json()) as { title?: string; author_name?: string };
     const title = data.title || '';
-    if (!title || isLikelyMusicOrTrailerTitle(title)) return null;
+    if (!title) return null;
+    if (!allowAny && isLikelyMusicOrTrailerTitle(title)) return null;
     return {
       title,
       author: data.author_name || 'YouTube',
@@ -81,7 +85,8 @@ async function verifyYouTubeEmbeddable(videoId: string): Promise<{ title: string
 
 async function searchYouTubeForLanguage(
   query: string,
-  lang: 'ar' | 'en'
+  lang: 'ar' | 'en',
+  allowAny = false
 ): Promise<ResolvedYouTubeVideo | null> {
   try {
     const controller = new AbortController();
@@ -99,11 +104,11 @@ async function searchYouTubeForLanguage(
     if (!res.ok) return null;
     const html = await res.text();
     const matches = [...html.matchAll(/"videoId":"([a-zA-Z0-9_-]{11})"/g)].map((m) => m[1]);
-    const uniqueIds = [...new Set(matches)].slice(0, 6);
+    const uniqueIds = [...new Set(matches)].slice(0, 8);
 
     for (const id of uniqueIds) {
-      if (BLOCKED_MUSIC_VIDEO_IDS.has(id)) continue;
-      const meta = await verifyYouTubeEmbeddable(id);
+      if (!allowAny && BLOCKED_MUSIC_VIDEO_IDS.has(id)) continue;
+      const meta = await verifyYouTubeEmbeddable(id, allowAny);
       if (meta) {
         return {
           videoId: id,
@@ -286,3 +291,110 @@ export async function findBilingualYouTubeVideos(
     en: enResult ?? emptyVideo,
   };
 }
+
+export async function searchPreciseYouTubeVideo(
+  query: string,
+  allowAny = true
+): Promise<{ videoId: string; title: string; author: string; url: string } | null> {
+  const res =
+    (await searchYouTubeForLanguage(query, 'ar', allowAny)) ||
+    (await searchYouTubeForLanguage(query, 'en', allowAny));
+  if (!res) return null;
+  return {
+    videoId: res.videoId,
+    title: res.title,
+    author: res.author,
+    url: `https://www.youtube.com/watch?v=${res.videoId}`,
+  };
+}
+
+export async function searchMultipleYouTubeVideos(
+  query: string,
+  maxResults = 3,
+  allowAny = true
+): Promise<Array<{ videoId: string; title: string; author: string; url: string }>> {
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=ar`;
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36',
+        Cookie: 'SOCS=CAI',
+        'Accept-Language': 'ar,en;q=0.8',
+      },
+    });
+    clearTimeout(timeout);
+    if (!res.ok) return [];
+    const html = await res.text();
+    const matches = [...html.matchAll(/"videoId":"([a-zA-Z0-9_-]{11})"/g)].map((m) => m[1]);
+    const uniqueIds = [...new Set(matches)].slice(0, 10);
+
+    const results: Array<{ videoId: string; title: string; author: string; url: string }> = [];
+    for (const id of uniqueIds) {
+      if (results.length >= maxResults) break;
+      if (!allowAny && BLOCKED_MUSIC_VIDEO_IDS.has(id)) continue;
+      const meta = await verifyYouTubeEmbeddable(id, allowAny);
+      if (meta) {
+        results.push({
+          videoId: id,
+          title: meta.title,
+          author: meta.author,
+          url: `https://www.youtube.com/watch?v=${id}`,
+        });
+      }
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Finds comedy clips, memes, and viral trends on YouTube where a person's name was used.
+ * Works for any name (e.g. وسيم, محمد, سعد, ياسين, أحمد, etc.)!
+ */
+export async function findNameMemeOrComedyVideo(name: string): Promise<{
+  name: string;
+  found: boolean;
+  videoTitle?: string;
+  videoUrl?: string;
+  author?: string;
+  searchUsed?: string;
+}> {
+  const cleanName = (name || '').trim();
+  if (!cleanName) return { name: '', found: false };
+
+  // Candidates for how people make memes / funny trends with names on YouTube
+  const queries: string[] = [];
+  if (/(?:وسيم|waseem)/i.test(cleanName)) {
+    queries.push('ترند وسيم يفرح كثيرا', 'وسيم يفرح كثيرا', 'ترند وسيم');
+  }
+  queries.push(
+    `ترند ${cleanName}`,
+    `ميم ${cleanName}`,
+    `${cleanName} مضحك`,
+    `ضحك ${cleanName}`,
+    `ترندات ${cleanName}`,
+    `${cleanName} funny meme`
+  );
+
+  for (const q of queries) {
+    const v = await searchPreciseYouTubeVideo(q, true);
+    if (v && v.title) {
+      return {
+        name: cleanName,
+        found: true,
+        videoTitle: v.title,
+        videoUrl: v.url,
+        author: v.author,
+        searchUsed: q,
+      };
+    }
+  }
+
+  return { name: cleanName, found: false };
+}
+
+

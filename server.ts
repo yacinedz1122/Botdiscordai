@@ -1,9 +1,18 @@
 import 'dotenv/config';
 import express from 'express';
 import http from 'node:http';
-import { getDiscordBotInfo, getDiscordClient, startDiscordBot } from './server/discordBot.ts';
+import {
+  getDiscordBotInfo,
+  getDiscordClient,
+  getRecentBotErrors,
+  startDiscordBot,
+} from './server/discordBot.ts';
 import { getActiveVoiceSessionsSummary } from './server/discordVoice.ts';
-import { getBotMasterInfo } from './server/db.ts';
+import {
+  closeDatabaseGracefully,
+  getBotMasterInfo,
+  getDatabaseHealth,
+} from './server/db.ts';
 import { getAiCascadeStatus } from './server/aiCascade.ts';
 
 const app = express();
@@ -33,6 +42,7 @@ app.get('/api/health', (_req, res) => {
       heapUsedMb: Math.round(mem.heapUsed / 1024 / 1024),
       heapTotalMb: Math.round(mem.heapTotal / 1024 / 1024),
     },
+    database: getDatabaseHealth(),
   });
 });
 
@@ -77,6 +87,7 @@ app.get('/api/bot/status', (_req, res) => {
       providers: aiStatus.providers,
       cooldowns: aiStatus.cooldowns,
     },
+    recentErrors: getRecentBotErrors(),
     system: {
       rssMb: Math.round(mem.rss / 1024 / 1024),
       heapUsedMb: Math.round(mem.heapUsed / 1024 / 1024),
@@ -84,6 +95,7 @@ app.get('/api/bot/status', (_req, res) => {
       nodeVersion: process.version,
       platform: process.platform,
     },
+    database: getDatabaseHealth(),
   });
 });
 
@@ -112,3 +124,27 @@ httpServer.listen(PORT, '0.0.0.0', () => {
   console.log(`[STAR VICE] Raw Discord Bot Engine listening on http://0.0.0.0:${PORT}`);
   void startDiscordBot();
 });
+
+let shuttingDown = false;
+function gracefulShutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[STAR VICE] Received ${signal} — flushing SQLite WAL & shutting down cleanly...`);
+  try {
+    getDiscordClient()?.destroy();
+  } catch {
+    // ignore
+  }
+  httpServer.close(() => {
+    closeDatabaseGracefully();
+    process.exit(0);
+  });
+  setTimeout(() => {
+    closeDatabaseGracefully();
+    process.exit(0);
+  }, 4000).unref();
+}
+
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+

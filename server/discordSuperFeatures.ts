@@ -10,8 +10,10 @@ import {
 } from 'discord.js';
 import { GoogleGenAI } from '@google/genai';
 import { db } from './db.ts';
+import { formatStructuredLines } from './discordHumanStyle.ts';
 import { runUnifiedAi } from './aiCascade.ts';
 import { decryptVaultText, encryptVaultText } from './workspaceBridge.ts';
+import { searchPreciseYouTubeVideo } from './youtubeFinder.ts';
 
 // ── Schema Initialization (parameterized SQLite tables) ─────────────────────
 
@@ -237,6 +239,8 @@ export async function createCustomButtonPanel(params: {
   }>;
   createdBy: string;
   colorHex?: string;
+  thumbnailUrl?: string;
+  imageUrl?: string;
 }): Promise<{ ok: boolean; panelId?: string; messageId?: string; buttonCount?: number; error?: string }> {
   const ch =
     params.guild.channels.cache.get(params.channelId) ??
@@ -334,11 +338,19 @@ export async function createCustomButtonPanel(params: {
       ? Number.parseInt(params.colorHex.replace('#', ''), 16)
       : 0x5865f2;
 
+  const cleanDesc = formatStructuredLines(params.description || '', true).slice(0, 3800);
   const embed = new EmbedBuilder()
     .setColor(colorInt)
     .setTitle(params.title.slice(0, 240))
-    .setDescription(params.description.slice(0, 3800) || 'اضغط على الزر المناسب بالأسفل.')
+    .setDescription(cleanDesc || 'اضغط على الزر المناسب بالأسفل.')
     .setTimestamp();
+
+  if (params.thumbnailUrl && /^https?:\/\//i.test(params.thumbnailUrl.trim())) {
+    embed.setThumbnail(params.thumbnailUrl.trim());
+  }
+  if (params.imageUrl && /^https?:\/\//i.test(params.imageUrl.trim())) {
+    embed.setImage(params.imageUrl.trim());
+  }
 
   const sent = await ch.send({ embeds: [embed], components: rows });
 
@@ -603,20 +615,47 @@ export async function summarizeYouTubeVideoWithTimestamps(params: {
 }): Promise<{ ok: boolean; videoTitle?: string; videoUrl?: string; summary?: string; error?: string }> {
   let targetVideo: { videoId: string; title: string; url: string; description: string } | null = null;
 
-  if (params.videoUrl && extractYouTubeVideoId(params.videoUrl)) {
-    const vid = extractYouTubeVideoId(params.videoUrl)!;
+  const rawInput = (params.videoUrl || params.channelHint || '').trim();
+  const extractedId = rawInput ? extractYouTubeVideoId(rawInput) : null;
+
+  if (extractedId) {
+    let resolvedTitle = 'فيديو يوتيوب';
+    try {
+      const oembedRes = await fetch(
+        `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${extractedId}&format=json`
+      );
+      if (oembedRes.ok) {
+        const odata = (await oembedRes.json()) as { title?: string };
+        if (odata.title) resolvedTitle = odata.title;
+      }
+    } catch {
+      // non-fatal
+    }
     targetVideo = {
-      videoId: vid,
-      title: 'فيديو يوتيوب',
-      url: `https://www.youtube.com/watch?v=${vid}`,
+      videoId: extractedId,
+      title: resolvedTitle,
+      url: `https://www.youtube.com/watch?v=${extractedId}`,
       description: '',
     };
-  } else {
+  } else if (rawInput) {
+    // If user provided a title, search term, or topic (e.g. "GTA 6 news", "شرح قصة ردد", etc.)
+    const found = await searchPreciseYouTubeVideo(rawInput, true);
+    if (found) {
+      targetVideo = {
+        videoId: found.videoId,
+        title: found.title,
+        url: found.url,
+        description: '',
+      };
+    }
+  }
+
+  if (!targetVideo) {
     const saved = listYouTubeChannels(params.guildId);
     if (saved.length === 0) {
       return {
         ok: false,
-        error: 'لا توجد قنوات يوتيوب مسجلة في هذا السيرفر بعد. أضف قناتك أولاً (مثل: أضف قناة يوتيوب @اسم_القناة).',
+        error: 'أرسل رابط أو اسم أي فيديو يوتيوب لتلخيصه (أو أضف قناة يوتيوب أولاً عبر: أضف قناة يوتيوب @اسم_القناة).',
       };
     }
     const hint = (params.channelHint || '').toLowerCase();
@@ -643,14 +682,15 @@ export async function summarizeYouTubeVideoWithTimestamps(params: {
   }
 
   const prompt =
-    `قم بتلخيص فيديو يوتيوب التالي بالعربية بشكل واضح ومنظم، ` +
-    `مع استخراج الأدلة والنقاط الرئيسية وروابط الوقت (Timestamps) القابلة للنقر بصيغة: ` +
-    `[MM:SS](https://www.youtube.com/watch?v=${targetVideo.videoId}&t=SECONDSs).\n` +
+    `قم بتلخيص فيديو يوتيوب التالي بالعربية بأسلوب كلام بشري متماسك ومترابط جداً، ` +
+    `واربط الأفكار والجمل ببعضها بسلاسة وبلاغة.\n` +
+    `استخرج الأفكار الرئيسية، التفاصيل، وروابط الوقت (Timestamps) القابلة للنقر بصيغة تمنع ظهور إمبد الفيديو في ديسكورد: ` +
+    `[MM:SS](<https://www.youtube.com/watch?v=${targetVideo.videoId}&t=SECONDSs>).\n` +
     `عنوان الفيديو: ${targetVideo.title}\n` +
-    `رابط الفيديو: ${targetVideo.url}\n` +
-    (targetVideo.description ? `وصف الفيديو (قد يحتوي فصول زمنية):\n${targetVideo.description}\n` : '') +
+    `رابط الفيديو: <${targetVideo.url}>\n` +
+    (targetVideo.description ? `وصف الفيديو:\n${targetVideo.description}\n` : '') +
     (params.question ? `سؤال المستخدم تحديداً: ${params.question}\n` : '') +
-    `مهم: لا تختلق أوقاتاً غير مؤكدة؛ اعتمد على الفصول الزمنية في الوصف أو معلومات البحث/الرابط الموثوقة، وإذا لم يتوفر وقت محدد لبعض النقاط وضّح ذلك بصدق.`;
+    `مهم جداً: احرص على سلاسة الربط بين الجمل والفقرات، وأي رابط تضعه ضعه داخل أقواس < > في الماركداون لمنع ظهور إمبد الفيديو الضخم في ديسكورد.`;
 
   try {
     const res = await ai.interactions.create({

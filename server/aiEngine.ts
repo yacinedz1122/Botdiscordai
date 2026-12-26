@@ -39,7 +39,19 @@ function isQuotaError(err: unknown): boolean {
 
 export function formatGeminiError(err: unknown, lang: 'ar' | 'en' = 'ar'): string {
   const raw = err instanceof Error ? err.message : String(err ?? '');
-  if (isQuotaError(err)) {
+  const hasExplicitQuotaSignal =
+    /\b429\b|\b402\b|RESOURCE_EXHAUSTED|insufficient_quota|balance_exhausted|used all available credits|spending limit|purchase more credits|quota|rate.?limit/i.test(
+      raw
+    );
+  if (
+    /\b401\b|invalid_api_key|authentication_error/i.test(raw) &&
+    !hasExplicitQuotaSignal
+  ) {
+    return lang === 'en'
+      ? 'An AI provider API key or base URL did not match (HTTP 401). Please verify OPENAI_API_KEY / OPENAI_BASE_URL or retry in a moment.'
+      : 'مفتاح أحد مزوّدي الذكاء الاصطناعي أو رابط الـ API غير متطابق (HTTP 401) — تأكد من تطابق OPENAI_API_KEY مع OPENAI_BASE_URL في Secrets أو أعد المحاولة بعد لحظة.';
+  }
+  if (isQuotaError(err) || hasExplicitQuotaSignal) {
     return lang === 'en'
       ? 'Quota reached across available AI models (Gemini → ChatGPT → Grok). Please retry shortly.'
       : 'تم بلوغ حد الطلبات المؤقت عبر النماذج المتاحة (Gemini ← ChatGPT ← Grok). يرجى المحاولة مرة أخرى بعد قليل.';

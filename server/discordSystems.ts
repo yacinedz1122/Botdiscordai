@@ -12,8 +12,15 @@ import {
 } from 'discord.js';
 import { db } from './db.ts';
 import { resolveEmojiForReact } from './discordEmojis.ts';
+import { formatStructuredLines } from './discordHumanStyle.ts';
 import { getOrCreateUserPersona } from './discordPersona.ts';
 import { recordBotAction } from './discordSuperFeatures.ts';
+
+function parseSysColorHex(input?: string | null, fallback = 0x0ea5e9): number {
+  const clean = (input || '').trim().replace(/^#/, '');
+  if (/^[0-9a-f]{6}$/i.test(clean)) return parseInt(clean, 16);
+  return fallback;
+}
 
 export interface LevelRewardRole {
   level: number;
@@ -30,6 +37,8 @@ export interface GuildSettingsRow {
   welcome_image_url: string;
   welcome_delivery: 'channel' | 'dm' | 'both';
   welcome_mention_user: number;
+  welcome_mention_auto_delete: number;
+  welcome_mention_delete_delay_sec: number;
   ticket_category_id: string;
   ticket_support_role_id: string;
   ticket_panel_channel_id: string;
@@ -55,6 +64,17 @@ export interface GuildSettingsRow {
   mod_log_channel_id: string;
   ticket_ai_admin_enabled: number;
   message_log_channel_id: string;
+  welcome_thumbnail_url: string;
+  ticket_panel_message_id: string;
+  ticket_panel_title: string;
+  ticket_panel_description: string;
+  ticket_panel_color: string;
+  ticket_panel_thumbnail_url: string;
+  ticket_panel_image_url: string;
+  ticket_welcome_thumbnail_url: string;
+  ticket_welcome_image_url: string;
+  ticket_welcome_title: string;
+  ticket_welcome_description: string;
   updated_at: string;
 }
 
@@ -98,6 +118,8 @@ export function updateGuildSettings(
     welcome_image_url: string;
     welcome_delivery: 'channel' | 'dm' | 'both';
     welcome_mention_user: number;
+    welcome_mention_auto_delete: number;
+    welcome_mention_delete_delay_sec: number;
     ticket_category_id: string;
     ticket_support_role_id: string;
     ticket_panel_channel_id: string;
@@ -122,6 +144,17 @@ export function updateGuildSettings(
     mod_log_channel_id: string;
     ticket_ai_admin_enabled: number;
     message_log_channel_id: string;
+    welcome_thumbnail_url: string;
+    ticket_panel_message_id: string;
+    ticket_panel_title: string;
+    ticket_panel_description: string;
+    ticket_panel_color: string;
+    ticket_panel_thumbnail_url: string;
+    ticket_panel_image_url: string;
+    ticket_welcome_thumbnail_url: string;
+    ticket_welcome_image_url: string;
+    ticket_welcome_title: string;
+    ticket_welcome_description: string;
   }>
 ): GuildSettingsRow {
   const current = getGuildSettings(guildId);
@@ -169,6 +202,19 @@ export function updateGuildSettings(
        mod_log_channel_id = ?,
        ticket_ai_admin_enabled = ?,
        message_log_channel_id = ?,
+       welcome_thumbnail_url = ?,
+       ticket_panel_message_id = ?,
+       ticket_panel_title = ?,
+       ticket_panel_description = ?,
+       ticket_panel_color = ?,
+       ticket_panel_thumbnail_url = ?,
+       ticket_panel_image_url = ?,
+       ticket_welcome_thumbnail_url = ?,
+       ticket_welcome_image_url = ?,
+       ticket_welcome_title = ?,
+       ticket_welcome_description = ?,
+       welcome_mention_auto_delete = ?,
+       welcome_mention_delete_delay_sec = ?,
        updated_at = ?
      WHERE guild_id = ?`
   ).run(
@@ -209,6 +255,19 @@ export function updateGuildSettings(
     patch.mod_log_channel_id ?? current.mod_log_channel_id ?? '',
     patch.ticket_ai_admin_enabled ?? current.ticket_ai_admin_enabled ?? 0,
     patch.message_log_channel_id ?? current.message_log_channel_id ?? '',
+    patch.welcome_thumbnail_url ?? current.welcome_thumbnail_url ?? '',
+    patch.ticket_panel_message_id ?? current.ticket_panel_message_id ?? '',
+    patch.ticket_panel_title ?? current.ticket_panel_title ?? '',
+    patch.ticket_panel_description ?? current.ticket_panel_description ?? '',
+    patch.ticket_panel_color ?? current.ticket_panel_color ?? '#0ea5e9',
+    patch.ticket_panel_thumbnail_url ?? current.ticket_panel_thumbnail_url ?? '',
+    patch.ticket_panel_image_url ?? current.ticket_panel_image_url ?? '',
+    patch.ticket_welcome_thumbnail_url ?? current.ticket_welcome_thumbnail_url ?? '',
+    patch.ticket_welcome_image_url ?? current.ticket_welcome_image_url ?? '',
+    patch.ticket_welcome_title ?? current.ticket_welcome_title ?? '',
+    patch.ticket_welcome_description ?? current.ticket_welcome_description ?? '',
+    patch.welcome_mention_auto_delete ?? current.welcome_mention_auto_delete ?? 0,
+    patch.welcome_mention_delete_delay_sec ?? current.welcome_mention_delete_delay_sec ?? 5,
     now,
     guildId
   );
@@ -289,20 +348,27 @@ export async function sendWelcomeMessage(member: GuildMember): Promise<boolean> 
   const textForDm = formatWelcomeText(settings.welcome_message, member, false);
 
   const buildPayload = (forDm: boolean) => {
-    const bodyText = forDm ? textForDm : textForChannel;
+    const bodyText = formatStructuredLines(forDm ? textForDm : textForChannel, true);
     const mentionHeader = !forDm && shouldMention ? `<@${member.user.id}>` : undefined;
     const allowedMentions = !forDm && shouldMention ? { users: [member.user.id] } : { parse: [] as const };
 
     if (settings.welcome_embed) {
+      const thumbPref = (settings.welcome_thumbnail_url || '').trim();
       const eb = new EmbedBuilder()
-        .setColor(0x8b5cf6)
+        .setColor(parseSysColorHex(settings.server_accent_color, 0x8b5cf6))
         .setTitle(`🎉 مرحباً بك في ${member.guild.name}`)
         .setDescription(bodyText)
-        .setThumbnail(avatarUrl)
         .setFooter({
           text: `${persona.preferredName || member.displayName} • العضو رقم ${member.guild.memberCount}`,
         })
         .setTimestamp();
+      if (thumbPref === 'none') {
+        // Explicit no thumbnail
+      } else if (/^https?:\/\//i.test(thumbPref)) {
+        eb.setThumbnail(thumbPref);
+      } else {
+        eb.setThumbnail(avatarUrl);
+      }
       if (settings.welcome_image_url && /^https?:\/\//i.test(settings.welcome_image_url)) {
         eb.setImage(settings.welcome_image_url);
       }
@@ -329,8 +395,16 @@ export async function sendWelcomeMessage(member: GuildMember): Promise<boolean> 
       member.guild.channels.cache.get(settings.welcome_channel_id) ??
       (await member.guild.channels.fetch(settings.welcome_channel_id).catch(() => null));
     if (ch && ch.isTextBased() && 'send' in ch) {
-      await ch.send(buildPayload(false)).catch(() => {});
-      sentAny = true;
+      const sentMsg = await ch.send(buildPayload(false)).catch(() => null);
+      if (sentMsg) {
+        sentAny = true;
+        if (settings.welcome_mention_auto_delete) {
+          const delayMs = Math.max(1, settings.welcome_mention_delete_delay_sec || 5) * 1000;
+          setTimeout(() => {
+            void sentMsg.delete().catch(() => {});
+          }, delayMs);
+        }
+      }
     }
   }
 
@@ -366,46 +440,129 @@ export async function setupTicketPanel(
   options: {
     title?: string;
     description?: string;
+    color?: string;
+    footer?: string;
+    buttonLabel?: string;
+    buttonEmoji?: string;
+    thumbnailUrl?: string;
+    imageUrl?: string;
+    welcomeThumbnailUrl?: string;
+    welcomeImageUrl?: string;
+    welcomeTitle?: string;
+    welcomeDescription?: string;
     categoryId?: string;
     supportRoleId?: string;
     logChannelId?: string;
+    updateExistingPanel?: boolean;
   }
-): Promise<{ ok: boolean; error?: string; messageId?: string }> {
+): Promise<{
+  ok: boolean;
+  error?: string;
+  messageId?: string;
+  updatedExisting?: boolean;
+  hasThumbnail?: boolean;
+  hasImage?: boolean;
+}> {
   if (!('send' in channel) || typeof channel.send !== 'function') {
     return { ok: false, error: 'هذه القناة لا تقبل إرسال الرسائل.' };
   }
 
+  const existing = getGuildSettings(guild.id);
+  const title = (options.title ?? (existing.ticket_panel_title || '')).trim() || '🎫 نظام التذاكر والدعم الفني';
+  const rawDesc =
+    (options.description ?? (existing.ticket_panel_description || '')).trim() ||
+    'إذا احتجت أي مساعدة أو استفسار، اضغط الزر بالأسفل أو اكتب لي **"افتح تكت"** مع ذكر السبب، وسأنشئ لك روم خاص مع فريق الدعم فوراً!';
+  const description = formatStructuredLines(rawDesc, true).slice(0, 3900);
+  const colorHex = options.color?.trim() || existing.ticket_panel_color || '#0ea5e9';
+  const thumbUrl =
+    options.thumbnailUrl === ''
+      ? ''
+      : options.thumbnailUrl ?? (existing.ticket_panel_thumbnail_url || '');
+  const bannerUrl =
+    options.imageUrl === '' ? '' : options.imageUrl ?? (existing.ticket_panel_image_url || '');
+
   updateGuildSettings(guild.id, {
     ticket_panel_channel_id: channel.id,
+    ticket_panel_title: title.slice(0, 240),
+    ticket_panel_description: description.slice(0, 3900),
+    ticket_panel_color: colorHex.slice(0, 20),
+    ticket_panel_thumbnail_url: thumbUrl,
+    ticket_panel_image_url: bannerUrl,
+    ...(options.welcomeThumbnailUrl !== undefined
+      ? { ticket_welcome_thumbnail_url: options.welcomeThumbnailUrl }
+      : {}),
+    ...(options.welcomeImageUrl !== undefined ? { ticket_welcome_image_url: options.welcomeImageUrl } : {}),
+    ...(options.welcomeTitle !== undefined ? { ticket_welcome_title: options.welcomeTitle.slice(0, 240) } : {}),
+    ...(options.welcomeDescription !== undefined
+      ? { ticket_welcome_description: formatStructuredLines(options.welcomeDescription, true).slice(0, 3500) }
+      : {}),
     ...(options.categoryId ? { ticket_category_id: options.categoryId } : {}),
     ...(options.supportRoleId ? { ticket_support_role_id: options.supportRoleId } : {}),
     ...(options.logChannelId ? { ticket_log_channel_id: options.logChannelId } : {}),
   });
 
   const eb = new EmbedBuilder()
-    .setColor(0x0ea5e9)
-    .setTitle(options.title || '🎫 نظام التذاكر والدعم الفني')
-    .setDescription(
-      options.description ||
-        'إذا احتجت أي مساعدة أو استفسار، اضغط الزر بالأسفل أو اكتب لي **"افتح تكت"** مع ذكر السبب، وسأنشئ لك روم خاص مع فريق الدعم فوراً!'
-    )
-    .setFooter({ text: guild.name })
+    .setColor(parseSysColorHex(colorHex, 0x0ea5e9))
+    .setTitle(title.slice(0, 256))
+    .setDescription(description)
+    .setFooter({ text: options.footer?.trim().slice(0, 2048) || guild.name })
     .setTimestamp();
+
+  if (thumbUrl && /^https?:\/\//i.test(thumbUrl)) {
+    eb.setThumbnail(thumbUrl);
+  }
+  if (bannerUrl && /^https?:\/\//i.test(bannerUrl)) {
+    eb.setImage(bannerUrl);
+  }
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()
       .setCustomId('tiro_open_ticket')
-      .setLabel('فتح تذكرة جديدة')
-      .setEmoji('🎫')
+      .setLabel((options.buttonLabel || 'فتح تذكرة جديدة').slice(0, 80))
+      .setEmoji(options.buttonEmoji || '🎫')
       .setStyle(ButtonStyle.Primary)
   );
+
+  // If caller asked to update/add image to existing panel (or editing same channel with an existing panel message), edit in-place when possible
+  if (
+    options.updateExistingPanel &&
+    existing.ticket_panel_message_id &&
+    existing.ticket_panel_channel_id === channel.id &&
+    'messages' in channel &&
+    typeof channel.messages?.fetch === 'function'
+  ) {
+    try {
+      const existingMsg = await channel.messages.fetch(existing.ticket_panel_message_id);
+      await existingMsg.edit({
+        embeds: [eb],
+        components: [row],
+        allowedMentions: { parse: [] },
+      });
+      return {
+        ok: true,
+        messageId: existingMsg.id,
+        updatedExisting: true,
+        hasThumbnail: Boolean(thumbUrl && /^https?:\/\//i.test(thumbUrl)),
+        hasImage: Boolean(bannerUrl && /^https?:\/\//i.test(bannerUrl)),
+      };
+    } catch {
+      // Old panel message was deleted — fall through and post a new one
+    }
+  }
 
   const sent = await channel.send({
     embeds: [eb],
     components: [row],
     allowedMentions: { parse: [] },
   });
-  return { ok: true, messageId: sent.id };
+  updateGuildSettings(guild.id, { ticket_panel_message_id: sent.id });
+  return {
+    ok: true,
+    messageId: sent.id,
+    updatedExisting: false,
+    hasThumbnail: Boolean(thumbUrl && /^https?:\/\//i.test(thumbUrl)),
+    hasImage: Boolean(bannerUrl && /^https?:\/\//i.test(bannerUrl)),
+  };
 }
 
 export async function createGuildTicket(
@@ -538,17 +695,49 @@ export async function createGuildTicket(
   const persona = getOrCreateUserPersona(ownerUserId, user?.username, user?.globalName);
   const friendlyName = persona.preferredName || user?.globalName || user?.username || 'عضو';
 
+  const defaultWelcomeDesc =
+    `أهلاً بك يا **${friendlyName}**! تم فتح هذه التذكرة الخاصة لك مع فريق الإدارة.\n\n**السبب:** ${reason}\n` +
+    (aiAdminActive
+      ? '🤖 **إداري التكتات الذكي نشط تلقائياً:** اشرح المشكلة ومنشن الطرف الثاني أو أرفق الصور/الأدلة، وسأحلل الشات العام والمحذوفات وأقرر من المخطئ وأطبق العقوبة المناسبة (ميوت / كيك / بان) تلقائياً.\n\n'
+      : '') +
+    `وعند الانتهاء اضغط زر الإغلاق أو قل **"أغلق التكت"**.`;
+
+  const customWelcomeDesc = settings.ticket_welcome_description
+    ? formatStructuredLines(
+        settings.ticket_welcome_description
+          .replace(/\{name\}|\{user\}/gi, friendlyName)
+          .replace(/\{mention\}/gi, `<@${ownerUserId}>`)
+          .replace(/\{reason\}/gi, reason)
+          .replace(/\{server\}/gi, guild.name),
+        true
+      )
+    : defaultWelcomeDesc;
+
+  const customWelcomeTitle = settings.ticket_welcome_title
+    ? settings.ticket_welcome_title
+        .replace(/\{number\}/gi, String(nextNum).padStart(4, '0'))
+        .replace(/\{name\}/gi, friendlyName)
+        .slice(0, 256)
+    : `🎫 تذكرة رقم #${String(nextNum).padStart(4, '0')}`;
+
   const eb = new EmbedBuilder()
     .setColor(0x10b981)
-    .setTitle(`🎫 تذكرة رقم #${String(nextNum).padStart(4, '0')}`)
-    .setDescription(
-      `أهلاً بك يا **${friendlyName}**! تم فتح هذه التذكرة الخاصة لك مع فريق الإدارة.\n\n**السبب:** ${reason}\n` +
-        (aiAdminActive
-          ? '🤖 **إداري التكتات الذكي نشط تلقائياً:** اشرح المشكلة ومنشن الطرف الثاني أو أرفق الصور/الأدلة، وسأحلل الشات العام والمحذوفات وأقرر من المخطئ وأطبق العقوبة المناسبة (ميوت / كيك / بان) تلقائياً.\n\n'
-          : '') +
-        `وعند الانتهاء اضغط زر الإغلاق أو قل **"أغلق التكت"**.`
-    )
+    .setTitle(customWelcomeTitle)
+    .setDescription(customWelcomeDesc)
     .setTimestamp();
+
+  const wThumb = (settings.ticket_welcome_thumbnail_url || '').trim();
+  if (wThumb === 'member_avatar' || (!wThumb && user)) {
+    if (wThumb === 'member_avatar' && user) {
+      eb.setThumbnail(user.displayAvatarURL({ size: 256, extension: 'png' }));
+    }
+  } else if (wThumb && wThumb !== 'none' && /^https?:\/\//i.test(wThumb)) {
+    eb.setThumbnail(wThumb);
+  }
+  const wBanner = (settings.ticket_welcome_image_url || '').trim();
+  if (wBanner && /^https?:\/\//i.test(wBanner)) {
+    eb.setImage(wBanner);
+  }
 
   const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
     new ButtonBuilder()

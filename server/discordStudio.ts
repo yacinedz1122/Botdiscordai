@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { Resvg } from '@resvg/resvg-js';
+import sharp from 'sharp';
 import {
   ActionRowBuilder,
   ButtonBuilder,
@@ -13,13 +13,13 @@ import {
   type PartialMessage,
   PermissionFlagsBits,
 } from 'discord.js';
-import { runUnifiedAi } from './aiCascade.ts';
+import { isAccountExhaustedError, resolveOpenAiBaseUrl, runUnifiedAi } from './aiCascade.ts';
 import { db } from './db.ts';
 import { smartFindMember } from './discordNameResolver.ts';
 import { getGuildSettings } from './discordSystems.ts';
 
 // ==========================================
-// 1. FREE AI VECTOR-TO-PNG IMAGE STUDIO
+// 1. PHOTOREALISTIC AI IMAGE STUDIO (OpenAI Images + Free Pollinations Flux)
 // ==========================================
 
 export interface GeneratedImageArtifact {
@@ -28,7 +28,221 @@ export interface GeneratedImageArtifact {
   prompt: string;
   width: number;
   height: number;
+  transparent?: boolean;
+  preset?: string;
   createdAt: number;
+}
+
+export interface ResolvedImageDimensions {
+  width: number;
+  height: number;
+  genAspect: 'square' | 'banner' | 'portrait';
+  presetLabel: string;
+}
+
+const IMAGE_PRESETS: Array<{ re: RegExp; width: number; height: number; label: string }> = [
+  { re: /^(?:profile|avatar|pfp|icon|logo|بروفايل|افاتار|أفاتار|ايقونة|أيقونة|صورة\s*شخصية|لوقو|لوغو|شعار)$/i, width: 1024, height: 1024, label: 'profile' },
+  { re: /^(?:discord_banner|بنر\s*ديسكورد|غلاف\s*ديسكورد)$/i, width: 960, height: 540, label: 'discord_banner' },
+  { re: /^(?:twitter_header|x_banner|x_header|بنر\s*تويتر|غلاف\s*تويتر|هيدر\s*تويتر)$/i, width: 1500, height: 500, label: 'twitter_header' },
+  { re: /^(?:banner|header|cover|بنر|غلاف|هيدر)$/i, width: 1536, height: 600, label: 'banner' },
+  { re: /^(?:thumbnail|youtube|yt|yt_thumb|صورة\s*مصغرة|مصغرة|ثامبنيل|يوتيوب|بنر\s*يوتيوب)$/i, width: 1280, height: 720, label: 'thumbnail' },
+  { re: /^(?:instagram_portrait|ig_portrait|بوست\s*انستا\s*طولي|انستا\s*طولي)$/i, width: 1080, height: 1350, label: 'instagram_portrait' },
+  { re: /^(?:instagram|ig|ig_post|انستغرام|إنستغرام|انستقرام|انستا|بوست\s*انستا|بوست)$/i, width: 1080, height: 1080, label: 'instagram' },
+  { re: /^(?:story|reel|reels|tiktok|shorts|mobile_wallpaper|phone|ستوري|ريل|ريلز|تيك\s*توك|شورتس|خلفية\s*جوال|طولي)$/i, width: 1080, height: 1920, label: 'story' },
+  { re: /^(?:wallpaper|desktop|pc|hd|4k|خلفية\s*بي\s*سي|خلفية\s*كمبيوتر|ديسكتوب|خلفية\s*شاشة)$/i, width: 1920, height: 1080, label: 'wallpaper' },
+  { re: /^(?:emoji|emote|ايموجي|إيموجي)$/i, width: 512, height: 512, label: 'emoji' },
+  { re: /^(?:sticker|ستيكر|ملصق)$/i, width: 512, height: 512, label: 'sticker' },
+];
+
+export function resolveImageDimensions(opts: {
+  preset?: string;
+  aspect?: 'square' | 'banner' | 'portrait';
+  width?: number;
+  height?: number;
+}): ResolvedImageDimensions {
+  const clamp = (n: number) => Math.max(64, Math.min(2048, Math.round(n)));
+  let width = 1024;
+  let height = 1024;
+  let presetLabel: string = opts.aspect || 'square';
+
+  const presetRaw = String(opts.preset || '').trim();
+  if (presetRaw) {
+    const matched = IMAGE_PRESETS.find((p) => p.re.test(presetRaw));
+    if (matched) {
+      width = matched.width;
+      height = matched.height;
+      presetLabel = matched.label;
+    } else {
+      // Allow "1080x1350" or "800*600" directly inside preset
+      const dimMatch = presetRaw.match(/^(\d{2,4})\s*[xX×*]\s*(\d{2,4})$/);
+      if (dimMatch) {
+        width = clamp(Number(dimMatch[1]));
+        height = clamp(Number(dimMatch[2]));
+        presetLabel = `${width}x${height}`;
+      }
+    }
+  } else if (opts.aspect === 'banner') {
+    width = 1536;
+    height = 1024;
+    presetLabel = 'banner';
+  } else if (opts.aspect === 'portrait') {
+    width = 1024;
+    height = 1536;
+    presetLabel = 'portrait';
+  }
+
+  // Explicit numeric width/height overrides preset defaults
+  const hasW = typeof opts.width === 'number' && Number.isFinite(opts.width) && opts.width > 0;
+  const hasH = typeof opts.height === 'number' && Number.isFinite(opts.height) && opts.height > 0;
+  if (hasW && hasH) {
+    width = clamp(opts.width!);
+    height = clamp(opts.height!);
+    presetLabel = `${width}x${height}`;
+  } else if (hasW) {
+    const ratio = height / width;
+    width = clamp(opts.width!);
+    height = clamp(width * ratio);
+    presetLabel = `${width}x${height}`;
+  } else if (hasH) {
+    const ratio = width / height;
+    height = clamp(opts.height!);
+    width = clamp(height * ratio);
+    presetLabel = `${width}x${height}`;
+  }
+
+  const ratio = width / height;
+  const genAspect: 'square' | 'banner' | 'portrait' =
+    ratio >= 1.22 ? 'banner' : ratio <= 0.82 ? 'portrait' : 'square';
+
+  return { width, height, genAspect, presetLabel };
+}
+
+/**
+ * Edge-connected flood-fill background remover using sharp raw RGBA buffers.
+ * Preserves existing native alpha if already transparent, and preserves matching internal subject colors.
+ */
+export async function removeSolidBackgroundToTransparent(inputBuffer: Buffer): Promise<Buffer> {
+  const { data, info } = await sharp(inputBuffer)
+    .ensureAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const w = info.width;
+  const h = info.height;
+  if (w < 4 || h < 4) return inputBuffer;
+
+  const px = (x: number, y: number) => (y * w + x) * 4;
+  // Check corners: if already genuinely transparent, keep original alpha intact
+  const corners = [
+    [0, 0],
+    [w - 1, 0],
+    [0, h - 1],
+    [w - 1, h - 1],
+  ];
+  let transparentCorners = 0;
+  for (const [cx, cy] of corners) {
+    if (data[px(cx, cy) + 3] < 200) transparentCorners++;
+  }
+  if (transparentCorners >= 2) {
+    return sharp(data, { raw: { width: w, height: h, channels: 4 } }).png().toBuffer();
+  }
+
+  // Sample border pixels to find dominant solid background color
+  const samples: Array<[number, number, number]> = [];
+  const stepX = Math.max(1, Math.floor(w / 24));
+  const stepY = Math.max(1, Math.floor(h / 24));
+  for (let x = 0; x < w; x += stepX) {
+    let i = px(x, 0);
+    samples.push([data[i], data[i + 1], data[i + 2]]);
+    i = px(x, h - 1);
+    samples.push([data[i], data[i + 1], data[i + 2]]);
+  }
+  for (let y = 0; y < h; y += stepY) {
+    let i = px(0, y);
+    samples.push([data[i], data[i + 1], data[i + 2]]);
+    i = px(w - 1, y);
+    samples.push([data[i], data[i + 1], data[i + 2]]);
+  }
+  // Use median per channel so occasional corner artifacts don't skew background estimate
+  const med = (vals: number[]) => {
+    const sorted = [...vals].sort((a, b) => a - b);
+    return sorted[Math.floor(sorted.length / 2)] ?? 255;
+  };
+  const bgR = med(samples.map((s) => s[0]));
+  const bgG = med(samples.map((s) => s[1]));
+  const bgB = med(samples.map((s) => s[2]));
+
+  const dist = (idx: number) => {
+    const dr = data[idx] - bgR;
+    const dg = data[idx + 1] - bgG;
+    const db = data[idx + 2] - bgB;
+    return Math.sqrt(dr * dr + dg * dg + db * db);
+  };
+
+  const hardTol = 38;
+  const softTol = 74;
+  const total = w * h;
+  const visited = new Uint8Array(total);
+  const queue = new Int32Array(total);
+  let head = 0;
+  let tail = 0;
+
+  const tryEnqueue = (x: number, y: number) => {
+    const p = y * w + x;
+    if (visited[p]) return;
+    const d = dist(p * 4);
+    if (d <= softTol) {
+      visited[p] = 1;
+      queue[tail++] = p;
+    }
+  };
+
+  for (let x = 0; x < w; x++) {
+    tryEnqueue(x, 0);
+    tryEnqueue(x, h - 1);
+  }
+  for (let y = 1; y < h - 1; y++) {
+    tryEnqueue(0, y);
+    tryEnqueue(w - 1, y);
+  }
+
+  while (head < tail) {
+    const p = queue[head++];
+    const x = p % w;
+    const y = (p - x) / w;
+    const i = p * 4;
+    const d = dist(i);
+    if (d <= hardTol) {
+      data[i + 3] = 0;
+    } else {
+      // Soft feather alpha transition for clean anti-aliased edges
+      const ratio = (d - hardTol) / (softTol - hardTol);
+      data[i + 3] = Math.min(data[i + 3], Math.round(ratio * 255));
+      continue; // Don't flood past feathered boundary pixels into the subject
+    }
+    if (x > 0) tryEnqueue(x - 1, y);
+    if (x + 1 < w) tryEnqueue(x + 1, y);
+    if (y > 0) tryEnqueue(x, y - 1);
+    if (y + 1 < h) tryEnqueue(x, y + 1);
+  }
+
+  return sharp(data, { raw: { width: w, height: h, channels: 4 } }).png().toBuffer();
+}
+
+export async function resizeImageExact(
+  inputBuffer: Buffer,
+  width: number,
+  height: number,
+  transparent: boolean
+): Promise<Buffer> {
+  return sharp(inputBuffer)
+    .resize(width, height, {
+      fit: transparent ? 'contain' : 'cover',
+      position: 'centre',
+      background: transparent ? { r: 0, g: 0, b: 0, alpha: 0 } : { r: 15, g: 23, b: 42, alpha: 1 },
+    })
+    .png()
+    .toBuffer();
 }
 
 const lastGeneratedByUser = new Map<string, GeneratedImageArtifact>();
@@ -43,108 +257,663 @@ export function getLastGeneratedImage(userId: string, guildId?: string | null): 
   );
 }
 
-function sanitizeSvgMarkup(rawSvg: string, width: number, height: number): string | null {
-  const match = rawSvg.match(/<svg[\s\S]*?<\/svg>/i);
-  if (!match) return null;
-  let svg = match[0]
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/(?:xlink:)?href\s*=\s*(?:"(?:javascript:|https?:|http:|\/\/)[^"]*"|'(?:javascript:|https?:|http:|\/\/)[^']*')/gi, '')
-    .replace(/url\(\s*['"]?https?:\/\/[^)]+\)/gi, 'none');
-
-  if (!/xmlns\s*=/i.test(svg)) {
-    svg = svg.replace(/^<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+async function enhancePromptForPhotorealism(rawPrompt: string): Promise<string> {
+  const clean = rawPrompt.trim();
+  if (!clean) return 'photorealistic cinematic masterpiece, ultra detailed, 8k';
+  const hasArabic = /[\u0600-\u06FF]/.test(clean);
+  if (!hasArabic && clean.length >= 65) {
+    return clean;
   }
-  if (!/viewBox\s*=/i.test(svg)) {
-    svg = svg.replace(/^<svg/i, `<svg viewBox="0 0 ${width} ${height}"`);
+  try {
+    const enhanced = await runUnifiedAi({
+      startGeminiModel: 'gemini-helium',
+      thinking_level: 'minimal',
+      input:
+        `Rewrite this image request into ONE vivid, high-detail English FLUX image-generation prompt (max 65 words). ` +
+        `If the user did not specify a style (anime, 3D, cartoon, logo, pixel art, oil painting), default to ultra-crisp photorealistic photography with natural lighting, rich skin/material textures, realistic depth of field, and cinematic composition. ` +
+        `If exact English text/words inside the image are requested, keep them in quotes. Return ONLY the English prompt with zero quotes around the whole answer.\n\nRequest: ${clean}`,
+    });
+    const out = (enhanced.output_text || '').replace(/^["'`]+|["'`]+$/g, '').trim();
+    if (out && out.length >= 10) {
+      return out.slice(0, 460);
+    }
+  } catch {
+    // Fallback to raw prompt if enhancement fails
   }
-  return svg;
+  return hasArabic ? `${clean}, photorealistic, high detail, natural cinematic lighting` : clean;
 }
 
-function buildFallbackSvg(prompt: string, width: number, height: number): string {
-  const hash = crypto.createHash('sha256').update(prompt).digest();
-  const c1 = `#${hash.subarray(0, 3).toString('hex')}`;
-  const c2 = `#${hash.subarray(3, 6).toString('hex')}`;
-  const c3 = `#${hash.subarray(6, 9).toString('hex')}`;
-  const cx = Math.round(width / 2);
-  const cy = Math.round(height / 2);
-  const r = Math.round(Math.min(width, height) * 0.34);
+async function buildEditedPromptViaFreeGeminiVision(
+  sourceImageBuffer: Buffer,
+  editInstruction: string,
+  transparent: boolean
+): Promise<string | null> {
+  try {
+    const cleanBuf = await sharp(sourceImageBuffer)
+      .resize(1024, 1024, { fit: 'inside', withoutEnlargement: true })
+      .jpeg({ quality: 86 })
+      .toBuffer();
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
-    <defs>
-      <radialGradient id="bg" cx="50%" cy="35%" r="75%">
-        <stop offset="0%" stop-color="${c1}" stop-opacity="0.95"/>
-        <stop offset="65%" stop-color="#0f0f1a" stop-opacity="1"/>
-        <stop offset="100%" stop-color="#060609" stop-opacity="1"/>
-      </radialGradient>
-      <linearGradient id="accent" x1="0%" y1="0%" x2="100%" y2="100%">
-        <stop offset="0%" stop-color="${c2}"/>
-        <stop offset="100%" stop-color="${c3}"/>
-      </linearGradient>
-    </defs>
-    <rect width="${width}" height="${height}" fill="url(#bg)"/>
-    <circle cx="${cx}" cy="${cy}" r="${r + 45}" fill="none" stroke="url(#accent)" stroke-width="6" opacity="0.45"/>
-    <polygon points="${cx},${cy - r} ${cx + Math.round(r * 0.87)},${cy + Math.round(r * 0.5)} ${cx - Math.round(r * 0.87)},${cy + Math.round(r * 0.5)}" fill="url(#accent)" opacity="0.85"/>
-    <circle cx="${cx}" cy="${cy}" r="${Math.round(r * 0.42)}" fill="#09090d" stroke="#ffffff" stroke-opacity="0.35" stroke-width="4"/>
-  </svg>`;
+    const editRes = await runUnifiedAi({
+      startGeminiModel: 'gemini-4-hydrogen',
+      thinking_level: 'minimal',
+      input: [
+        {
+          type: 'image',
+          data: cleanBuf.toString('base64'),
+          mime_type: 'image/jpeg',
+        },
+        {
+          type: 'text',
+          text:
+            `Inspect this reference image carefully and create ONE cohesive English image-generation prompt (max 75 words) that faithfully recreates the EXACT main subject, pose, framing, identity, and visual style of this image while applying the user's requested edit below.\n` +
+            `User Edit Request: ${editInstruction}\n` +
+            `${transparent ? 'Place the edited subject isolated on a pure flat solid background with crisp edges.' : ''}\n` +
+            `Return ONLY the final English prompt without any explanation or quotes.`,
+        },
+      ],
+    });
+    const out = (editRes.output_text || '').replace(/^["'`]+|["'`]+$/g, '').trim();
+    return out && out.length >= 12 ? out.slice(0, 460) : null;
+  } catch (err) {
+    console.warn('[STAR VICE Free Vision Edit] Prompt synthesis failed:', err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+function getCleanImageKey(...names: string[]): string {
+  for (const name of names) {
+    let val = (process.env[name] || '').trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1).trim();
+    }
+    if (/^bearer\s+/i.test(val)) {
+      val = val.replace(/^bearer\s+/i, '').trim();
+    }
+    if (val && !val.startsWith('MY_') && !val.startsWith('AIza')) {
+      return val;
+    }
+  }
+  return '';
+}
+
+function getOpenAiImageConfig(): {
+  apiKey: string;
+  baseUrl: string;
+  genModels: string[];
+  editModels: string[];
+} | null {
+  const apiKey = getCleanImageKey('OPENAI_IMAGE_API_KEY', 'OPENAI_API_KEY');
+  if (!apiKey) return null;
+
+  const { baseUrl, reroutedFromProxy } = resolveOpenAiBaseUrl(apiKey);
+  const custom = (process.env.OPENAI_IMAGE_MODEL || '').trim();
+  const safeCustom =
+    reroutedFromProxy && custom && !/^(?:gpt-image-|dall-e-)/i.test(custom) ? '' : custom;
+  const genModels = Array.from(
+    new Set([safeCustom, 'gpt-image-1.5', 'gpt-image-1', 'gpt-image-1-mini', 'dall-e-3'].filter(Boolean))
+  );
+  const editModels = Array.from(
+    new Set(
+      [safeCustom && safeCustom !== 'dall-e-3' ? safeCustom : '', 'gpt-image-1.5', 'gpt-image-1', 'gpt-image-1-mini'].filter(
+        Boolean
+      )
+    )
+  );
+  return { apiKey, baseUrl, genModels, editModels };
+}
+
+function resolveOpenAiImageSize(
+  model: string,
+  aspect: 'square' | 'banner' | 'portrait'
+): string {
+  if (model === 'dall-e-3') {
+    if (aspect === 'banner') return '1792x1024';
+    if (aspect === 'portrait') return '1024x1792';
+    return '1024x1024';
+  }
+  if (aspect === 'banner') return '1536x1024';
+  if (aspect === 'portrait') return '1024x1536';
+  return '1024x1024';
+}
+
+// Account-level circuit breaker so HTTP 401/402 never spams all OpenAI image models
+let openAiImageExhaustedUntil = 0;
+
+function isOpenAiImageUnavailable(status: number, bodyText: string): boolean {
+  return (
+    status === 401 ||
+    status === 402 ||
+    /balance_exhausted|insufficient_quota|account balance is exhausted|no credits remaining|invalid_api_key|authentication_error/i.test(
+      bodyText
+    ) ||
+    isAccountExhaustedError(bodyText)
+  );
+}
+
+function markOpenAiImageExhausted(provider: string, status: number, errTxt: string): void {
+  const wasActive = Date.now() < openAiImageExhaustedUntil;
+  const isAuthErr = status === 401 || /invalid_api_key|authentication_error/i.test(errTxt);
+  openAiImageExhaustedUntil = Date.now() + (isAuthErr ? 10 : 30) * 60_000;
+  if (!wasActive) {
+    console.warn(
+      `[STAR VICE OpenAI Image] ${
+        isAuthErr ? 'API key/endpoint rejected' : 'Account balance exhausted'
+      } on ${provider} (HTTP ${status}); using strongest free FLUX/Pollinations image stack.`
+    );
+  }
+}
+
+async function decodeOpenAiImageResponse(
+  res: Response,
+  signal: AbortSignal,
+  provider: string
+): Promise<{
+  image: { buffer: Buffer; ext: 'png' | 'jpg'; provider: string } | null;
+  exhausted: boolean;
+}> {
+  if (!res.ok) {
+    const errTxt = await res.text().catch(() => '');
+    if (isOpenAiImageUnavailable(res.status, errTxt)) {
+      markOpenAiImageExhausted(provider, res.status, errTxt);
+      return { image: null, exhausted: true };
+    }
+    console.warn(`[STAR VICE OpenAI Image] ${provider} HTTP ${res.status}: ${errTxt.slice(0, 220)}`);
+    return { image: null, exhausted: false };
+  }
+  const json = (await res.json()) as {
+    data?: Array<{ b64_json?: string; url?: string }>;
+  };
+  const first = json.data?.[0];
+  if (first?.b64_json) {
+    const buf = Buffer.from(first.b64_json, 'base64');
+    if (buf.length > 4096) {
+      return { image: { buffer: buf, ext: 'png', provider }, exhausted: false };
+    }
+  } else if (first?.url && /^https?:\/\//i.test(first.url)) {
+    const imgRes = await fetch(first.url, { signal });
+    if (imgRes.ok) {
+      const buf = Buffer.from(await imgRes.arrayBuffer());
+      if (buf.length > 4096) {
+        return { image: { buffer: buf, ext: 'png', provider }, exhausted: false };
+      }
+    }
+  }
+  return { image: null, exhausted: false };
+}
+
+async function generateViaOpenAiImages(
+  prompt: string,
+  aspect: 'square' | 'banner' | 'portrait',
+  quality: 'auto' | 'low' | 'medium' | 'high' = 'auto',
+  transparent = false
+): Promise<{ buffer: Buffer; ext: 'png' | 'jpg'; provider: string } | null> {
+  if (Date.now() < openAiImageExhaustedUntil) return null;
+  const cfg = getOpenAiImageConfig();
+  if (!cfg) return null;
+
+  for (const model of cfg.genModels) {
+    if (Date.now() < openAiImageExhaustedUntil) break;
+    if (transparent && model === 'dall-e-3') continue;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 35_000);
+    try {
+      const size = resolveOpenAiImageSize(model, aspect);
+      const body: Record<string, unknown> = {
+        model,
+        prompt,
+        n: 1,
+        size,
+      };
+      if (model === 'dall-e-3') {
+        body.response_format = 'b64_json';
+        body.quality = quality === 'low' ? 'standard' : 'hd';
+      } else {
+        if (quality !== 'auto') body.quality = quality;
+        if (transparent) {
+          body.background = 'transparent';
+          body.output_format = 'png';
+        }
+      }
+      const res = await fetch(`${cfg.baseUrl}/images/generations`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${cfg.apiKey}`,
+        },
+        body: JSON.stringify(body),
+        signal: ctrl.signal,
+      });
+      const decoded = await decodeOpenAiImageResponse(res, ctrl.signal, model);
+      if (decoded.exhausted) break;
+      if (decoded.image) return decoded.image;
+    } catch (err) {
+      console.warn(`[STAR VICE OpenAI Image] ${model} failed:`, err instanceof Error ? err.message : err);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+async function editViaOpenAiImages(
+  prompt: string,
+  sourceImageBuffer: Buffer,
+  aspect: 'square' | 'banner' | 'portrait',
+  quality: 'auto' | 'low' | 'medium' | 'high' = 'auto',
+  transparent = false
+): Promise<{ buffer: Buffer; ext: 'png' | 'jpg'; provider: string } | null> {
+  if (Date.now() < openAiImageExhaustedUntil) return null;
+  const cfg = getOpenAiImageConfig();
+  if (!cfg) return null;
+
+  for (const model of cfg.editModels) {
+    if (Date.now() < openAiImageExhaustedUntil) break;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 40_000);
+    try {
+      const form = new FormData();
+      form.append('model', model);
+      form.append('prompt', prompt);
+      form.append('size', resolveOpenAiImageSize(model, aspect));
+      if (quality !== 'auto') form.append('quality', quality);
+      if (transparent) {
+        form.append('background', 'transparent');
+        form.append('output_format', 'png');
+      }
+      const uint8 = new Uint8Array(sourceImageBuffer);
+      form.append('image', new Blob([uint8], { type: 'image/png' }), 'source.png');
+
+      const res = await fetch(`${cfg.baseUrl}/images/edits`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.apiKey}`,
+        },
+        body: form,
+        signal: ctrl.signal,
+      });
+      const decoded = await decodeOpenAiImageResponse(res, ctrl.signal, `${model}-edit`);
+      if (decoded.exhausted) break;
+      if (decoded.image) return decoded.image;
+    } catch (err) {
+      console.warn(`[STAR VICE OpenAI Image Edit] ${model} failed:`, err instanceof Error ? err.message : err);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+// Per-engine cooldown trackers for zero-card free image models
+const hfSpaceCooldownUntil = new Map<string, number>();
+let pollinationsFreeCooldownUntil = 0;
+
+function snapDimensionToGrid(val: number, min = 512, max = 1024, step = 64): number {
+  const clamped = Math.max(min, Math.min(max, val));
+  return Math.max(min, Math.min(max, Math.round(clamped / step) * step));
+}
+
+async function generateViaGenPollinationsKey(
+  prompt: string,
+  width: number,
+  height: number
+): Promise<{ buffer: Buffer; ext: 'png' | 'jpg'; provider: string } | null> {
+  const apiKey = getCleanImageKey('POLLINATIONS_API_KEY');
+  if (!apiKey) return null;
+  const seed = crypto.randomInt(1, 2_147_483_647);
+  const encoded = encodeURIComponent(prompt.slice(0, 450));
+  const w = snapDimensionToGrid(width, 512, 1280, 32);
+  const h = snapDimensionToGrid(height, 512, 1280, 32);
+  const freeModels = [
+    'black-forest-labs/flux.1.1-pro',
+    'black-forest-labs/flux.2-flex',
+    'tongyi-mai/z-image-turbo',
+    'flux',
+  ];
+
+  for (const model of freeModels) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 32_000);
+    try {
+      const url = `https://gen.pollinations.ai/image/${encoded}?width=${w}&height=${h}&model=${encodeURIComponent(model)}&nologo=true&seed=${seed}`;
+      const res = await fetch(url, {
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'User-Agent': 'TiroBot/1.0',
+          Accept: 'image/*,*/*',
+        },
+        signal: ctrl.signal,
+      });
+      if (!res.ok) continue;
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.startsWith('image/')) continue;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < 4096) continue;
+      return { buffer: buf, ext: ct.includes('png') ? 'png' : 'jpg', provider: `pollinations-${model.split('/').pop()}` };
+    } catch {
+      // next model
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+async function generateViaHfRouterFreeTier(
+  prompt: string,
+  width: number,
+  height: number
+): Promise<{ buffer: Buffer; ext: 'png' | 'jpg'; provider: string } | null> {
+  const hfToken = getCleanImageKey('HF_TOKEN', 'HUGGINGFACE_API_KEY', 'HF_API_KEY');
+  if (!hfToken) return null;
+  const w = snapDimensionToGrid(width, 512, 1024, 64);
+  const h = snapDimensionToGrid(height, 512, 1024, 64);
+
+  for (const model of ['black-forest-labs/FLUX.1-dev', 'black-forest-labs/FLUX.1-schnell']) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 32_000);
+    try {
+      const res = await fetch(`https://router.huggingface.co/hf-inference/models/${model}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${hfToken}`,
+          'Content-Type': 'application/json',
+          Accept: 'image/png',
+        },
+        body: JSON.stringify({
+          inputs: prompt.slice(0, 450),
+          parameters: { width: w, height: h },
+        }),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) continue;
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.startsWith('image/')) continue;
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < 4096) continue;
+      return { buffer: buf, ext: ct.includes('png') ? 'png' : 'jpg', provider: model.split('/').pop() || 'flux-hf' };
+    } catch {
+      // try next
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+async function generateViaPublicFluxSpaces(
+  prompt: string,
+  width: number,
+  height: number
+): Promise<{ buffer: Buffer; ext: 'png' | 'jpg'; provider: string } | null> {
+  const w = snapDimensionToGrid(width, 512, 1024, 64);
+  const h = snapDimensionToGrid(height, 512, 1024, 64);
+  const seed = crypto.randomInt(1, 2_147_483_647);
+
+  const spaces = [
+    { label: 'flux.1-schnell', baseUrl: 'https://black-forest-labs-flux-1-schnell.hf.space', steps: 4 },
+    { label: 'flux.1-schnell-mirror', baseUrl: 'https://evalstate-flux1-schnell.hf.space', steps: 4 },
+  ];
+
+  const now = Date.now();
+  for (const space of spaces) {
+    if ((hfSpaceCooldownUntil.get(space.baseUrl) ?? 0) > now) continue;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 24_000);
+    try {
+      const post = await fetch(`${space.baseUrl}/gradio_api/call/infer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'User-Agent': 'TiroBot/1.0' },
+        body: JSON.stringify({
+          data: [prompt.slice(0, 450), seed, false, w, h, space.steps],
+        }),
+        signal: ctrl.signal,
+      });
+      if (!post.ok) {
+        if (post.status === 429 || post.status >= 500) {
+          hfSpaceCooldownUntil.set(space.baseUrl, Date.now() + 75_000);
+        }
+        continue;
+      }
+      const postJson = (await post.json()) as { event_id?: string };
+      if (!postJson.event_id) continue;
+
+      const sseRes = await fetch(`${space.baseUrl}/gradio_api/call/infer/${postJson.event_id}`, {
+        headers: { 'User-Agent': 'TiroBot/1.0' },
+        signal: ctrl.signal,
+      });
+      if (!sseRes.ok) {
+        hfSpaceCooldownUntil.set(space.baseUrl, Date.now() + 75_000);
+        continue;
+      }
+      const sseText = await sseRes.text();
+      if (/event:\s*error/i.test(sseText)) {
+        // ZeroGPU temporary anonymous burst cap on this mirror
+        hfSpaceCooldownUntil.set(space.baseUrl, Date.now() + 90_000);
+        continue;
+      }
+
+      const urlMatch = sseText.match(/"url"\s*:\s*"(https?:\/\/[^"]+)"/);
+      if (!urlMatch?.[1]) continue;
+
+      const imgRes = await fetch(urlMatch[1], {
+        headers: { 'User-Agent': 'TiroBot/1.0' },
+        signal: ctrl.signal,
+      });
+      if (!imgRes.ok) continue;
+      const rawBuf = Buffer.from(await imgRes.arrayBuffer());
+      if (rawBuf.length < 4096) continue;
+      // Convert WebP/JPEG from Gradio into crisp PNG right away
+      const pngBuf = await sharp(rawBuf).png().toBuffer();
+      return { buffer: pngBuf, ext: 'png', provider: space.label };
+    } catch {
+      hfSpaceCooldownUntil.set(space.baseUrl, Date.now() + 45_000);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+async function generateViaPollinations(
+  prompt: string,
+  width: number,
+  height: number
+): Promise<{ buffer: Buffer; ext: 'png' | 'jpg'; provider: string; retryWaitSec?: number } | null> {
+  const w = snapDimensionToGrid(width, 512, 1280, 64);
+  const h = snapDimensionToGrid(height, 512, 1280, 64);
+  const encoded = encodeURIComponent(prompt.slice(0, 450));
+
+  const tryFetchPollinations = async (model: string): Promise<
+    { ok: true; buffer: Buffer; ext: 'png' | 'jpg'; provider: string } | { ok: false; retryAfterSec?: number }
+  > => {
+    const seed = crypto.randomInt(1, 2_147_483_647);
+    const url = `https://image.pollinations.ai/prompt/${encoded}?width=${w}&height=${h}&model=${model}&nologo=true&seed=${seed}`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 32_000);
+    try {
+      const res = await fetch(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; TiroBot/1.0)',
+          Accept: 'image/png,image/jpeg,image/webp,*/*',
+        },
+        signal: ctrl.signal,
+      });
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        const retryMatch = errBody.match(/retry\s*after\s*(\d+)\s*s/i);
+        const retrySec = retryMatch ? Math.max(1, Number(retryMatch[1])) : undefined;
+        if (res.status === 402 || res.status === 429) {
+          pollinationsFreeCooldownUntil = Date.now() + (retrySec ?? 45) * 1000;
+        }
+        return { ok: false, retryAfterSec: retrySec };
+      }
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.startsWith('image/')) return { ok: false };
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length < 4096) return { ok: false };
+      return { ok: true, buffer: buf, ext: ct.includes('png') ? 'png' : 'jpg', provider: `pollinations-${model}` };
+    } catch {
+      return { ok: false };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const now = Date.now();
+  if (pollinationsFreeCooldownUntil > now) {
+    const remSec = Math.ceil((pollinationsFreeCooldownUntil - now) / 1000);
+    if (remSec <= 16) {
+      await new Promise((r) => setTimeout(r, (remSec + 1) * 1000));
+    } else {
+      return { buffer: Buffer.alloc(0), ext: 'png', provider: 'cooldown', retryWaitSec: remSec };
+    }
+  }
+
+  const first = await tryFetchPollinations('flux');
+  if (first.ok) return { buffer: first.buffer, ext: first.ext, provider: first.provider };
+
+  // If network burst cooldown is short (<= 16s), wait once and fulfill instead of failing!
+  const waitSec = first.retryAfterSec;
+  if (waitSec && waitSec <= 16) {
+    await new Promise((r) => setTimeout(r, (waitSec + 1) * 1000));
+    const retry = await tryFetchPollinations('flux');
+    if (retry.ok) return { buffer: retry.buffer, ext: retry.ext, provider: retry.provider };
+  } else if (!waitSec) {
+    const second = await tryFetchPollinations('sana');
+    if (second.ok) return { buffer: second.buffer, ext: second.ext, provider: second.provider };
+  }
+
+  if (waitSec) {
+    return { buffer: Buffer.alloc(0), ext: 'png', provider: 'cooldown', retryWaitSec: waitSec };
+  }
+  return null;
 }
 
 export async function generateCustomImagePng(
   prompt: string,
-  options?: { userId?: string; guildId?: string | null; aspect?: 'square' | 'banner' }
-): Promise<{ ok: boolean; artifact?: GeneratedImageArtifact; error?: string }> {
-  const aspect = options?.aspect === 'banner' ? 'banner' : 'square';
-  const width = aspect === 'banner' ? 1200 : 1024;
-  const height = aspect === 'banner' ? 675 : 1024;
+  options?: {
+    userId?: string;
+    guildId?: string | null;
+    aspect?: 'square' | 'banner' | 'portrait';
+    preset?: string;
+    width?: number;
+    height?: number;
+    transparent?: boolean;
+    quality?: 'auto' | 'low' | 'medium' | 'high';
+    referenceImageBuffer?: Buffer | null;
+  }
+): Promise<{ ok: boolean; artifact?: GeneratedImageArtifact; provider?: string; error?: string }> {
+  const dims = resolveImageDimensions({
+    preset: options?.preset,
+    aspect: options?.aspect,
+    width: options?.width,
+    height: options?.height,
+  });
+  const aspect = dims.genAspect;
+  const width = dims.width;
+  const height = dims.height;
+  const transparent = Boolean(options?.transparent);
+  const quality = options?.quality || 'auto';
 
-  let svgMarkup: string | null = null;
-  try {
-    const designPrompt = `Create a stunning, intricate, professional, high-contrast vector illustration SVG (${width}x${height}, viewBox="0 0 ${width} ${height}") for:
-"${prompt}"
+  // Step 1: Turn Arabic/short prompts into vivid English prompts via free Gemini Helium/Hydrogen
+  let enhancedPrompt = await enhancePromptForPhotorealism(prompt);
+  if (transparent) {
+    const subjectHasWhite = /\b(white|snow|cloud|ghost|angel|milk|swan|polar|ice)\b|أبيض|ابيض|ثلج|سحاب|شبح/i.test(
+      `${prompt} ${enhancedPrompt}`
+    );
+    const bgGuide = subjectHasWhite
+      ? 'isolated centered subject on a pure flat solid bright neon green #00FF00 chroma key background, crisp clean edges, zero shadows, no text, no props'
+      : 'isolated centered subject on a pure flat solid white #FFFFFF studio background, crisp clean edges, zero shadows, no gradients, no background objects';
+    enhancedPrompt = `${enhancedPrompt}, ${bgGuide}`;
+  }
 
-DESIGN RULES:
-- Use rich layered SVG elements: radial/linear <defs> gradients, glow/drop-shadow shapes, detailed silhouettes, characters/emblems/scenery, stars/particles, atmospheric lighting, and clean geometric composition.
-- No external URLs, no <image>, no <script>, no <foreignObject>, no event handlers.
-- If text/letters appear inside an emblem, use bold clean Latin initials or pure visual iconography so typography renders sharply everywhere.
-- Return ONLY the raw <svg ...>...</svg> markup with zero explanation or markdown fences.`;
+  // Step 2: Best available AI Engine —
+  // For edits: OpenAI Image Edit if healthy -> otherwise FREE Gemini Vision analysis + FLUX.1-schnell / Pollinations!
+  // For creation: OpenAI (if healthy) -> Pollinations Key Pro -> HF Router -> Public FLUX.1-schnell Spaces -> Pollinations Free FLUX!
+  let generated: { buffer: Buffer; ext: 'png' | 'jpg'; provider: string } | null = null;
+  let retryWaitSec: number | undefined;
 
-    const res = await runUnifiedAi({
-      startGeminiModel: 'gemini-helium',
-      input: designPrompt,
-      thinking_level: 'minimal',
-    });
-    const textOut = res.output_text?.trim() || '';
-    if (textOut) {
-      svgMarkup = sanitizeSvgMarkup(textOut, width, height);
+  if (options?.referenceImageBuffer) {
+    if (getOpenAiImageConfig() && Date.now() >= openAiImageExhaustedUntil) {
+      generated = await editViaOpenAiImages(
+        enhancedPrompt,
+        options.referenceImageBuffer,
+        aspect,
+        quality,
+        transparent
+      );
     }
-  } catch {
-    svgMarkup = null;
+    if (!generated) {
+      const visionEditPrompt = await buildEditedPromptViaFreeGeminiVision(
+        options.referenceImageBuffer,
+        prompt,
+        transparent
+      );
+      const editPrompt = visionEditPrompt || enhancedPrompt;
+      generated =
+        (await generateViaGenPollinationsKey(editPrompt, width, height)) ??
+        (await generateViaHfRouterFreeTier(editPrompt, width, height)) ??
+        (await generateViaPublicFluxSpaces(editPrompt, width, height));
+      if (!generated) {
+        const pol = await generateViaPollinations(editPrompt, width, height);
+        if (pol && pol.buffer.length > 4096) {
+          generated = { buffer: pol.buffer, ext: pol.ext, provider: pol.provider };
+        } else if (pol?.retryWaitSec) {
+          retryWaitSec = pol.retryWaitSec;
+        }
+      }
+      if (generated) {
+        generated.provider = `gemini-vision+${generated.provider}`;
+      }
+    }
+  } else {
+    generated =
+      (await generateViaOpenAiImages(enhancedPrompt, aspect, quality, transparent)) ??
+      (await generateViaGenPollinationsKey(enhancedPrompt, width, height)) ??
+      (await generateViaHfRouterFreeTier(enhancedPrompt, width, height)) ??
+      (await generateViaPublicFluxSpaces(enhancedPrompt, width, height));
+    if (!generated) {
+      const pol = await generateViaPollinations(enhancedPrompt, width, height);
+      if (pol && pol.buffer.length > 4096) {
+        generated = { buffer: pol.buffer, ext: pol.ext, provider: pol.provider };
+      } else if (pol?.retryWaitSec) {
+        retryWaitSec = pol.retryWaitSec;
+      }
+    }
   }
 
-  if (!svgMarkup) {
-    svgMarkup = buildFallbackSvg(prompt, width, height);
+  if (!generated) {
+    return {
+      ok: false,
+      error: retryWaitSec
+        ? `محركات توليد الصور المجانية (FLUX / Pollinations) مشغولة حالياً بحد الطلبات المؤقت — أعد المحاولة بعد ${retryWaitSec} ثانية.`
+        : 'محركات توليد الصور المجانية مشغولة لحظياً (FLUX.1-schnell / Pollinations) — حاول مرة ثانية بعد ثوانٍ قليلة.',
+    };
   }
 
-  let pngBuffer: Buffer;
+  // Step 3: Post-process transparency (if requested) and exact pixel dimensions via sharp
+  let finalBuffer = generated.buffer;
+  let finalExt: 'png' | 'jpg' = generated.ext;
   try {
-    const resvg = new Resvg(svgMarkup, {
-      fitTo: { mode: 'width', value: width },
-    });
-    pngBuffer = Buffer.from(resvg.render().asPng());
-  } catch {
-    const fallbackResvg = new Resvg(buildFallbackSvg(prompt, width, height), {
-      fitTo: { mode: 'width', value: width },
-    });
-    pngBuffer = Buffer.from(fallbackResvg.render().asPng());
+    if (transparent) {
+      finalBuffer = await removeSolidBackgroundToTransparent(finalBuffer);
+      finalExt = 'png';
+    }
+    finalBuffer = await resizeImageExact(finalBuffer, width, height, transparent);
+    finalExt = 'png';
+  } catch (procErr) {
+    console.warn('[STAR VICE Image PostProcess] Resize/BG-removal skipped:', procErr instanceof Error ? procErr.message : procErr);
   }
 
   const artifact: GeneratedImageArtifact = {
-    buffer: pngBuffer,
-    filename: `tiro-art-${Date.now().toString(36)}.png`,
+    buffer: finalBuffer,
+    filename: `tiro-${dims.presetLabel.replace(/[^a-z0-9x_-]/gi, '') || 'art'}-${Date.now().toString(36)}.${finalExt}`,
     prompt: prompt.slice(0, 200),
     width,
     height,
+    transparent,
+    preset: dims.presetLabel,
     createdAt: Date.now(),
   };
 
@@ -156,7 +925,7 @@ DESIGN RULES:
     lastGeneratedByGuild.set(options.guildId, artifact);
   }
 
-  return { ok: true, artifact };
+  return { ok: true, artifact, provider: generated.provider };
 }
 
 // ==========================================
@@ -326,6 +1095,22 @@ interface CachedMsgSnapshot {
   at: number;
 }
 
+db.exec(`
+  CREATE TABLE IF NOT EXISTS tiro_recent_msg_snapshots (
+    message_id TEXT PRIMARY KEY,
+    guild_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    channel_name TEXT NOT NULL,
+    author_id TEXT NOT NULL,
+    author_tag TEXT NOT NULL,
+    content TEXT NOT NULL,
+    attachments_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_recent_msg_snap_guild
+    ON tiro_recent_msg_snapshots(guild_id, created_at DESC);
+`);
+
 const recentMsgCache = new Map<string, CachedMsgSnapshot>();
 
 export function recordChatMessageSnapshot(message: Message): void {
@@ -341,16 +1126,51 @@ export function recordChatMessageSnapshot(message: Message): void {
     if (oldestKey) recentMsgCache.delete(oldestKey);
   }
 
+  const channelName =
+    'name' in message.channel && message.channel.name ? message.channel.name : message.channel.id;
+  const authorTag = message.member?.displayName || message.author.tag;
+  const nowIso = new Date().toISOString();
+
   recentMsgCache.set(message.id, {
     guildId: message.guild.id,
     channelId: message.channel.id,
-    channelName: 'name' in message.channel && message.channel.name ? message.channel.name : message.channel.id,
+    channelName,
     authorId: message.author.id,
-    authorTag: message.member?.displayName || message.author.tag,
+    authorTag,
     content: message.content || '',
     attachments,
     at: Date.now(),
   });
+
+  // Always persist snapshot in SQLite so deleted messages & images are recoverable even after restart
+  try {
+    db.prepare(
+      `INSERT OR REPLACE INTO tiro_recent_msg_snapshots
+       (message_id, guild_id, channel_id, channel_name, author_id, author_tag, content, attachments_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      message.id,
+      message.guild.id,
+      message.channel.id,
+      channelName,
+      message.author.id,
+      authorTag,
+      (message.content || '').slice(0, 1800),
+      JSON.stringify(attachments),
+      nowIso
+    );
+    if (Math.random() < 0.03) {
+      db.prepare(
+        `DELETE FROM tiro_recent_msg_snapshots
+         WHERE guild_id = ? AND message_id NOT IN (
+           SELECT message_id FROM tiro_recent_msg_snapshots
+           WHERE guild_id = ? ORDER BY created_at DESC LIMIT 1500
+         )`
+      ).run(message.guild.id, message.guild.id);
+    }
+  } catch {
+    // non-fatal
+  }
 }
 
 async function dispatchLogEmbedToGuild(
@@ -376,7 +1196,43 @@ export async function handleLoggedMessageDelete(message: Message | PartialMessag
   if (!message.guild) return;
   if (message.author?.bot) return;
 
-  const cached = recentMsgCache.get(message.id);
+  let cached = recentMsgCache.get(message.id);
+  if (!cached) {
+    try {
+      const snapRow = db
+        .prepare('SELECT * FROM tiro_recent_msg_snapshots WHERE message_id = ?')
+        .get(message.id) as
+        | {
+            guild_id: string;
+            channel_id: string;
+            channel_name: string;
+            author_id: string;
+            author_tag: string;
+            content: string;
+            attachments_json: string;
+            created_at: string;
+          }
+        | undefined;
+      if (snapRow) {
+        cached = {
+          guildId: snapRow.guild_id,
+          channelId: snapRow.channel_id,
+          channelName: snapRow.channel_name,
+          authorId: snapRow.author_id,
+          authorTag: snapRow.author_tag,
+          content: snapRow.content,
+          attachments: JSON.parse(snapRow.attachments_json || '[]') as Array<{
+            name: string;
+            url: string;
+            contentType: string;
+          }>,
+          at: Date.parse(snapRow.created_at) || Date.now(),
+        };
+      }
+    } catch {
+      // non-fatal
+    }
+  }
   const authorId = message.author?.id || cached?.authorId || '';
   const authorTag =
     message.member?.displayName || message.author?.tag || cached?.authorTag || 'عضو غير معروف';
@@ -500,37 +1356,126 @@ export interface MessageLogRow {
   created_at: string;
 }
 
+export interface QueryMessageLogOptions {
+  authorId?: string;
+  channelId?: string;
+  eventType?: 'delete' | 'edit' | 'all';
+  limit?: number;
+  offset?: number;
+  date?: string; // YYYY-MM-DD, 'today', 'yesterday', 'اليوم', 'أمس'
+  beforeMessageId?: string;
+  afterMessageId?: string;
+  aroundText?: string;
+  direction?: 'before' | 'after' | 'around';
+  imagesOnly?: boolean;
+}
+
+function normalizeDateFilter(raw?: string): string | null {
+  const s = (raw || '').trim().toLowerCase();
+  if (!s) return null;
+  if (s === 'today' || s === 'اليوم') {
+    return new Date().toISOString().slice(0, 10);
+  }
+  if (s === 'yesterday' || s === 'أمس' || s === 'امس') {
+    return new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  }
+  const isoMatch = s.match(/(\d{4}-\d{2}-\d{2})/);
+  return isoMatch ? isoMatch[1] : null;
+}
+
 export function queryGuildMessageLogs(
   guildId: string,
-  options?: { authorId?: string; eventType?: 'delete' | 'edit' | 'all'; limit?: number }
+  options?: QueryMessageLogOptions
 ): MessageLogRow[] {
   const limit = Math.min(Math.max(1, options?.limit || 15), 40);
+  const offset = Math.max(0, options?.offset || 0);
+  const where: string[] = ['guild_id = ?'];
+  const params: Array<string | number> = [guildId];
+
   if (options?.authorId) {
-    return db
-      .prepare(
-        `SELECT * FROM discord_message_logs
-         WHERE guild_id = ? AND author_id = ?
-         ${options.eventType && options.eventType !== 'all' ? 'AND event_type = ?' : ''}
-         ORDER BY id DESC LIMIT ?`
-      )
-      .all(
-        ...(options.eventType && options.eventType !== 'all'
-          ? [guildId, options.authorId, options.eventType, limit]
-          : [guildId, options.authorId, limit])
-      ) as MessageLogRow[];
+    where.push('author_id = ?');
+    params.push(options.authorId);
   }
-  return db
-    .prepare(
-      `SELECT * FROM discord_message_logs
-       WHERE guild_id = ?
-       ${options?.eventType && options.eventType !== 'all' ? 'AND event_type = ?' : ''}
-       ORDER BY id DESC LIMIT ?`
-    )
-    .all(
-      ...(options?.eventType && options.eventType !== 'all'
-        ? [guildId, options.eventType, limit]
-        : [guildId, limit])
-    ) as MessageLogRow[];
+  if (options?.channelId) {
+    where.push('channel_id = ?');
+    params.push(options.channelId);
+  }
+  if (options?.eventType && options.eventType !== 'all') {
+    where.push('event_type = ?');
+    params.push(options.eventType);
+  }
+
+  const day = normalizeDateFilter(options?.date);
+  if (day) {
+    where.push('created_at LIKE ?');
+    params.push(`${day}%`);
+  }
+
+  if (options?.imagesOnly) {
+    where.push("attachments_json != '[]' AND attachments_json != ''");
+  }
+
+  // Anchor message lookup (either explicit messageId or text snippet in snapshots/logs)
+  let anchorTimestamp: string | null = null;
+  if (options?.aroundText && options.aroundText.trim()) {
+    const kw = `%${options.aroundText.trim().slice(0, 80)}%`;
+    const snapAnchor = db
+      .prepare(
+        `SELECT created_at FROM tiro_recent_msg_snapshots
+         WHERE guild_id = ? AND content LIKE ?
+         ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(guildId, kw) as { created_at: string } | undefined;
+    const logAnchor = snapAnchor
+      ? undefined
+      : (db
+          .prepare(
+            `SELECT created_at FROM discord_message_logs
+             WHERE guild_id = ? AND (content LIKE ? OR old_content LIKE ?)
+             ORDER BY id DESC LIMIT 1`
+          )
+          .get(guildId, kw, kw) as { created_at: string } | undefined);
+    anchorTimestamp = snapAnchor?.created_at || logAnchor?.created_at || null;
+  }
+
+  const anchorId = options?.beforeMessageId || options?.afterMessageId;
+  if (!anchorTimestamp && anchorId && /^\d{17,21}$/.test(anchorId)) {
+    const snap = db
+      .prepare('SELECT created_at FROM tiro_recent_msg_snapshots WHERE message_id = ?')
+      .get(anchorId) as { created_at: string } | undefined;
+    const logRow = snap
+      ? undefined
+      : (db
+          .prepare('SELECT created_at FROM discord_message_logs WHERE message_id = ? ORDER BY id DESC LIMIT 1')
+          .get(anchorId) as { created_at: string } | undefined);
+    anchorTimestamp = snap?.created_at || logRow?.created_at || null;
+  }
+
+  if (anchorTimestamp) {
+    const dir =
+      options?.direction ||
+      (options?.beforeMessageId ? 'before' : options?.afterMessageId ? 'after' : 'around');
+    if (dir === 'before') {
+      where.push('created_at < ?');
+      params.push(anchorTimestamp);
+    } else if (dir === 'after') {
+      where.push('created_at > ?');
+      params.push(anchorTimestamp);
+    } else {
+      const t = Date.parse(anchorTimestamp);
+      if (Number.isFinite(t)) {
+        where.push('created_at BETWEEN ? AND ?');
+        params.push(new Date(t - 30 * 60_000).toISOString(), new Date(t + 30 * 60_000).toISOString());
+      }
+    }
+  }
+
+  const sql = `SELECT * FROM discord_message_logs
+    WHERE ${where.join(' AND ')}
+    ORDER BY id DESC
+    LIMIT ? OFFSET ?`;
+  params.push(limit, offset);
+  return db.prepare(sql).all(...params) as MessageLogRow[];
 }
 
 // ==========================================

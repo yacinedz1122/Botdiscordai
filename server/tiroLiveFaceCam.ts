@@ -23,6 +23,7 @@ import {
   getRecentGlobalConversationFromDb,
   saveConversationTurnToDb,
 } from './discordPersona.ts';
+import { getHumanStylePrompt } from './discordHumanStyle.ts';
 import { getRecentBotActionsPrompt } from './discordSuperFeatures.ts';
 import {
   clearFaceMemory,
@@ -350,6 +351,9 @@ async function buildFaceCamSystemInstruction(
     'الربط المباشر مع ديسكورد أثناء المكالمة:',
     '- لديك أداة `execute_discord_action` لتنفيذ أي أمر للمستخدم مباشرة على سيرفره النشط في ديسكورد عبر Tiro#3385 (مثل: صناعة روم صوتي أو كتابي، تعديل اسم روم، حذف قناة، صناعة أو إعطاء رتبة، بناء سيرفر كامل، منشن في الشات، تشغيل سورة البقرة أو إيقافها، طرد أو ميوت، إرسال رسالة في الخاص، قيفواي أو لعبة). إذا طلب منك أي أمر يخص السيرفر أو ديسكورد استدعِ هذه الأداة فوراً ولا تقل لا أستطيع.',
     personaBlock ? `\nمعلومات المستخدم من ذاكرتك:\n${personaBlock}` : '',
+    getHumanStylePrompt(activeGuildId, {
+      isCreator: isCallerBotMaster(discordId, username),
+    }),
     bridgeSummary,
     globalHistoryBlock,
     faceMemoryBlock,

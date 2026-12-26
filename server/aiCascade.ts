@@ -1,4 +1,5 @@
 import { GoogleGenAI } from '@google/genai';
+import { getSetting, setSetting } from './db.ts';
 
 export type AiProvider = 'gemini' | 'openai' | 'grok';
 
@@ -42,7 +43,10 @@ export const GROK_CASCADE_ORDER: readonly string[] = [
 
 export type ContentBlock =
   | { type: 'text'; text: string }
-  | { type: 'image'; data: string; mime_type: string };
+  | { type: 'image'; data: string; mime_type: string }
+  | { type: 'audio'; data: string; mime_type: string }
+  | { type: 'video'; data: string; mime_type: string }
+  | { type: 'document'; data: string; mime_type: string };
 
 export interface FunctionToolDecl {
   type: 'function';
@@ -125,14 +129,55 @@ export interface UnifiedAiResponse {
 }
 
 // Per-model cooldown tracker (key format: `${provider}:${model}` or `gemini:google_search`)
+const COOLDOWN_SETTING_KEY = 'ai_model_cooldowns_json';
 const modelCooldownUntil = new Map<string, number>();
+
+function loadPersistedCooldowns(): void {
+  try {
+    const raw = getSetting(COOLDOWN_SETTING_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const now = Date.now();
+    for (const [k, v] of Object.entries(parsed)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > now) {
+        modelCooldownUntil.set(k, v);
+      }
+    }
+  } catch {
+    // non-fatal
+  }
+}
+
+function savePersistedCooldowns(): void {
+  try {
+    const now = Date.now();
+    const out: Record<string, number> = {};
+    for (const [k, until] of modelCooldownUntil.entries()) {
+      // Persist any cooldown >= 45s so restarts never re-hit daily/quota-exhausted models
+      if (until - now >= 45_000) {
+        out[k] = until;
+      }
+    }
+    setSetting(COOLDOWN_SETTING_KEY, JSON.stringify(out));
+  } catch {
+    // non-fatal
+  }
+}
+
+loadPersistedCooldowns();
 
 let cachedGeminiClient: GoogleGenAI | null = null;
 let cachedGeminiKey = '';
 
 function getCleanEnvKey(...names: string[]): string {
   for (const name of names) {
-    const val = process.env[name]?.trim();
+    let val = (process.env[name] || '').trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1).trim();
+    }
+    if (/^bearer\s+/i.test(val)) {
+      val = val.replace(/^bearer\s+/i, '').trim();
+    }
     if (val && !val.startsWith('MY_')) {
       return val;
     }
@@ -160,15 +205,47 @@ export function getGeminiClient(): GoogleGenAI {
   return cachedGeminiClient;
 }
 
-function getOpenAiConfig(): { apiKey: string; baseUrl: string; models: string[] } | null {
+export function resolveOpenAiBaseUrl(apiKey: string, rawBaseUrl = process.env.OPENAI_BASE_URL): {
+  baseUrl: string;
+  reroutedFromProxy: boolean;
+} {
+  const cleanKey = apiKey
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .replace(/^bearer\s+/i, '')
+    .trim();
+  const trimmed = (rawBaseUrl || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .replace(/\/+$/, '');
+  const isAiductUrl = /aiduct\.ai/i.test(trimmed);
+  const isAiductKey = cleanKey.startsWith('sk-aiduct-');
+
+  if (isAiductUrl && !isAiductKey) {
+    return { baseUrl: 'https://api.openai.com/v1', reroutedFromProxy: true };
+  }
+  if (!trimmed && isAiductKey) {
+    return { baseUrl: 'https://aiduct.ai/v1', reroutedFromProxy: false };
+  }
+  return {
+    baseUrl: trimmed || 'https://api.openai.com/v1',
+    reroutedFromProxy: false,
+  };
+}
+
+function getOpenAiConfig(): { apiKey: string; baseUrl: string; models: string[]; reroutedFromProxy: boolean } | null {
   const apiKey = getCleanEnvKey('OPENAI_API_KEY');
-  if (!apiKey) return null;
-  const baseUrl = (process.env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  if (!apiKey || apiKey.startsWith('AIza')) return null;
+  const { baseUrl, reroutedFromProxy } = resolveOpenAiBaseUrl(apiKey);
   const custom = process.env.OPENAI_MODEL?.trim();
+  const safeCustom =
+    reroutedFromProxy && custom && !/^(?:gpt-4|gpt-5|o1|o3|o4|chatgpt-)/i.test(custom)
+      ? ''
+      : custom;
   const models = Array.from(
-    new Set([custom, ...OPENAI_CASCADE_ORDER].filter((m): m is string => Boolean(m)))
+    new Set([safeCustom, ...OPENAI_CASCADE_ORDER].filter((m): m is string => Boolean(m)))
   );
-  return { apiKey, baseUrl, models };
+  return { apiKey, baseUrl, models, reroutedFromProxy };
 }
 
 function getGrokConfig(): { apiKey: string; baseUrl: string; models: string[] } | null {
@@ -182,6 +259,18 @@ function getGrokConfig(): { apiKey: string; baseUrl: string; models: string[] } 
   return { apiKey, baseUrl, models };
 }
 
+export function isProviderAuthError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const lower = raw.toLowerCase();
+  return (
+    /\bhttp\s*401\b/i.test(raw) ||
+    lower.includes('authentication_error') ||
+    lower.includes('invalid_api_key') ||
+    lower.includes('incorrect api key') ||
+    lower.includes('unauthorized')
+  );
+}
+
 export function isAccountExhaustedError(err: unknown): boolean {
   const raw = err instanceof Error ? err.message : String(err ?? '');
   const lower = raw.toLowerCase();
@@ -190,6 +279,8 @@ export function isAccountExhaustedError(err: unknown): boolean {
     lower.includes('used all available credits') ||
     lower.includes('insufficient_quota') ||
     lower.includes('reached its monthly') ||
+    lower.includes('spending limit') ||
+    lower.includes('purchase more credits') ||
     lower.includes('add credits') ||
     lower.includes('billing') ||
     raw.includes('402')
@@ -210,6 +301,7 @@ export function isQuotaOrRateLimitError(err: unknown): boolean {
     lower.includes('insufficient_quota') ||
     lower.includes('billing') ||
     lower.includes('credit') ||
+    lower.includes('spending limit') ||
     lower.includes('exhausted') ||
     lower.includes('no credits remaining') ||
     lower.includes('used all available credits')
@@ -317,23 +409,36 @@ export async function withAiTimeout<T>(promise: Promise<T>, timeoutMs = 12_000, 
 }
 
 export function markModelCooldown(key: string, err: unknown): void {
-  const ms = getCooldownMs(err);
+  const isFlashLite = key.includes('gemini-3.5-flash-lite');
+  const rawMs = getCooldownMs(err);
+  // Never sideline our fastest reliable Gemini model for long on transient bursts/timeouts
+  const ms = isFlashLite ? Math.min(rawMs, 10_000) : rawMs;
   modelCooldownUntil.set(key, Date.now() + ms);
+  if (ms >= 60_000 && !isFlashLite) {
+    savePersistedCooldowns();
+  }
 }
 
 export function clearSingleModelCooldown(key: string): void {
-  modelCooldownUntil.delete(key);
+  const had = modelCooldownUntil.delete(key);
+  if (had) {
+    savePersistedCooldowns();
+  }
 }
 
 export function isModelOnCooldown(key: string): boolean {
   const until = modelCooldownUntil.get(key) || 0;
   if (until > Date.now()) return true;
-  if (until > 0) modelCooldownUntil.delete(key);
+  if (until > 0) {
+    modelCooldownUntil.delete(key);
+    savePersistedCooldowns();
+  }
   return false;
 }
 
 export function clearModelCooldowns(): void {
   modelCooldownUntil.clear();
+  savePersistedCooldowns();
 }
 
 export function getAiCascadeStatus(): {
@@ -384,6 +489,12 @@ export function hasAnyConfiguredAiProvider(): boolean {
       getCleanEnvKey('OPENAI_API_KEY') ||
       getCleanEnvKey('XAI_API_KEY', 'GROK_API_KEY')
   );
+}
+
+export function hasHealthyBackupAiProvider(): boolean {
+  const hasOpenAi = Boolean(getOpenAiConfig()) && !isModelOnCooldown('provider:openai');
+  const hasGrok = Boolean(getGrokConfig()) && !isModelOnCooldown('provider:grok');
+  return hasOpenAi || hasGrok;
 }
 
 export function getGeminiCascadeFrom(start?: GeminiTextModel): GeminiTextModel[] {
@@ -567,6 +678,41 @@ export function resolveThinkingLevelForModel(
 }
 
 /**
+ * Removes any unpaired UTF-16 surrogate code units left behind by `.slice()` splitting an emoji.
+ * Google's strict REST JSON parser rejects lone surrogates with:
+ * "400 Invalid JSON payload: syntax error at line 1, column N (byte N-1)."
+ */
+export function stripLoneSurrogates(str: string): string {
+  if (!str) return str;
+  return str.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    ''
+  );
+}
+
+/**
+ * Recursively strips lone UTF-16 surrogates from strings inside any JSON-serializable payload.
+ */
+export function sanitizeJsonValue<T>(value: T): T {
+  if (typeof value === 'string') {
+    return stripLoneSurrogates(value) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeJsonValue(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = sanitizeJsonValue(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+/**
  * Executes an AI request with automatic cascading fallback:
  * 1. Gemini models from higher -> lower (gemini-4-hydrogen -> gemini-helium -> gemini-3.5-flash-lite -> gemini-3-flash-preview -> gemini-3.1-flash-lite-preview -> gemini-3.8-flash)
  * 2. ChatGPT (OpenAI: gpt-5.5 -> ... -> gpt-4o-mini or OPENAI_MODEL)
@@ -603,7 +749,7 @@ export async function runUnifiedAi(req: UnifiedAiRequest): Promise<UnifiedAiResp
                 : [{ type: 'google_search' }];
             const res = await withAiTimeout(
               ai.interactions.create(
-                {
+                sanitizeJsonValue({
                   model: searchModel,
                   input: req.input,
                   system_instruction: req.system_instruction,
@@ -612,7 +758,7 @@ export async function runUnifiedAi(req: UnifiedAiRequest): Promise<UnifiedAiResp
                     thinking_level: resolveThinkingLevelForModel(searchModel, req.thinking_level),
                   },
                   store: false,
-                } as Parameters<typeof ai.interactions.create>[0],
+                }) as Parameters<typeof ai.interactions.create>[0],
                 { maxRetries: 0 }
               ),
               req.timeoutMs || 18_000,
@@ -677,7 +823,7 @@ export async function runUnifiedAi(req: UnifiedAiRequest): Promise<UnifiedAiResp
           try {
             res = await withAiTimeout(
               ai.interactions.create(
-                buildGeminiPayload(resolvedThinking) as Parameters<typeof ai.interactions.create>[0],
+                sanitizeJsonValue(buildGeminiPayload(resolvedThinking)) as Parameters<typeof ai.interactions.create>[0],
                 { maxRetries: 0 }
               ),
               req.timeoutMs || 18_000,
@@ -688,7 +834,7 @@ export async function runUnifiedAi(req: UnifiedAiRequest): Promise<UnifiedAiResp
             if (/thinking.?level|THINKING_LEVEL_MINIMAL/i.test(innerMsg) && resolvedThinking !== 'low') {
               res = await withAiTimeout(
                 ai.interactions.create(
-                  buildGeminiPayload('low') as Parameters<typeof ai.interactions.create>[0],
+                  sanitizeJsonValue(buildGeminiPayload('low')) as Parameters<typeof ai.interactions.create>[0],
                   { maxRetries: 0 }
                 ),
                 req.timeoutMs || 18_000,
@@ -724,6 +870,11 @@ export async function runUnifiedAi(req: UnifiedAiRequest): Promise<UnifiedAiResp
   // ── 2. CHATGPT (OPENAI) FALLBACK (strongest -> weakest) ──
   const openAiCfg = getOpenAiConfig();
   if (openAiCfg && !isModelOnCooldown('provider:openai')) {
+    if (openAiCfg.reroutedFromProxy) {
+      console.info(
+        '[AI Cascade] Detected non-Aiduct OpenAI API key with Aiduct base URL; routing directly to https://api.openai.com/v1.'
+      );
+    }
     for (const model of openAiCfg.models) {
       const cooldownKey = `openai:${model}`;
       if (isModelOnCooldown(cooldownKey)) {
@@ -736,6 +887,11 @@ export async function runUnifiedAi(req: UnifiedAiRequest): Promise<UnifiedAiResp
       } catch (err) {
         lastErr = err;
         attempts.push(cooldownKey);
+        if (isProviderAuthError(err)) {
+          markModelCooldown('provider:openai', new Error('402 auth cooldown'));
+          console.warn('[AI Cascade] OpenAI API key rejected (HTTP 401); pausing OpenAI cascade and checking Grok.');
+          break;
+        }
         if (!isFallbackWorthyError(err)) throw err;
         markModelCooldown(cooldownKey, err);
         if (isAccountExhaustedError(err)) {
@@ -767,6 +923,11 @@ export async function runUnifiedAi(req: UnifiedAiRequest): Promise<UnifiedAiResp
       } catch (err) {
         lastErr = err;
         attempts.push(cooldownKey);
+        if (isProviderAuthError(err)) {
+          markModelCooldown('provider:grok', new Error('402 auth cooldown'));
+          console.warn('[AI Cascade] Grok API key rejected (HTTP 401); skipping Grok.');
+          break;
+        }
         if (!isFallbackWorthyError(err)) throw err;
         markModelCooldown(cooldownKey, err);
         if (isAccountExhaustedError(err)) {
@@ -781,6 +942,46 @@ export async function runUnifiedAi(req: UnifiedAiRequest): Promise<UnifiedAiResp
     attempts.push('grok (account cooldown)');
   } else {
     attempts.push('grok (XAI_API_KEY not set)');
+  }
+
+  // ── 4. LAST-CHANCE GEMINI FLASH-LITE RESCUE (when OpenAI & Grok are both out of credits/unavailable) ──
+  if (!req.skipGemini) {
+    try {
+      const rescueAi = getGeminiClient();
+      await new Promise((r) => setTimeout(r, 1200));
+      const rescueModel: GeminiTextModel = 'gemini-3.5-flash-lite';
+      const rescuePayload: Record<string, unknown> = {
+        model: rescueModel,
+        input: req.input,
+        system_instruction: req.system_instruction,
+        generation_config: {
+          thinking_level: resolveThinkingLevelForModel(rescueModel, req.thinking_level),
+        },
+        store: false,
+      };
+      if (req.response_format) rescuePayload.response_format = req.response_format;
+      if (req.tools && req.tools.length > 0) rescuePayload.tools = req.tools;
+      const res = await withAiTimeout(
+        rescueAi.interactions.create(
+          sanitizeJsonValue(rescuePayload) as Parameters<typeof rescueAi.interactions.create>[0],
+          { maxRetries: 0 }
+        ),
+        req.timeoutMs || 22_000,
+        `gemini:${rescueModel}:rescue`
+      );
+      clearSingleModelCooldown(`gemini:${rescueModel}`);
+      const typed = res as { output_text?: string; steps?: Array<Record<string, unknown>> };
+      return {
+        output_text: typed.output_text?.trim() || '',
+        provider: 'gemini',
+        modelUsed: rescueModel,
+        toolCalls: parseToolCallsFromGeminiSteps(typed.steps),
+        rawInteraction: typed as Record<string, unknown>,
+        steps: typed.steps,
+      };
+    } catch {
+      // fall through to combined error
+    }
   }
 
   const summary = `All AI providers exhausted or unavailable (${attempts.join(' -> ')}).`;

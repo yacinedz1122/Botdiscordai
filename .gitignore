@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+backups/
+*.db-wal
+*.db-shm
+*.repaired.tmp
+
