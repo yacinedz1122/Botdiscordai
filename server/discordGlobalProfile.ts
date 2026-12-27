@@ -4,6 +4,7 @@ import { Routes, type Client, type Guild } from 'discord.js';
 import { db, getSetting, setSetting, recordImageHistory } from './db.ts';
 import { getDiscordClient, restartDiscordBot } from './discordBot.ts';
 import { getLastGeneratedImage } from './discordStudio.ts';
+import { isBotSleeping } from './discordUpgrades.ts';
 
 const upload = multer({
   limits: { fileSize: 5 * 1024 * 1024 }, // 5MB max image upload
@@ -401,6 +402,10 @@ export function setGlobalBotPresence(input: {
 
 export function restoreGlobalBotPresence(readyClient: Client<true>): void {
   try {
+    if (isBotSleeping()) {
+      readyClient.user.setPresence({ status: 'invisible', activities: [] });
+      return;
+    }
     const status = (getSetting('global_bot_status') || 'online') as BotPresenceStatus;
     const activityType = (getSetting('global_bot_activity_type') || 'custom') as BotActivityKind;
     const activityText = (getSetting('global_bot_activity_text') || '').trim();

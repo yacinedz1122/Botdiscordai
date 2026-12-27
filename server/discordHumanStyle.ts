@@ -1256,12 +1256,12 @@ export async function buildPublicProfileBanterHints(
       : '';
 
   return (
-    `\nBanterAndProfileContext:\n` +
+    `\nBanterAndProfileContext (TIRO UNSTOPPABLE ROASTING ENGINE):\n` +
     pronounLine +
     (alreadyMentionedNitroOrBanner
       ? '\n- STRICT: Do NOT mention Nitro, boost, or empty banner again — you already used that angle recently!'
       : '') +
-    `\n- CreativeComebackAngles (pick ONE fresh angle & invent an original sharp line in the caller's exact language/dialect):\n` +
+    `\n- CreativeComebackAngles (pick ONE fresh devastating angle; keep it short, cold, punchy, and razor-sharp in the caller's exact dialect — Arabic/Algerian/Gulf/English; expose contradictions, use dark humor & sharp metaphors, NEVER apologize or use weak slurs):\n` +
     pickedAngles.map((c) => `  * ${c}`).join('\n') +
     avoidBlock
   );

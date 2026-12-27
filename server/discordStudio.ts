@@ -17,9 +17,20 @@ import { isAccountExhaustedError, resolveOpenAiBaseUrl, runUnifiedAi } from './a
 import { db } from './db.ts';
 import { smartFindMember } from './discordNameResolver.ts';
 import { getGuildSettings } from './discordSystems.ts';
+import {
+  architectEliteImagePrompt,
+  critiqueAndLearnImage,
+  detectMediaCategory,
+  sanitizePositivePrompt,
+} from './discordMediaEvolution.ts';
+import {
+  buildPrecisionEditPrompt,
+  trySurgicalLocalImageEdit,
+} from './discordImageEditor.ts';
+import { stripBottomWatermark } from './discordCharacterStudio.ts';
 
 // ==========================================
-// 1. PHOTOREALISTIC AI IMAGE STUDIO (OpenAI Images + Free Pollinations Flux)
+// 1. PHOTOREALISTIC AI IMAGE STUDIO (OpenAI Images + Free Pollinations Flux + Self-Evolving Vision Critic)
 // ==========================================
 
 export interface GeneratedImageArtifact {
@@ -30,6 +41,9 @@ export interface GeneratedImageArtifact {
   height: number;
   transparent?: boolean;
   preset?: string;
+  qualityScore?: number;
+  refined?: boolean;
+  category?: string;
   createdAt: number;
 }
 
@@ -291,7 +305,7 @@ async function buildEditedPromptViaFreeGeminiVision(
   try {
     const cleanBuf = await sharp(sourceImageBuffer)
       .resize(1024, 1024, { fit: 'inside', withoutEnlargement: true })
-      .jpeg({ quality: 86 })
+      .jpeg({ quality: 88 })
       .toBuffer();
 
     const editRes = await runUnifiedAi({
@@ -306,15 +320,15 @@ async function buildEditedPromptViaFreeGeminiVision(
         {
           type: 'text',
           text:
-            `Inspect this reference image carefully and create ONE cohesive English image-generation prompt (max 75 words) that faithfully recreates the EXACT main subject, pose, framing, identity, and visual style of this image while applying the user's requested edit below.\n` +
-            `User Edit Request: ${editInstruction}\n` +
-            `${transparent ? 'Place the edited subject isolated on a pure flat solid background with crisp edges.' : ''}\n` +
-            `Return ONLY the final English prompt without any explanation or quotes.`,
+            `Describe this image with forensic precision (max 55 words in English): exact subject identity, age/gender/skin tone, face shape, eyes, hair, expression, exact clothing colors/items/logos, exact pose, camera framing, lighting direction/color, and background objects. Do NOT mention the requested edit yet. Return ONLY the factual description.`,
         },
       ],
     });
-    const out = (editRes.output_text || '').replace(/^["'`]+|["'`]+$/g, '').trim();
-    return out && out.length >= 12 ? out.slice(0, 460) : null;
+    const desc = (editRes.output_text || '').replace(/^["'`]+|["'`]+$/g, '').trim();
+    if (desc && desc.length >= 12) {
+      return buildPrecisionEditPrompt(desc, editInstruction, transparent);
+    }
+    return null;
   } catch (err) {
     console.warn('[STAR VICE Free Vision Edit] Prompt synthesis failed:', err instanceof Error ? err.message : err);
     return null;
@@ -547,6 +561,24 @@ async function editViaOpenAiImages(
 // Per-engine cooldown trackers for zero-card free image models
 const hfSpaceCooldownUntil = new Map<string, number>();
 let pollinationsFreeCooldownUntil = 0;
+let pollinationsQueue: Promise<unknown> = Promise.resolve();
+
+/**
+ * Returns true when an unthrottled (API-key-backed) image engine is configured and healthy.
+ * When false, the bot uses the free Pollinations path (strict 1 image / 45s per network) and
+ * avoids firing parallel burst requests or immediate v2 re-renders.
+ */
+export function hasUnthrottledImageEngine(): boolean {
+  if (getOpenAiImageConfig() && Date.now() >= openAiImageExhaustedUntil) return true;
+  if (getCleanImageKey('POLLINATIONS_API_KEY')) return true;
+  if (getCleanImageKey('HF_TOKEN', 'HUGGINGFACE_API_KEY', 'HF_API_KEY')) return true;
+  return false;
+}
+
+export function getPollinationsCooldownRemainingSec(): number {
+  const rem = pollinationsFreeCooldownUntil - Date.now();
+  return rem > 0 ? Math.ceil(rem / 1000) : 0;
+}
 
 function snapDimensionToGrid(val: number, min = 512, max = 1024, step = 64): number {
   const clamped = Math.max(min, Math.min(max, val));
@@ -565,8 +597,11 @@ async function generateViaGenPollinationsKey(
   const w = snapDimensionToGrid(width, 512, 1280, 32);
   const h = snapDimensionToGrid(height, 512, 1280, 32);
   const freeModels = [
+    'openai/gpt-image-2.6-sunburst',
+    'google/gemini-nano-banana-3',
+    'black-forest-labs/flux.2-max',
+    'qwen/qwen-image-3',
     'black-forest-labs/flux.1.1-pro',
-    'black-forest-labs/flux.2-flex',
     'tongyi-mai/z-image-turbo',
     'flux',
   ];
@@ -688,8 +723,8 @@ async function generateViaPublicFluxSpaces(
       }
       const sseText = await sseRes.text();
       if (/event:\s*error/i.test(sseText)) {
-        // ZeroGPU temporary anonymous burst cap on this mirror
-        hfSpaceCooldownUntil.set(space.baseUrl, Date.now() + 90_000);
+        // Anonymous ZeroGPU spaces often reject cloud IPs — back off for 10 min so we don't stall every call
+        hfSpaceCooldownUntil.set(space.baseUrl, Date.now() + 10 * 60_000);
         continue;
       }
 
@@ -707,7 +742,7 @@ async function generateViaPublicFluxSpaces(
       const pngBuf = await sharp(rawBuf).png().toBuffer();
       return { buffer: pngBuf, ext: 'png', provider: space.label };
     } catch {
-      hfSpaceCooldownUntil.set(space.baseUrl, Date.now() + 45_000);
+      hfSpaceCooldownUntil.set(space.baseUrl, Date.now() + 120_000);
     } finally {
       clearTimeout(timer);
     }
@@ -720,74 +755,92 @@ async function generateViaPollinations(
   width: number,
   height: number
 ): Promise<{ buffer: Buffer; ext: 'png' | 'jpg'; provider: string; retryWaitSec?: number } | null> {
-  const w = snapDimensionToGrid(width, 512, 1280, 64);
-  const h = snapDimensionToGrid(height, 512, 1280, 64);
-  const encoded = encodeURIComponent(prompt.slice(0, 450));
-
-  const tryFetchPollinations = async (model: string): Promise<
-    { ok: true; buffer: Buffer; ext: 'png' | 'jpg'; provider: string } | { ok: false; retryAfterSec?: number }
+  const execute = async (): Promise<
+    { buffer: Buffer; ext: 'png' | 'jpg'; provider: string; retryWaitSec?: number } | null
   > => {
-    const seed = crypto.randomInt(1, 2_147_483_647);
-    const url = `https://image.pollinations.ai/prompt/${encoded}?width=${w}&height=${h}&model=${model}&nologo=true&seed=${seed}`;
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 32_000);
-    try {
-      const res = await fetch(url, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; TiroBot/1.0)',
-          Accept: 'image/png,image/jpeg,image/webp,*/*',
-        },
-        signal: ctrl.signal,
-      });
-      if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        const retryMatch = errBody.match(/retry\s*after\s*(\d+)\s*s/i);
-        const retrySec = retryMatch ? Math.max(1, Number(retryMatch[1])) : undefined;
-        if (res.status === 402 || res.status === 429) {
-          pollinationsFreeCooldownUntil = Date.now() + (retrySec ?? 45) * 1000;
+    const w = snapDimensionToGrid(width, 512, 1280, 64);
+    const h = snapDimensionToGrid(height, 512, 1280, 64);
+    // Word-safe, negative-leak-free positive prompt (never slices mid-word or drops the 2nd character!)
+    const cleanedPrompt = sanitizePositivePrompt(prompt, 540);
+    const encoded = encodeURIComponent(cleanedPrompt);
+
+    const tryFetchPollinations = async (model: string): Promise<
+      { ok: true; buffer: Buffer; ext: 'png' | 'jpg'; provider: string } | { ok: false; status?: number; retryAfterSec?: number }
+    > => {
+      const seed = crypto.randomInt(1, 2_147_483_647);
+      const url = `https://image.pollinations.ai/prompt/${encoded}?width=${w}&height=${h}&model=${model}&nologo=true&seed=${seed}`;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 38_000);
+      try {
+        const res = await fetch(url, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; TiroBot/1.0)',
+            Accept: 'image/png,image/jpeg,image/webp,*/*',
+          },
+          signal: ctrl.signal,
+        });
+        if (!res.ok) {
+          const errBody = await res.text().catch(() => '');
+          const retryMatch = errBody.match(/retry\s*after\s*(\d+)\s*s/i);
+          const retrySec = retryMatch ? Math.max(1, Number(retryMatch[1])) : undefined;
+          if (res.status === 402 || res.status === 429) {
+            pollinationsFreeCooldownUntil = Date.now() + (retrySec ?? 45) * 1000;
+          }
+          return { ok: false, status: res.status, retryAfterSec: retrySec };
         }
-        return { ok: false, retryAfterSec: retrySec };
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!ct.startsWith('image/')) return { ok: false };
+        const buf = Buffer.from(await res.arrayBuffer());
+        if (buf.length < 4096) return { ok: false };
+        // Track successful free call spacing (45s network limit) so consecutive requests wait cleanly
+        pollinationsFreeCooldownUntil = Date.now() + 45_000;
+        // Strip the bottom-right "pollinations.ai" watermark bar cleanly!
+        const cleanBuf = await stripBottomWatermark(buf);
+        return { ok: true, buffer: cleanBuf, ext: 'png', provider: `pollinations-${model}` };
+      } catch {
+        return { ok: false };
+      } finally {
+        clearTimeout(timer);
       }
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (!ct.startsWith('image/')) return { ok: false };
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length < 4096) return { ok: false };
-      return { ok: true, buffer: buf, ext: ct.includes('png') ? 'png' : 'jpg', provider: `pollinations-${model}` };
-    } catch {
-      return { ok: false };
-    } finally {
-      clearTimeout(timer);
+    };
+
+    // Wait cleanly through active free-tier cooldown (up to 48s) so user gets a real image instead of a 402 error!
+    const now = Date.now();
+    if (pollinationsFreeCooldownUntil > now) {
+      const remSec = Math.ceil((pollinationsFreeCooldownUntil - now) / 1000);
+      if (remSec <= 48) {
+        await new Promise((r) => setTimeout(r, (remSec + 1) * 1000));
+      } else {
+        return { buffer: Buffer.alloc(0), ext: 'png', provider: 'cooldown', retryWaitSec: remSec };
+      }
     }
+
+    const first = await tryFetchPollinations('flux');
+    if (first.ok) return { buffer: first.buffer, ext: first.ext, provider: first.provider };
+
+    const firstStatus = first.status;
+    const firstRetrySec = first.retryAfterSec;
+
+    // On 402/429 retry-after <= 48s, wait cleanly once and retry rather than throwing a broken tool error
+    if ((firstStatus === 402 || firstStatus === 429) && typeof firstRetrySec === 'number' && firstRetrySec <= 48) {
+      await new Promise((r) => setTimeout(r, (firstRetrySec + 1) * 1000));
+      const retry = await tryFetchPollinations('flux');
+      if (retry.ok) return { buffer: retry.buffer, ext: retry.ext, provider: retry.provider };
+    } else if (firstStatus !== 402 && firstStatus !== 429) {
+      const second = await tryFetchPollinations('sana');
+      if (second.ok) return { buffer: second.buffer, ext: second.ext, provider: second.provider };
+    }
+
+    if (typeof firstRetrySec === 'number') {
+      return { buffer: Buffer.alloc(0), ext: 'png', provider: 'cooldown', retryWaitSec: firstRetrySec };
+    }
+    return null;
   };
 
-  const now = Date.now();
-  if (pollinationsFreeCooldownUntil > now) {
-    const remSec = Math.ceil((pollinationsFreeCooldownUntil - now) / 1000);
-    if (remSec <= 16) {
-      await new Promise((r) => setTimeout(r, (remSec + 1) * 1000));
-    } else {
-      return { buffer: Buffer.alloc(0), ext: 'png', provider: 'cooldown', retryWaitSec: remSec };
-    }
-  }
-
-  const first = await tryFetchPollinations('flux');
-  if (first.ok) return { buffer: first.buffer, ext: first.ext, provider: first.provider };
-
-  // If network burst cooldown is short (<= 16s), wait once and fulfill instead of failing!
-  const waitSec = first.retryAfterSec;
-  if (waitSec && waitSec <= 16) {
-    await new Promise((r) => setTimeout(r, (waitSec + 1) * 1000));
-    const retry = await tryFetchPollinations('flux');
-    if (retry.ok) return { buffer: retry.buffer, ext: retry.ext, provider: retry.provider };
-  } else if (!waitSec) {
-    const second = await tryFetchPollinations('sana');
-    if (second.ok) return { buffer: second.buffer, ext: second.ext, provider: second.provider };
-  }
-
-  if (waitSec) {
-    return { buffer: Buffer.alloc(0), ext: 'png', provider: 'cooldown', retryWaitSec: waitSec };
-  }
-  return null;
+  // Serialize free Pollinations calls so concurrent Discord requests never collide and trip 402
+  const job = pollinationsQueue.then(execute, execute);
+  pollinationsQueue = job.catch(() => undefined);
+  return job;
 }
 
 export async function generateCustomImagePng(
@@ -802,6 +855,7 @@ export async function generateCustomImagePng(
     transparent?: boolean;
     quality?: 'auto' | 'low' | 'medium' | 'high';
     referenceImageBuffer?: Buffer | null;
+    skipCritique?: boolean;
   }
 ): Promise<{ ok: boolean; artifact?: GeneratedImageArtifact; provider?: string; error?: string }> {
   const dims = resolveImageDimensions({
@@ -815,75 +869,141 @@ export async function generateCustomImagePng(
   const height = dims.height;
   const transparent = Boolean(options?.transparent);
   const quality = options?.quality || 'auto';
+  const skipCritique = Boolean(options?.skipCritique);
+  const category = detectMediaCategory(prompt, 'image');
 
-  // Step 1: Turn Arabic/short prompts into vivid English prompts via free Gemini Helium/Hydrogen
-  let enhancedPrompt = await enhancePromptForPhotorealism(prompt);
-  if (transparent) {
+  // Step 0: Surgical Detail-Preserving Local Editor FIRST when editing a reference image!
+  // Instant, zero rate limit, 100% preservation of untouched pixels/faces/poses/backgrounds!
+  if (options?.referenceImageBuffer && options.referenceImageBuffer.length > 256) {
+    try {
+      const localEdit = await trySurgicalLocalImageEdit(options.referenceImageBuffer, prompt, {
+        transparent,
+        removeBackgroundFn: removeSolidBackgroundToTransparent,
+      });
+      if (localEdit.matched && localEdit.buffer && localEdit.buffer.length > 256) {
+        const hasExplicitSize =
+          (typeof options?.width === 'number' && options.width > 0) ||
+          (typeof options?.height === 'number' && options.height > 0) ||
+          Boolean(options?.preset);
+        let outBuf = localEdit.buffer;
+        if (hasExplicitSize) {
+          outBuf = await resizeImageExact(outBuf, width, height, Boolean(localEdit.hasTransparentBg || transparent));
+        }
+        const meta = await sharp(outBuf).metadata().catch(() => null);
+        const outW = meta?.width || width;
+        const outH = meta?.height || height;
+        const artifact: GeneratedImageArtifact = {
+          buffer: outBuf,
+          filename: `tiro-edit-${Date.now().toString(36)}.png`,
+          prompt: prompt.slice(0, 200),
+          width: outW,
+          height: outH,
+          transparent: Boolean(localEdit.hasTransparentBg || transparent),
+          preset: dims.presetLabel,
+          qualityScore: 9.4,
+          refined: false,
+          category: 'edit',
+          createdAt: Date.now(),
+        };
+        if (options?.userId) {
+          lastGeneratedByUser.set(`${options.guildId || 'dm'}:${options.userId}`, artifact);
+          lastGeneratedByUser.set(`dm:${options.userId}`, artifact);
+        }
+        if (options?.guildId) {
+          lastGeneratedByGuild.set(options.guildId, artifact);
+        }
+        return {
+          ok: true,
+          artifact,
+          provider: `surgical-local-edit (${(localEdit.appliedSteps || []).join(' + ')})`,
+        };
+      }
+    } catch (editErr) {
+      console.warn('[STAR VICE Surgical Edit] Fell back to AI editor:', editErr instanceof Error ? editErr.message : editErr);
+    }
+  }
+
+  const applyTransparentGuide = (basePrompt: string): string => {
+    if (!transparent) return basePrompt;
     const subjectHasWhite = /\b(white|snow|cloud|ghost|angel|milk|swan|polar|ice)\b|أبيض|ابيض|ثلج|سحاب|شبح/i.test(
-      `${prompt} ${enhancedPrompt}`
+      `${prompt} ${basePrompt}`
     );
     const bgGuide = subjectHasWhite
       ? 'isolated centered subject on a pure flat solid bright neon green #00FF00 chroma key background, crisp clean edges, zero shadows, no text, no props'
       : 'isolated centered subject on a pure flat solid white #FFFFFF studio background, crisp clean edges, zero shadows, no gradients, no background objects';
-    enhancedPrompt = `${enhancedPrompt}, ${bgGuide}`;
-  }
+    return `${basePrompt}, ${bgGuide}`;
+  };
 
-  // Step 2: Best available AI Engine —
-  // For edits: OpenAI Image Edit if healthy -> otherwise FREE Gemini Vision analysis + FLUX.1-schnell / Pollinations!
-  // For creation: OpenAI (if healthy) -> Pollinations Key Pro -> HF Router -> Public FLUX.1-schnell Spaces -> Pollinations Free FLUX!
-  let generated: { buffer: Buffer; ext: 'png' | 'jpg'; provider: string } | null = null;
-  let retryWaitSec: number | undefined;
-
-  if (options?.referenceImageBuffer) {
-    if (getOpenAiImageConfig() && Date.now() >= openAiImageExhaustedUntil) {
-      generated = await editViaOpenAiImages(
-        enhancedPrompt,
-        options.referenceImageBuffer,
-        aspect,
-        quality,
-        transparent
-      );
-    }
-    if (!generated) {
+  const renderOnce = async (
+    targetPrompt: string,
+    isEdit: boolean
+  ): Promise<{ buffer: Buffer; ext: 'png' | 'jpg'; provider: string; retryWaitSec?: number } | null> => {
+    if (isEdit && options?.referenceImageBuffer) {
+      if (getOpenAiImageConfig() && Date.now() >= openAiImageExhaustedUntil) {
+        const oa = await editViaOpenAiImages(
+          targetPrompt,
+          options.referenceImageBuffer,
+          aspect,
+          quality,
+          transparent
+        );
+        if (oa) return oa;
+      }
       const visionEditPrompt = await buildEditedPromptViaFreeGeminiVision(
         options.referenceImageBuffer,
         prompt,
         transparent
       );
-      const editPrompt = visionEditPrompt || enhancedPrompt;
-      generated =
+      const editPrompt = applyTransparentGuide(visionEditPrompt || targetPrompt);
+      const freeGen =
         (await generateViaGenPollinationsKey(editPrompt, width, height)) ??
         (await generateViaHfRouterFreeTier(editPrompt, width, height)) ??
         (await generateViaPublicFluxSpaces(editPrompt, width, height));
-      if (!generated) {
-        const pol = await generateViaPollinations(editPrompt, width, height);
-        if (pol && pol.buffer.length > 4096) {
-          generated = { buffer: pol.buffer, ext: pol.ext, provider: pol.provider };
-        } else if (pol?.retryWaitSec) {
-          retryWaitSec = pol.retryWaitSec;
-        }
+      if (freeGen) {
+        return { ...freeGen, provider: `gemini-vision+${freeGen.provider}` };
       }
-      if (generated) {
-        generated.provider = `gemini-vision+${generated.provider}`;
-      }
-    }
-  } else {
-    generated =
-      (await generateViaOpenAiImages(enhancedPrompt, aspect, quality, transparent)) ??
-      (await generateViaGenPollinationsKey(enhancedPrompt, width, height)) ??
-      (await generateViaHfRouterFreeTier(enhancedPrompt, width, height)) ??
-      (await generateViaPublicFluxSpaces(enhancedPrompt, width, height));
-    if (!generated) {
-      const pol = await generateViaPollinations(enhancedPrompt, width, height);
+      const pol = await generateViaPollinations(editPrompt, width, height);
       if (pol && pol.buffer.length > 4096) {
-        generated = { buffer: pol.buffer, ext: pol.ext, provider: pol.provider };
-      } else if (pol?.retryWaitSec) {
-        retryWaitSec = pol.retryWaitSec;
+        return { buffer: pol.buffer, ext: pol.ext, provider: `gemini-vision+${pol.provider}` };
       }
+      if (pol?.retryWaitSec) {
+        return { buffer: Buffer.alloc(0), ext: 'png', provider: 'cooldown', retryWaitSec: pol.retryWaitSec };
+      }
+      return null;
     }
-  }
 
-  if (!generated) {
+    // Try flagship keyed AI image engines first (OpenAI / gen.pollinations key / HF token / working ZeroGPU)
+    const gen =
+      (await generateViaOpenAiImages(targetPrompt, aspect, quality, transparent)) ??
+      (await generateViaGenPollinationsKey(targetPrompt, width, height)) ??
+      (await generateViaHfRouterFreeTier(targetPrompt, width, height)) ??
+      (await generateViaPublicFluxSpaces(targetPrompt, width, height));
+    if (gen) return gen;
+
+    const pol = await generateViaPollinations(targetPrompt, width, height);
+    if (pol && pol.buffer.length > 4096) {
+      return { buffer: pol.buffer, ext: pol.ext, provider: pol.provider };
+    }
+    if (pol?.retryWaitSec) {
+      return { buffer: Buffer.alloc(0), ext: 'png', provider: 'cooldown', retryWaitSec: pol.retryWaitSec };
+    }
+    return null;
+  };
+
+  // Step 1: ChatGPT-caliber Prompt Architect enriched by SQLite learned rules & top past examples
+  const arced = await architectEliteImagePrompt(prompt, {
+    transparent,
+    aspect,
+    isEdit: Boolean(options?.referenceImageBuffer),
+    category,
+  });
+  let engineeredPrompt = applyTransparentGuide(arced.prompt);
+
+  // Step 2: Render v1
+  let generated = await renderOnce(engineeredPrompt, Boolean(options?.referenceImageBuffer));
+  let retryWaitSec = generated?.retryWaitSec;
+
+  if (!generated || generated.buffer.length <= 4096) {
     return {
       ok: false,
       error: retryWaitSec
@@ -892,18 +1012,81 @@ export async function generateCustomImagePng(
     };
   }
 
-  // Step 3: Post-process transparency (if requested) and exact pixel dimensions via sharp
-  let finalBuffer = generated.buffer;
-  let finalExt: 'png' | 'jpg' = generated.ext;
+  let bestBuffer = generated.buffer;
+  let bestProvider = generated.provider;
+  let bestScore: number | undefined;
+  let wasRefined = false;
+
+  // Step 3: Self-Learning Vision Critique -> Auto-Refine v2 Loop (learns permanently in SQLite!)
+  // NOTE: On the rate-limited free Pollinations tier (1 img / 45s), still run Vision critique & save
+  // the lesson permanently to SQLite, but skip immediate v2 regeneration so we never trip 402!
+  const canAutoRefineNow = hasUnthrottledImageEngine();
+  if (!skipCritique) {
+    const c1 = await critiqueAndLearnImage({
+      buffer: bestBuffer,
+      rawPrompt: prompt,
+      engineeredPrompt,
+      provider: bestProvider,
+      category,
+      aspect,
+    });
+    bestScore = c1.score;
+
+    // If unthrottled engine active and score < 7.6, automatically regenerate a refined v2!
+    if (canAutoRefineNow && c1.score < 7.6 && (c1.improvedPrompt || c1.flaws)) {
+      const refinedPromptText = c1.improvedPrompt
+        ? applyTransparentGuide(c1.improvedPrompt)
+        : applyTransparentGuide(
+            (
+              await architectEliteImagePrompt(prompt, {
+                transparent,
+                aspect,
+                isEdit: Boolean(options?.referenceImageBuffer),
+                category,
+                critiqueToFix: c1.flaws || c1.critique,
+              })
+            ).prompt
+          );
+
+      const v2 = await renderOnce(refinedPromptText, Boolean(options?.referenceImageBuffer));
+      if (v2 && v2.buffer.length > 4096) {
+        const c2 = await critiqueAndLearnImage({
+          buffer: v2.buffer,
+          rawPrompt: prompt,
+          engineeredPrompt: refinedPromptText,
+          provider: v2.provider,
+          category,
+          aspect,
+          refinedFromId: c1.recordId || undefined,
+        });
+        if (c2.score >= c1.score) {
+          bestBuffer = v2.buffer;
+          bestProvider = `${v2.provider} (v2 refined)`;
+          bestScore = c2.score;
+          wasRefined = true;
+        }
+      }
+    }
+  }
+
+  // Step 4: Studio post-processing (transparency cutout + exact size + crisp micro-contrast polish)
+  let finalBuffer = bestBuffer;
+  let finalExt: 'png' | 'jpg' = 'png';
   try {
     if (transparent) {
       finalBuffer = await removeSolidBackgroundToTransparent(finalBuffer);
-      finalExt = 'png';
+      finalBuffer = await resizeImageExact(finalBuffer, width, height, true);
+    } else {
+      finalBuffer = await sharp(finalBuffer)
+        .resize(width, height, { fit: 'cover', position: 'centre', kernel: sharp.kernel.lanczos3 })
+        .modulate({ saturation: 1.12, brightness: 1.03 })
+        .linear(1.08, -6)
+        .sharpen({ sigma: 0.85, m1: 0.75, m2: 1.9 })
+        .png({ compressionLevel: 6 })
+        .toBuffer();
     }
-    finalBuffer = await resizeImageExact(finalBuffer, width, height, transparent);
-    finalExt = 'png';
   } catch (procErr) {
-    console.warn('[STAR VICE Image PostProcess] Resize/BG-removal skipped:', procErr instanceof Error ? procErr.message : procErr);
+    console.warn('[STAR VICE Image PostProcess] Polish skipped:', procErr instanceof Error ? procErr.message : procErr);
   }
 
   const artifact: GeneratedImageArtifact = {
@@ -914,6 +1097,9 @@ export async function generateCustomImagePng(
     height,
     transparent,
     preset: dims.presetLabel,
+    qualityScore: bestScore,
+    refined: wasRefined,
+    category,
     createdAt: Date.now(),
   };
 
@@ -925,7 +1111,7 @@ export async function generateCustomImagePng(
     lastGeneratedByGuild.set(options.guildId, artifact);
   }
 
-  return { ok: true, artifact, provider: generated.provider };
+  return { ok: true, artifact, provider: bestProvider };
 }
 
 // ==========================================

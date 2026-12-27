@@ -1,0 +1,359 @@
+import sharp from 'sharp';
+
+export interface GeneratedTextureAsset {
+  name: string;
+  pngBase64: string;
+  tgaBase64: string;
+  width: number;
+  height: number;
+}
+
+export interface GeneratedAudioAsset {
+  name: string;
+  wavBase64: string;
+}
+
+function clampByte(n: number): number {
+  return n < 0 ? 0 : n > 255 ? 255 : Math.round(n);
+}
+
+function hash2d(x: number, y: number, seed = 1337): number {
+  let h = (x * 374761393 + y * 668265263 + seed * 1442695041) | 0;
+  h = ((h ^ (h >>> 13)) * 1274126177) | 0;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967295;
+}
+
+function parseHexRgb(hex: string | undefined, fallback: [number, number, number]): [number, number, number] {
+  const m = String(hex || '').trim().match(/^#?([0-9a-f]{6})$/i);
+  if (!m) return fallback;
+  const v = parseInt(m[1], 16);
+  return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+}
+
+function encodeTgaRgba(width: number, height: number, rgba: Uint8Array): Buffer {
+  // Uncompressed 32-bit RGBA TGA (top-to-bottom origin bit 0x20 set)
+  const header = Buffer.alloc(18);
+  header[2] = 2; // uncompressed true-color
+  header.writeUInt16LE(width, 12);
+  header.writeUInt16LE(height, 14);
+  header[16] = 32; // 32 bpp
+  header[17] = 0x28; // top-left origin + 8 alpha bits
+
+  const body = Buffer.allocUnsafe(width * height * 4);
+  for (let i = 0; i < width * height * 4; i += 4) {
+    body[i] = rgba[i + 2]; // B
+    body[i + 1] = rgba[i + 1]; // G
+    body[i + 2] = rgba[i]; // R
+    body[i + 3] = rgba[i + 3]; // A
+  }
+  return Buffer.concat([header, body]);
+}
+
+async function encodeRgbaTexturePair(
+  name: string,
+  width: number,
+  height: number,
+  rgba: Uint8Array
+): Promise<GeneratedTextureAsset> {
+  const pngBuf = await sharp(Buffer.from(rgba), {
+    raw: { width, height, channels: 4 },
+  })
+    .png({ compressionLevel: 9 })
+    .toBuffer();
+  const tgaBuf = encodeTgaRgba(width, height, rgba);
+  return {
+    name,
+    pngBase64: pngBuf.toString('base64'),
+    tgaBase64: tgaBuf.toString('base64'),
+    width,
+    height,
+  };
+}
+
+function paintPixelTexture(
+  kind: string,
+  width: number,
+  height: number,
+  primaryHex?: string,
+  accentHex?: string
+): Uint8Array {
+  const rgba = new Uint8Array(width * height * 4);
+  const [pr, pg, pb] = parseHexRgb(primaryHex, [196, 168, 122]);
+  const [ar, ag, ab] = parseHexRgb(accentHex, [120, 88, 52]);
+
+  const setPx = (x: number, y: number, r: number, g: number, b: number, a = 255) => {
+    const idx = (y * width + x) * 4;
+    rgba[idx] = clampByte(r);
+    rgba[idx + 1] = clampByte(g);
+    rgba[idx + 2] = clampByte(b);
+    rgba[idx + 3] = clampByte(a);
+  };
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const n = (hash2d(x >> 1, y >> 1, kind.length * 97) - 0.5) * 26;
+      const micro = (hash2d(x, y, 421) - 0.5) * 14;
+
+      if (kind === 'wall' || kind === 'sandstone') {
+        // CS 1.6 Dust sandstone courses + subtle trim stripe
+        const row = Math.floor(y / 16);
+        const offset = (row % 2) * 16;
+        const seamY = y % 16 === 0;
+        const seamX = (x + offset) % 32 === 0;
+        const lowerTrim = y >= height - 12;
+        if (seamY || seamX) {
+          setPx(x, y, pr * 0.62 + micro, pg * 0.62 + micro, pb * 0.62 + micro);
+        } else if (lowerTrim) {
+          setPx(x, y, ar * 0.8 + n * 0.5, ag * 0.8 + n * 0.5, ab * 0.8 + n * 0.5);
+        } else {
+          setPx(x, y, pr + n + micro, pg + n + micro, pb + n + micro);
+        }
+      } else if (kind === 'crate') {
+        // Wooden tactical crate with border frame and diagonal cross planks
+        const border = x < 10 || x >= width - 10 || y < 10 || y >= height - 10;
+        const diag1 = Math.abs(x - y) < 7;
+        const diag2 = Math.abs(x + y - (width - 1)) < 7;
+        const grain = Math.sin((y + hash2d(x >> 3, y, 9) * 3) * 0.45) * 10;
+        if (border || diag1 || diag2) {
+          setPx(x, y, ar * 1.08 + grain, ag * 1.05 + grain, ab * 1.02 + grain);
+        } else {
+          const plankSeam = y % 16 === 0;
+          const mult = plankSeam ? 0.68 : 1.0;
+          setPx(x, y, (pr * 0.92 + grain) * mult, (pg * 0.82 + grain) * mult, (pb * 0.68 + grain) * mult);
+        }
+      } else if (kind === 'floor' || kind === 'concrete') {
+        const tileEdge = x % 32 === 0 || y % 32 === 0;
+        const mult = tileEdge ? 0.78 : 1.0;
+        setPx(x, y, (pr * 0.76 + n + micro) * mult, (pg * 0.74 + n + micro) * mult, (pb * 0.68 + n + micro) * mult);
+      } else if (kind === 'door' || kind === 'metal') {
+        const border = x < 6 || x >= width - 6 || y < 6 || y >= height - 6;
+        const centerLine = Math.abs(x - width / 2) < 2;
+        const hazard = y > height - 14 && ((x + y) >> 3) % 2 === 0;
+        if (hazard) {
+          setPx(x, y, 215, 165, 30);
+        } else if (border || centerLine) {
+          setPx(x, y, 52 + micro, 58 + micro, 66 + micro);
+        } else {
+          setPx(x, y, 86 + n * 0.7, 96 + n * 0.7, 108 + n * 0.7);
+        }
+      } else if (kind === 'bombsite_a' || kind === 'bombsite_b') {
+        const isA = kind === 'bombsite_a';
+        const nx = (x / width) * 2 - 1;
+        const ny = (y / height) * 2 - 1;
+        const ring = Math.abs(Math.hypot(nx, ny) - 0.76) < 0.08;
+        let letter = false;
+        if (isA) {
+          const legL = Math.abs(nx + 0.35 * (ny + 0.5)) < 0.09 && ny > -0.55 && ny < 0.55;
+          const legR = Math.abs(nx - 0.35 * (ny + 0.5)) < 0.09 && ny > -0.55 && ny < 0.55;
+          const bar = Math.abs(ny - 0.1) < 0.09 && Math.abs(nx) < 0.25;
+          letter = legL || legR || bar;
+        } else {
+          const spine = Math.abs(nx + 0.24) < 0.09 && Math.abs(ny) < 0.52;
+          const topLoop = Math.abs(Math.hypot((nx + 0.1) * 1.1, ny + 0.24) - 0.24) < 0.09 && nx > -0.24;
+          const botLoop = Math.abs(Math.hypot((nx + 0.1) * 1.1, ny - 0.24) - 0.24) < 0.09 && nx > -0.24;
+          letter = spine || topLoop || botLoop;
+        }
+        if (ring || letter) {
+          setPx(x, y, isA ? 215 : 230, isA ? 58 : 165, 38);
+        } else {
+          setPx(x, y, pr * 0.72 + micro, pg * 0.7 + micro, pb * 0.64 + micro);
+        }
+      } else if (kind === 'soldier_ct') {
+        const helmet = y < height * 0.28;
+        const visor = y >= height * 0.14 && y <= height * 0.23 && x > width * 0.25 && x < width * 0.75;
+        const vest = y >= height * 0.32 && y <= height * 0.7;
+        if (visor) setPx(x, y, 36, 46, 60);
+        else if (helmet) setPx(x, y, 38 + micro, 62 + micro, 108 + micro);
+        else if (vest) setPx(x, y, 42 + n * 0.6, 74 + n * 0.6, 128 + n * 0.6);
+        else setPx(x, y, 48 + n * 0.5, 62 + n * 0.5, 86 + n * 0.5);
+      } else if (kind === 'soldier_t') {
+        const head = y < height * 0.28;
+        const bandana = y >= height * 0.16 && y <= height * 0.24;
+        const vest = y >= height * 0.32 && y <= height * 0.7;
+        if (bandana) setPx(x, y, 165 + micro, 48, 38);
+        else if (head) setPx(x, y, 192 + micro, 152 + micro, 118 + micro);
+        else if (vest) setPx(x, y, 118 + n * 0.7, 102 + n * 0.7, 68 + n * 0.7);
+        else setPx(x, y, 88 + n * 0.5, 82 + n * 0.5, 64 + n * 0.5);
+      } else if (kind === 'weapon') {
+        const grip = y > height * 0.62;
+        if (grip) setPx(x, y, 112 + micro, 68 + micro, 38 + micro);
+        else setPx(x, y, 56 + n * 0.5, 60 + n * 0.5, 66 + n * 0.5);
+      } else if (kind === 'sky') {
+        const t = y / height;
+        const r = pr * (0.45 + 0.55 * t) + n * 0.25;
+        const g = pg * (0.55 + 0.45 * t) + n * 0.25;
+        const b = Math.min(255, pb * (0.8 + 0.3 * (1 - t)) + 45 + n * 0.25);
+        setPx(x, y, r, g, b);
+      } else {
+        // Generic accented tile texture (sci-fi / grid / custom)
+        const grid = x % 16 === 0 || y % 16 === 0;
+        if (grid) setPx(x, y, ar, ag, ab);
+        else setPx(x, y, pr + n, pg + n, pb + n);
+      }
+    }
+  }
+
+  return rgba;
+}
+
+export async function generateTexturePackAssets(params: {
+  primaryHex?: string;
+  accentHex?: string;
+  skyHex?: string;
+  theme?: 'dust_fps' | 'scifi' | 'dark_dungeon' | 'outdoor' | 'arcade';
+}): Promise<GeneratedTextureAsset[]> {
+  const size = 128;
+  const specs: Array<{ name: string; kind: string; primary?: string; accent?: string }> = [
+    { name: 'wall', kind: params.theme === 'scifi' ? 'grid' : 'wall', primary: params.primaryHex || '#c8ad7f', accent: params.accentHex || '#84653d' },
+    { name: 'crate', kind: 'crate', primary: '#b5844c', accent: '#754e27' },
+    { name: 'floor', kind: 'floor', primary: params.primaryHex || '#b6a584', accent: params.accentHex || '#6e624d' },
+    { name: 'door', kind: 'door', primary: '#56606a', accent: '#d8a520' },
+    { name: 'bombsite_a', kind: 'bombsite_a', primary: '#b6a584', accent: '#dc3a26' },
+    { name: 'bombsite_b', kind: 'bombsite_b', primary: '#b6a584', accent: '#e5a526' },
+    { name: 'soldier_ct', kind: 'soldier_ct' },
+    { name: 'soldier_t', kind: 'soldier_t' },
+    { name: 'weapon', kind: 'weapon' },
+    { name: 'sky', kind: 'sky', primary: params.skyHex || '#82a9c9', accent: '#e6d3b3' },
+  ];
+
+  return Promise.all(
+    specs.map(async (s) => {
+      const pixels = paintPixelTexture(s.kind, size, size, s.primary, s.accent);
+      return encodeRgbaTexturePair(s.name, size, size, pixels);
+    })
+  );
+}
+
+// ── Procedural RIFF/PCM WAV Sound Synthesizer ───────────────────────────────
+
+function encodeWavMono16(samples: Float32Array, sampleRate = 22050): Buffer {
+  const numSamples = samples.length;
+  const dataBytes = numSamples * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+
+  buf.write('RIFF', 0);
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write('WAVE', 8);
+  buf.write('fmt ', 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write('data', 36);
+  buf.writeUInt32LE(dataBytes, 40);
+
+  for (let i = 0; i < numSamples; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    buf.writeInt16LE(Math.round(s * 32767), 44 + i * 2);
+  }
+  return buf;
+}
+
+function synthSoundSamples(kind: string, sr = 22050): Float32Array {
+  let rng = (kind.length * 9187 + 13) | 0;
+  const noise = () => {
+    rng = (rng * 1664525 + 1013904223) | 0;
+    return ((rng >>> 16) / 32768) - 1;
+  };
+
+  if (kind === 'shoot_rifle' || kind === 'shoot_pistol' || kind === 'shoot_sniper') {
+    const dur = kind === 'shoot_sniper' ? 0.36 : kind === 'shoot_rifle' ? 0.16 : 0.13;
+    const len = Math.floor(sr * dur);
+    const out = new Float32Array(len);
+    const baseFreq = kind === 'shoot_sniper' ? 160 : kind === 'shoot_rifle' ? 210 : 280;
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      const env = Math.exp(-t * (kind === 'shoot_sniper' ? 11 : 22));
+      const snap = Math.sin(2 * Math.PI * (baseFreq * Math.exp(-t * 14)) * t);
+      out[i] = (noise() * 0.72 + snap * 0.55) * env * 0.85;
+    }
+    return out;
+  }
+
+  if (kind === 'reload') {
+    const len = Math.floor(sr * 0.28);
+    const out = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      const c1 = t < 0.06 ? Math.exp(-t * 45) * Math.sin(2 * Math.PI * 950 * t) : 0;
+      const c2 = t > 0.14 ? Math.exp(-(t - 0.14) * 40) * Math.sin(2 * Math.PI * 1280 * t) : 0;
+      out[i] = (c1 + c2) * 0.65;
+    }
+    return out;
+  }
+
+  if (kind === 'headshot') {
+    const len = Math.floor(sr * 0.18);
+    const out = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      const env = Math.exp(-t * 18);
+      out[i] = (Math.sin(2 * Math.PI * 1850 * t) * 0.6 + noise() * 0.25) * env * 0.8;
+    }
+    return out;
+  }
+
+  if (kind === 'hit') {
+    const len = Math.floor(sr * 0.09);
+    const out = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      out[i] = (noise() * 0.4 + Math.sin(2 * Math.PI * 240 * t) * 0.6) * Math.exp(-t * 35) * 0.7;
+    }
+    return out;
+  }
+
+  if (kind === 'explosion') {
+    const len = Math.floor(sr * 0.75);
+    const out = new Float32Array(len);
+    let lp = 0;
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      lp = lp * 0.86 + noise() * 0.14;
+      const boom = Math.sin(2 * Math.PI * (65 * Math.exp(-t * 3)) * t);
+      out[i] = (lp * 1.4 + boom * 0.5) * Math.exp(-t * 3.8) * 0.9;
+    }
+    return out;
+  }
+
+  if (kind === 'buy' || kind === 'ui_click') {
+    const len = Math.floor(sr * 0.11);
+    const out = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      const f = t < 0.05 ? 880 : 1320;
+      out[i] = Math.sin(2 * Math.PI * f * t) * Math.exp(-t * 24) * 0.5;
+    }
+    return out;
+  }
+
+  // footstep / jump
+  const len = Math.floor(sr * 0.08);
+  const out = new Float32Array(len);
+  for (let i = 0; i < len; i++) {
+    const t = i / sr;
+    out[i] = (noise() * 0.5 + Math.sin(2 * Math.PI * 115 * t) * 0.5) * Math.exp(-t * 42) * 0.55;
+  }
+  return out;
+}
+
+export function generateWavAudioPack(): GeneratedAudioAsset[] {
+  const names = [
+    'shoot_rifle',
+    'shoot_pistol',
+    'shoot_sniper',
+    'reload',
+    'hit',
+    'headshot',
+    'footstep',
+    'explosion',
+    'buy',
+  ];
+  return names.map((name) => ({
+    name,
+    wavBase64: encodeWavMono16(synthSoundSamples(name)).toString('base64'),
+  }));
+}

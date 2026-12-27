@@ -41,6 +41,7 @@ import {
 import { Lang } from './types';
 import GoogleMapsExplorer from './components/GoogleMapsExplorer';
 import TiroFaceCam from './components/TiroFaceCam';
+import LifeOsDashboard from './components/LifeOsDashboard';
 
 interface ShowcaseServer {
   id: string;
@@ -54,8 +55,8 @@ export default function App() {
   const [lang, setLang] = useState<Lang>('ar');
   const [, startTransition] = useTransition();
 
-  // Navigation View: 'landing' | 'dashboard'
-  const [currentView, setCurrentView] = useState<'landing' | 'dashboard'>('landing');
+  // Navigation View: 'lifeos' | 'landing' | 'dashboard'
+  const [currentView, setCurrentView] = useState<'lifeos' | 'landing' | 'dashboard'>('lifeos');
   const [loginModalOpen, setLoginModalOpen] = useState(false);
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
@@ -534,6 +535,10 @@ export default function App() {
   // Duplicate showcase array for seamless infinite right-to-left loop
   const doubleShowcaseGuilds = [...showcase.guilds, ...showcase.guilds];
 
+  if (currentView === 'lifeos') {
+    return <LifeOsDashboard onOpenClassic={() => setCurrentView('landing')} />;
+  }
+
   return (
     <div className={`min-h-screen bg-[#08080A] text-slate-100 ${lang === 'ar' ? 'rtl' : 'ltr'}`} dir={lang === 'ar' ? 'rtl' : 'ltr'}>
       {gmpQuotaExceeded && (
@@ -580,6 +585,12 @@ export default function App() {
 
           {/* Center Navigation Links (Classic) */}
           <nav className="hidden lg:flex items-center gap-8 text-sm font-medium text-slate-300">
+            <button
+              onClick={() => setCurrentView('lifeos')}
+              className="hover:text-indigo-400 transition-colors text-indigo-300 font-semibold"
+            >
+              AI Life OS
+            </button>
             <button
               onClick={() => setCurrentView('landing')}
               className={`hover:text-indigo-400 transition-colors ${currentView === 'landing' ? 'text-indigo-400 font-bold' : ''}`}

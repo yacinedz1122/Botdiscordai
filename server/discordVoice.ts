@@ -31,6 +31,7 @@ import ytSearch from 'yt-search';
 import { Ytdl, chooseFormat } from '@distube/ytdl-core';
 import { db, getBotMasterInfo, getSetting, setSetting } from './db.ts';
 import { getUserTiroVoice, normalizeTiroVoice, type TiroVoiceName } from './tiroSharedMemory.ts';
+import { isVoiceSilenced, matchSilenceCommand } from './discordUpgrades.ts';
 
 const FIXED_VOICE_SETTING_KEY = 'tiro_fixed_voice_name';
 
@@ -1316,8 +1317,10 @@ function attachVoiceReceiver(session: GuildVoiceSession): void {
 
         if (session.manualLeave || !voiceSpeechHandler) return;
 
-        // If user explicitly yells "STOP" / "وقف" / "اسكت" while bot is speaking or queued, interrupt IMMEDIATELY!
-        const isUrgentStop = URGENT_STOP_REGEX.test(transcript.replace(/[.,!?؟،…]+/g, '').trim());
+        // If user explicitly yells "STOP" / "وقف" / "اسكت" / "لا تتكلم" while bot is speaking or queued, interrupt IMMEDIATELY!
+        const strippedTranscript = transcript.replace(/[.,!?؟،…]+/g, '').trim();
+        const isUrgentStop =
+          URGENT_STOP_REGEX.test(strippedTranscript) || matchSilenceCommand(strippedTranscript);
         if (isUrgentStop) {
           session.voiceTurnQueue = [];
           interruptVoiceOutputInGuild(session.guild.id);
@@ -1328,7 +1331,7 @@ function attachVoiceReceiver(session: GuildVoiceSession): void {
             transcript,
             { isPlayingAudio: startedWhilePlaying || Boolean(session.nowPlaying), speakerName }
           );
-          if (reply && !session.manualLeave) {
+          if (reply && !session.manualLeave && !isVoiceSilenced(session.guild.id)) {
             await speakTextInVoiceGuild(session.guild.id, reply, { allowDuringPlayback: true, userId });
           }
           return;
@@ -1713,9 +1716,9 @@ async function generateSingleChunkTtsAudio(
   const cached = ttsAudioCache.get(cacheKey);
   if (cached) return cached;
 
-  const models: Array<'gemini-3.8-flash-tts' | 'gemini-3.8-flash-lite-tts'> = [
-    'gemini-3.8-flash-tts',
+  const models: Array<'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts'> = [
     'gemini-3.8-flash-lite-tts',
+    'gemini-3.8-flash-tts',
   ];
   const now = Date.now();
   let lastError: unknown = null;
@@ -1875,6 +1878,19 @@ async function generateTtsAudioBuffer(
   return result;
 }
 
+/**
+ * Synthesize clean narration audio buffer for MP4 video creation using Tiro's existing TTS pipeline.
+ */
+export async function synthesizeSpeechAudioForVideo(
+  text: string
+): Promise<{ buffer: Buffer; inputArgs: string[]; mimeType: string }> {
+  const cleaned = cleanTextForVoiceExplanation(text).slice(0, 400);
+  if (!cleaned) {
+    throw new Error('Empty narration text.');
+  }
+  return generateTtsAudioBuffer(cleaned);
+}
+
 export async function ensureVoiceSessionForGuild(guild: Guild): Promise<GuildVoiceSession | null> {
   const existing = sessions.get(guild.id);
   if (
@@ -1909,6 +1925,10 @@ export async function speakTextInVoiceGuild(
     return { ok: false, error: 'البوت غير موجود في غرفة صوتية.' };
   }
 
+  if (isVoiceSilenced(guildId)) {
+    return { ok: false, error: 'البوت في وضع الصمت حتى يُقال له تكلم.' };
+  }
+
   const me = session.guild.members.me;
   const vc =
     session.guild.channels.cache.get(session.channelId) ??
@@ -1923,7 +1943,7 @@ export async function speakTextInVoiceGuild(
     return { ok: false, error: 'البوت مكتوم من الإدارة داخل الروم الصوتي (Server Mute).' };
   }
 
-  if (session.selfMute) {
+  if (session.selfMute && !isVoiceSilenced(guildId)) {
     try {
       session.selfMute = false;
       session.connection.rejoin({
@@ -2097,6 +2117,41 @@ export async function speakTextInVoiceGuild(
   }
 }
 
+export function setVoiceSessionMuted(guildId: string, selfMute: boolean, guild?: Guild | null): boolean {
+  const session = sessions.get(guildId);
+  if (session && !session.manualLeave && session.connection.state.status !== VoiceConnectionStatus.Destroyed) {
+    session.selfMute = selfMute;
+    try {
+      session.connection.rejoin({
+        channelId: session.channelId,
+        selfDeaf: false,
+        selfMute,
+      });
+      return true;
+    } catch {
+      // fall through to shard fallback
+    }
+  }
+  const targetGuild = session?.guild ?? guild;
+  if (targetGuild && targetGuild.members.me?.voice.channelId) {
+    try {
+      targetGuild.shard.send({
+        op: 4,
+        d: {
+          guild_id: targetGuild.id,
+          channel_id: targetGuild.members.me.voice.channelId,
+          self_mute: selfMute,
+          self_deaf: false,
+        },
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function setVoiceChatMode(guildId: string, enabled: boolean): boolean {
   const session = sessions.get(guildId);
   if (!session) return false;
@@ -2141,6 +2196,7 @@ export async function joinGuildVoiceChannel(
   selfMute = false
 ): Promise<{ ok: boolean; channelId: string; channelName: string; error?: string }> {
   await sodium.ready.catch(() => {});
+  const effectiveSelfMute = selfMute || isVoiceSilenced(guild.id);
 
   const prev = sessions.get(guild.id);
   if (
@@ -2151,13 +2207,13 @@ export async function joinGuildVoiceChannel(
     guild.members.me?.voice.channelId === voiceChannel.id
   ) {
     prev.voiceChatEnabled = true;
-    if (prev.selfMute !== selfMute) {
-      prev.selfMute = selfMute;
+    if (prev.selfMute !== effectiveSelfMute) {
+      prev.selfMute = effectiveSelfMute;
       try {
         prev.connection.rejoin({
           channelId: voiceChannel.id,
           selfDeaf: false,
-          selfMute,
+          selfMute: effectiveSelfMute,
         });
       } catch {
         // ignore
@@ -2181,7 +2237,7 @@ export async function joinGuildVoiceChannel(
       guildId: guild.id,
       adapterCreator: guild.voiceAdapterCreator as any,
       selfDeaf: false, // Required so bot can listen when chatting by voice
-      selfMute,
+      selfMute: effectiveSelfMute,
     });
 
     const player = createAudioPlayer({
@@ -2194,7 +2250,7 @@ export async function joinGuildVoiceChannel(
       player,
       channelId: voiceChannel.id,
       channelName: voiceChannel.name,
-      selfMute,
+      selfMute: effectiveSelfMute,
       ffmpeg: null,
       ttsFfmpeg: null,
       keepaliveTimer: null,

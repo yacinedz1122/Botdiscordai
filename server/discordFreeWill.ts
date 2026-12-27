@@ -323,7 +323,7 @@ export function shouldConsiderFreeWillChat(params: {
   nowMs?: number;
 }): FreeWillGateCheckResult {
   if (!params.guildId) return { consider: false, reason: 'dm_not_guild' };
-  if (params.authorBot || params.webhookId) return { consider: false, reason: 'bot_or_webhook' };
+  if (params.webhookId) return { consider: false, reason: 'bot_or_webhook' };
   if (params.isMentioned || params.isReplyToBot || params.wakeWordMatched || params.inAiAdminTicket) {
     return { consider: false, reason: 'already_addressed' };
   }

@@ -17,7 +17,16 @@ import {
   type TextBasedChannel,
 } from 'discord.js';
 import vm from 'node:vm';
+import {
+  finishServerBuildTrack,
+  isServerBuildAborted,
+  matchSilenceCommand,
+  matchUnsilenceCommand,
+  setVoiceSilenced,
+  startServerBuildTrack,
+} from './discordUpgrades.ts';
 import { askStarViceAssistant, formatGeminiError } from './aiEngine.ts';
+import { generateCustomVideoMp4, type VideoAspect } from './discordVideoStudio.ts';
 import {
   clearSingleModelCooldown,
   getGeminiCascadeFrom,
@@ -97,6 +106,7 @@ import { getLiveVisualFrame, getRecentFaceMemoryPrompt } from './tiroSharedMemor
 import {
   getFixedBotVoiceName,
   getVoiceQueueInfo,
+  interruptVoiceOutputInGuild,
   joinGuildVoiceChannel,
   leaveGuildVoiceChannel,
   mixVoiceOverMusicPcm,
@@ -106,6 +116,7 @@ import {
   ensureVoiceSessionForGuild,
   setFixedBotVoiceName,
   setVoiceChatMode,
+  setVoiceSessionMuted,
   skipAudioInGuild,
   speakTextInVoiceGuild,
   stopAudioInGuild,
@@ -209,6 +220,37 @@ import {
   setupTicketPanel,
   updateGuildSettings,
 } from './discordSystems.ts';
+import {
+  applyBoostRoleRewards,
+  getBoostThankConfig,
+  getGuildBoostersReport,
+  sendBoostThankMessage,
+  updateBoostThankConfig,
+} from './discordBoosts.ts';
+import {
+  buildDownloadableArtifact,
+  editForgedGameOrFile,
+  findTargetForgedProject,
+  generateForgedGameOrFile,
+  isWebPlayableProject,
+  listAppDbCollections,
+  listForgedProjects,
+  rollbackForgedProject,
+  type ForgeVirtualFile,
+} from './discordForge.ts';
+import {
+  buildAppFromGithubRepo,
+  getGithubLinkByProjectId,
+  setGithubLinkAutoSync,
+  syncForgedAppFromGithub,
+} from './discordForgeGithub.ts';
+import { downloadPlatformVideoAndPurge } from './discordVideoDownloader.ts';
+import {
+  getForgeJobById,
+  launchBackgroundGameBuild,
+  listForgeJobs,
+  shouldUseMultiFileBackgroundStudio,
+} from './discordGameStudio.ts';
 import {
   addMonitor,
   checkSingleMonitor,
@@ -2469,6 +2511,91 @@ const BOT_TOOLS = [
   },
   {
     type: 'function' as const,
+    name: 'get_server_boosters',
+    description:
+      'Get who boosted the Discord server (active boosters list, boost start dates, total server boosts count, boost level/tier, recent boost history, and boost thank-you channel status). Call whenever asked "مين سوى بوست", "مين مسوي بوست", "قائمة البوسترز", "كم بوست بالسيرفر", or "who boosted".',
+    parameters: {
+      type: 'object',
+      properties: {
+        includeHistory: {
+          type: 'boolean',
+          description: 'Include recent logged boost events history (default true).',
+        },
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'configure_boost_thanks',
+    description:
+      'Enable, configure, disable, inspect, test, or immediately grant server booster rewards: automatic thank-you room/message AND automatic or immediate booster roles — either a custom personal role named after the booster ("رتبة باسمه" / {name}) and/or specific existing role(s) ("رتبة معينة" مثل VIP / داعم البوست). Also supports action="grant_now" to immediately create/assign a personal role or specific role(s) to a named booster, the latest booster, or all current boosters.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['configure', 'enable', 'disable', 'test', 'status', 'grant_now'],
+        },
+        channelNameOrId: {
+          type: 'string',
+          description: 'Optional target room/channel where Tiro should thank anyone who boosts (omit if admin only wants to configure booster roles).',
+        },
+        message: {
+          type: 'string',
+          description: 'Optional custom thank-you text supporting {mention}, {user}, {name}, {server}, {boosts}, {tier}.',
+        },
+        useEmbed: { type: 'boolean' },
+        mentionUser: {
+          type: 'boolean',
+          description: 'Whether to @mention/ping the booster in the thank-you message (default true).',
+        },
+        sendDmToo: {
+          type: 'boolean',
+          description: 'Also send a private DM thank-you note to the booster.',
+        },
+        rewardCoins: {
+          type: 'number',
+          description: 'Optional currency coin bonus awarded automatically to each booster (default 0).',
+        },
+        createPersonalRole: {
+          type: 'boolean',
+          description: 'Set true to automatically create & give each booster a personal custom role named after them ("رتبة باسمه"). Set false to disable auto personal booster roles.',
+        },
+        personalRoleColor: {
+          type: 'string',
+          description: 'Optional hex or Arabic/English color name for the booster personal role (default "#f472b6").',
+        },
+        personalRoleTemplate: {
+          type: 'string',
+          description: 'Optional name template for the personal role, e.g. "{name}" (default) or "💎 {name}". Supports {name}, {username}, {server}.',
+        },
+        personalRoleHoist: {
+          type: 'boolean',
+          description: 'Whether the booster personal role should be displayed separately (hoisted) in the member sidebar.',
+        },
+        assignRoleNamesOrIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Specific existing server role name(s) or ID(s) to assign to boosters ("رتبة معينة" / VIP / Booster).',
+        },
+        clearAssignedRoles: {
+          type: 'boolean',
+          description: 'Set true to clear saved specific booster roles during configure.',
+        },
+        applyToExistingBoosters: {
+          type: 'boolean',
+          description: 'Set true during configure if admin also wants the configured roles applied immediately to all current active boosters.',
+        },
+        targetBoosterQuery: {
+          type: 'string',
+          description: 'Used with action="grant_now": booster member name/username/mention/ID, "latest" for the most recent booster, or "all" for every active booster.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
     name: 'setup_ticket_panel',
     description:
       'Create OR update a ticket support panel with a clickable Open Ticket button, and customize its text, color, small square thumbnail (زي صورة الترحيب الصغيرة), large banner image, AND the welcome embed shown inside newly opened tickets!',
@@ -2563,6 +2690,26 @@ const BOT_TOOLS = [
           description: 'Set true if user asks to create an image AND set it as the server icon.',
         },
         channelNameOrId: { type: 'string', description: 'Optional target channel to post the generated image into.' },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'generate_video',
+    description:
+      'Create a real playable MP4 video (with smooth Ken Burns cinematic camera motion, crossfade transitions, and optional Arabic/English AI voiceover narration) from a text prompt OR by animating an attached/replied image! Sends the .mp4 directly as a Discord attachment.',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: 'Description of the video scenes/story to create.' },
+        aspect: { type: 'string', enum: ['16:9', '9:16', '1:1'], description: '16:9 landscape (default), 9:16 vertical Reel/TikTok/Shorts, or 1:1 square.' },
+        scenes: { type: 'number', description: 'Number of distinct scenes (2-4, default 3).' },
+        style: { type: 'string', description: 'Optional visual style (e.g. anime, cinematic 3D, cyberpunk, realistic documentary).' },
+        voiceover: { type: 'boolean', description: 'Set true to add AI voiceover narration matching the prompt language.' },
+        narrationText: { type: 'string', description: 'Optional exact narration script to speak over the video.' },
+        animateAttached: { type: 'boolean', description: 'Set true when animating an attached or replied-to image into a video.' },
+        channelNameOrId: { type: 'string', description: 'Optional target channel to post the generated MP4 video into.' },
       },
       required: ['prompt'],
     },
@@ -3202,11 +3349,13 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'react_to_message',
     description:
-      'Add an emoji reaction to the caller message or replied message using a server custom image emoji (<:name:id> / :name:), Unicode emoji, or auto-uploaded emoji.gg / web image emoji.',
+      'Add one or MULTIPLE emoji reactions to the caller message or replied message using server custom emojis (<:name:id> / :name:), Unicode emojis, or auto-uploaded emoji.gg / web image emojis. Supports multi-reaction lists and exact count.',
     parameters: {
       type: 'object',
       properties: {
-        emoji: { type: 'string', description: 'Emoji tag, custom emoji name, Unicode emoji, or emoji search query.' },
+        emoji: { type: 'string', description: 'Single emoji tag, custom emoji name, Unicode emoji, or emoji search query.' },
+        emojis: { type: 'array', items: { type: 'string' }, description: 'Optional list of multiple emojis to react with accurately.' },
+        count: { type: 'number', description: 'Optional exact count of distinct reactions to add when requested (e.g. 3 or 5).' },
         targetMessageId: { type: 'string', description: 'Optional message ID (defaults to replied message or caller message).' },
         autoAddFromEmojiGg: { type: 'boolean', description: 'If true and emoji is not already in server, fetch, upload to server, and react with it.' },
       },
@@ -4011,6 +4160,157 @@ const BOT_TOOLS = [
           description: 'Specific question (e.g. "مين هذا الشخص؟", "من أي فيلم هذه الصورة؟", "وش نوع السيارة هذه؟").',
         },
       },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'create_playable_game_or_file',
+    description:
+      'Build a COMPLETE playable game ("game" — built as a real multi-file project package in the background by default, including large CS 1.6-tier retro 3D FPS games, Pygame/Godot/Unity projects, or modular Three.js/WebGL games — NOT limited to single HTML! Delivers the finished ZIP & files to Discord automatically), a full-stack database Web App ("app"), OR any downloadable file ("file"/"project"). Call whenever asked "اصنع لي لعبة", "اصنع لعبة ملفات مو بس html", "اصنع لعبة كبيرة زي cs1.6", "اصنعها في الخلفية", "اصنع لي تطبيق كامل بداتابيز", "اصنع لي ملف ...".',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: {
+          type: 'string',
+          description: 'Complete detailed specification of the game (including desired engine/style like CS 1.6 tactical 3D FPS, Pygame, Godot, Unity, etc.), database-connected app, or file(s) to create.',
+        },
+        kind: {
+          type: 'string',
+          enum: ['game', 'app', 'file', 'project'],
+          description: '"game" for complete multi-file games (runs in background & delivers files when done), "app" for complete full-stack web apps wired to a real live database, "file" for a single downloadable file, "project" for multi-file packages.',
+        },
+        includeDatabase: {
+          type: 'boolean',
+          description: 'Set true when the app/project needs real persistent database collections or user accounts (auto-enabled for kind="app").',
+        },
+        preferredExtension: {
+          type: 'string',
+          description: 'Optional target file/engine extension: default "exe" for standalone native Windows games with textures & audio (zero localhost!), or "zip", "py", "gd", "cs", "cpp", "html", "js", "ts", "json", "csv", "md".',
+        },
+        multiFileZip: {
+          type: 'boolean',
+          description: 'Set true for multi-file project packages & .zip archives (default true for games unless user specifically wants a tiny single HTML).',
+        },
+        backgroundBuild: {
+          type: 'boolean',
+          description: 'Set true (default for multi-file & large games) to build in the background without blocking chat and automatically send the game files once complete.',
+        },
+        scale: {
+          type: 'string',
+          enum: ['standard', 'large'],
+          description: 'Set "large" for big multi-system 3D/tactical/RPG games (e.g., CS 1.6 style 3D FPS with maps, weapons, bot squad, buy menu, HUD, audio).',
+        },
+      },
+      required: ['prompt', 'kind'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'github_to_app_and_sync',
+    description:
+      'Inspect ANY public GitHub repository URL and convert it into a COMPLETE live interactive Web App with all repo info (stars, languages, commits, README, code explorer) + live persistent database + downloadable file, AND optionally auto-sync/update the app whenever new code is pushed to GitHub! Also supports syncing now, enabling/disabling auto-sync, or checking GitHub sync status.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['create_from_github', 'sync_now', 'enable_autosync', 'disable_autosync', 'status'],
+        },
+        repoUrl: {
+          type: 'string',
+          description: 'GitHub repository URL (e.g. https://github.com/owner/repo) or owner/repo shorthand. Required for create_from_github.',
+        },
+        extraInstructions: {
+          type: 'string',
+          description: 'Optional customization, language, or extra features to build into the converted app.',
+        },
+        autoSync: {
+          type: 'boolean',
+          description: 'Set true (default) to automatically watch this GitHub repo and update the app + notify Discord whenever new commits are pushed.',
+        },
+        projectQuery: {
+          type: 'string',
+          description: 'Target forged project ID or title for sync_now / enable_autosync / disable_autosync / status (omit for latest app).',
+        },
+        multiFileZip: {
+          type: 'boolean',
+          description: 'Package converted app files into a downloadable .zip archive.',
+        },
+        forceSync: {
+          type: 'boolean',
+          description: 'Force immediate rebuild from GitHub even if commit SHA matches.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'edit_forged_game_or_file',
+    description:
+      'Modify/upgrade an EXISTING previously created game, app, or file (or an attached/replied-to code/HTML file in Discord) without losing existing mechanics or database data — bumps version (v2, v3...) and sends the updated downloadable file + refreshed live link! Call whenever asked "عدل اللعبة", "عدل التطبيق", "ضيف ميزة/مرحلة/صفحة", "عدل الملف".',
+    parameters: {
+      type: 'object',
+      properties: {
+        editInstruction: {
+          type: 'string',
+          description: 'Exact requested modifications, fixes, new features, or upgrades to apply to the existing game, app, or file.',
+        },
+        projectQuery: {
+          type: 'string',
+          description: 'Optional project ID (e.g. game_a1b2c3d4 or app_a1b2c3d4), title, or filename. Omit to edit the user/channel latest created item.',
+        },
+        forceZip: {
+          type: 'boolean',
+          description: 'Set true to package the modified output as a .zip file.',
+        },
+      },
+      required: ['editInstruction'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'manage_forged_projects',
+    description:
+      'List previously created games/apps/files (including database collections & linked GitHub status), re-send a downloadable attachment, or rollback to a previous version ("اعطني ألعابي/تطبيقاتي/ملفاتي", "ارسل التطبيق مرة ثانية", "رجع اللعبة للنسخة السابقة").',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'download', 'rollback', 'jobs'],
+        },
+        projectQuery: {
+          type: 'string',
+          description: 'Project ID, title, or filename (omit for latest project).',
+        },
+        targetVersion: {
+          type: 'number',
+          description: 'Version number to restore when action="rollback" (defaults to previous version).',
+        },
+        forceZip: {
+          type: 'boolean',
+          description: 'Force .zip download when action="download".',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'download_platform_video',
+    description:
+      'Download a video from ANY social media or video platform URL (YouTube, TikTok, Instagram, X/Twitter, Reddit, Facebook, Snapchat, Twitch, Pinterest, Vimeo, or direct video links), deliver it to the user in Discord (attached directly if <= 9.4 MB, or as a one-time self-destructing link if larger), and IMMEDIATELY purge/delete the video from TIRO temporary storage and database!',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: {
+          type: 'string',
+          description:
+            'The full http(s) URL of the video post or video file. If the user replied to a message containing the link, extract it or omit to auto-detect from the current/replied message.',
+        },
+      },
+      required: [],
     },
   },
 ];
@@ -6445,16 +6745,10 @@ async function executeDiscordTool(
             });
           }
         }
-        if ((scope === 'voice' || scope === 'both') && guild && guild.members.me?.voice.channelId) {
-          guild.shard.send({
-            op: 4,
-            d: {
-              guild_id: guild.id,
-              channel_id: guild.members.me.voice.channelId,
-              self_mute: true,
-              self_deaf: false,
-            },
-          });
+        if ((scope === 'voice' || scope === 'both') && guild) {
+          setVoiceSilenced(guild.id, true, ctx.callerId);
+          interruptVoiceOutputInGuild(guild.id);
+          setVoiceSessionMuted(guild.id, true, guild);
         }
         return { ok: true, silenced: scope };
       }
@@ -6471,16 +6765,9 @@ async function executeDiscordTool(
             });
           }
         }
-        if ((scope === 'voice' || scope === 'both') && guild && guild.members.me?.voice.channelId) {
-          guild.shard.send({
-            op: 4,
-            d: {
-              guild_id: guild.id,
-              channel_id: guild.members.me.voice.channelId,
-              self_mute: false,
-              self_deaf: false,
-            },
-          });
+        if ((scope === 'voice' || scope === 'both') && guild) {
+          setVoiceSilenced(guild.id, false);
+          setVoiceSessionMuted(guild.id, false, guild);
         }
         return { ok: true, unsilenced: scope };
       }
@@ -8469,6 +8756,12 @@ async function executeDiscordTool(
           ...(typeof args.mentionUser === 'boolean'
             ? { welcome_mention_user: args.mentionUser ? 1 : 0 }
             : {}),
+          ...(typeof args.autoDeleteMention === 'boolean'
+            ? { welcome_mention_auto_delete: args.autoDeleteMention ? 1 : 0 }
+            : {}),
+          ...(typeof args.deleteDelaySec === 'number' && Number.isFinite(args.deleteDelaySec)
+            ? { welcome_mention_delete_delay_sec: Math.max(2, Math.min(60, Math.round(args.deleteDelaySec))) }
+            : {}),
         });
         return {
           ok: true,
@@ -8476,10 +8769,395 @@ async function executeDiscordTool(
           channelId: updated.welcome_channel_id,
           delivery: updated.welcome_delivery,
           mentionUser: Boolean(updated.welcome_mention_user),
+          autoDeleteMention: Boolean(updated.welcome_mention_auto_delete),
+          deleteDelaySec: updated.welcome_mention_delete_delay_sec,
           message: updated.welcome_message,
           embed: Boolean(updated.welcome_embed),
           hasThumbnail: updated.welcome_thumbnail_url !== 'none',
           hasImage: Boolean(updated.welcome_image_url),
+        };
+      }
+
+      case 'get_server_boosters': {
+        if (!guild) {
+          return { ok: false, error: 'عرض قائمة البوسترز متاح داخل السيرفر فقط.' };
+        }
+        const includeHistory = args.includeHistory !== false;
+        const report = await getGuildBoostersReport(guild, includeHistory);
+        const assignedRolesInfo = report.thankConfig.assignRoleIds.map((rid) => ({
+          id: rid,
+          name: guild.roles.cache.get(rid)?.name || rid,
+        }));
+        return {
+          ok: true,
+          guildName: report.guildName,
+          boostCount: report.boostCount,
+          boostTier: report.boostTier,
+          tierLabel: report.tierLabel,
+          activeBoostersCount: report.activeBoosters.length,
+          activeBoosters: report.activeBoosters.map((b) => ({
+            userId: b.userId,
+            username: b.username,
+            displayName: b.displayName,
+            boostedSince: b.premiumSince,
+            daysBoosting: b.daysBoosting,
+          })),
+          recentBoostEvents: report.recentBoostEvents.slice(0, 15).map((e) => ({
+            userId: e.userId,
+            username: e.username,
+            displayName: e.displayName,
+            boostTier: e.boostTier,
+            boostedAt: e.boostedAt,
+            thankedChannelId: e.thankedChannelId || null,
+          })),
+          thankConfig: {
+            enabled: report.thankConfig.enabled,
+            channelId: report.thankConfig.channelId || null,
+            useEmbed: report.thankConfig.useEmbed,
+            mentionUser: report.thankConfig.mentionUser,
+            sendDmToo: report.thankConfig.sendDmToo,
+            rewardCoins: report.thankConfig.rewardCoins,
+            createPersonalRole: report.thankConfig.createPersonalRole,
+            personalRoleColor: report.thankConfig.personalRoleColor,
+            personalRoleTemplate: report.thankConfig.personalRoleTemplate,
+            personalRoleHoist: report.thankConfig.personalRoleHoist,
+            assignedRoles: assignedRolesInfo,
+          },
+          formattingNote:
+            'Present boosters clearly by their displayName and @username (or user details) without raw unallowed <@id> tags.',
+        };
+      }
+
+      case 'configure_boost_thanks': {
+        if (!guild || !member) {
+          return { ok: false, error: 'نظام شكر ورتب البوست متاح داخل السيرفر فقط.' };
+        }
+        const mapAssignedRoleInfo = (roleIds: string[]) =>
+          roleIds.map((rid) => ({
+            id: rid,
+            name: guild.roles.cache.get(rid)?.name || rid,
+          }));
+
+        const action = String(args.action || 'configure');
+        if (action === 'status') {
+          const cfg = getBoostThankConfig(guild.id);
+          return {
+            ok: true,
+            enabled: cfg.enabled,
+            channelId: cfg.channelId || null,
+            customMessage: cfg.customMessage || null,
+            useEmbed: cfg.useEmbed,
+            mentionUser: cfg.mentionUser,
+            sendDmToo: cfg.sendDmToo,
+            rewardCoins: cfg.rewardCoins,
+            createPersonalRole: cfg.createPersonalRole,
+            personalRoleColor: cfg.personalRoleColor,
+            personalRoleTemplate: cfg.personalRoleTemplate,
+            personalRoleHoist: cfg.personalRoleHoist,
+            assignedRoles: mapAssignedRoleInfo(cfg.assignRoleIds),
+          };
+        }
+
+        const isAuthorizedBoostAdmin =
+          isCallerBotMaster(ctx.callerId, ctx.callerUsername) ||
+          guild.ownerId === member.id ||
+          member.permissions.has(PermissionFlagsBits.ManageGuild) ||
+          member.permissions.has(PermissionFlagsBits.Administrator) ||
+          member.permissions.has(PermissionFlagsBits.ManageChannels) ||
+          member.permissions.has(PermissionFlagsBits.ManageRoles);
+
+        if (action !== 'test' && !isAuthorizedBoostAdmin) {
+          return {
+            ok: false,
+            error:
+              'تحتاج صلاحية **إدارة السيرفر (Manage Server)** أو **إدارة الرتب (Manage Roles)** أو **إدارة القنوات** لضبط نظام البوست ومنح رتبه.',
+          };
+        }
+
+        if (action === 'disable') {
+          const updated = updateBoostThankConfig(guild.id, {
+            enabled: false,
+            ...(typeof args.createPersonalRole === 'boolean'
+              ? { createPersonalRole: args.createPersonalRole }
+              : {}),
+            ...(args.clearAssignedRoles === true ? { assignRoleIds: [] } : {}),
+            configuredBy: ctx.callerId,
+          });
+          return {
+            ok: true,
+            enabled: false,
+            channelId: updated.channelId || null,
+            createPersonalRole: updated.createPersonalRole,
+            assignedRoles: mapAssignedRoleInfo(updated.assignRoleIds),
+          };
+        }
+
+        if (action === 'test') {
+          const curCfg = getBoostThankConfig(guild.id);
+          const testChannelId =
+            typeof args.channelNameOrId === 'string' && args.channelNameOrId.trim()
+              ? resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
+                  requireText: true,
+                  allowDefaultPick: true,
+                  currentChannelFallback: !ctx.isDm ? ctx.channel : null,
+                }).channel?.id
+              : curCfg.channelId || ctx.channel?.id;
+          const res = await sendBoostThankMessage(guild, member.user, member, {
+            overrideChannelId: testChannelId,
+            isTest: true,
+          });
+          return res.ok
+            ? { ok: true, tested: true, channelId: res.channelId, messageId: res.messageId }
+            : { ok: false, error: res.error || 'تعذر اختبار رسالة شكر البوست.' };
+        }
+
+        // Resolve any requested role names/IDs cleanly upfront
+        const rawAssignQueries = Array.isArray(args.assignRoleNamesOrIds)
+          ? args.assignRoleNamesOrIds.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+          : [];
+        const resolvedAssignIds: string[] = [];
+        const missingRoles: string[] = [];
+        for (const rq of rawAssignQueries) {
+          const found = smartFindRole(guild, rq);
+          if (found) {
+            if (!resolvedAssignIds.includes(found.id)) resolvedAssignIds.push(found.id);
+          } else {
+            missingRoles.push(rq);
+          }
+        }
+        if (missingRoles.length > 0) {
+          return {
+            ok: false,
+            error: `لم أجد الرتب التالية في السيرفر: ${missingRoles.map((r) => `«${r}»`).join('، ')}. تأكد من اسم الرتبة أو أنشئها أولاً.`,
+          };
+        }
+
+        if (action === 'grant_now') {
+          const curCfg = getBoostThankConfig(guild.id);
+          const targetQuery =
+            typeof args.targetBoosterQuery === 'string' ? args.targetBoosterQuery.trim() : '';
+          const normalizedTarget = targetQuery.toLowerCase();
+
+          const targetMembers: GuildMember[] = [];
+          if (
+            normalizedTarget === 'all' ||
+            normalizedTarget === 'everyone' ||
+            normalizedTarget === 'الكل' ||
+            normalizedTarget === 'جميع البوسترز' ||
+            normalizedTarget === 'كل البوسترز'
+          ) {
+            const report = await getGuildBoostersReport(guild, false);
+            for (const b of report.activeBoosters) {
+              const gm =
+                guild.members.cache.get(b.userId) ??
+                (await guild.members.fetch(b.userId).catch(() => null));
+              if (gm) targetMembers.push(gm);
+            }
+            if (targetMembers.length === 0) {
+              return { ok: false, error: 'لا يوجد بوسترز نشطون في السيرفر حالياً.' };
+            }
+          } else if (!normalizedTarget || normalizedTarget === 'latest' || normalizedTarget === 'اخر' || normalizedTarget === 'آخر') {
+            const report = await getGuildBoostersReport(guild, true);
+            const candidateIds: string[] = [];
+            if (report.activeBoosters[0]) candidateIds.push(report.activeBoosters[0].userId);
+            for (const ev of report.recentBoostEvents) {
+              if (!candidateIds.includes(ev.userId)) candidateIds.push(ev.userId);
+            }
+            for (const uid of candidateIds) {
+              const gm =
+                guild.members.cache.get(uid) ?? (await guild.members.fetch(uid).catch(() => null));
+              if (gm) {
+                targetMembers.push(gm);
+                break;
+              }
+            }
+            if (targetMembers.length === 0) {
+              return {
+                ok: false,
+                error: 'لم أجد بوستر نشطاً أو مسجلاً حالياً. يمكنك ذكر اسم العضو مباشرة إذا أردت منحه الرتبة الآن.',
+              };
+            }
+          } else {
+            const matched = await smartFindMember(guild, targetQuery);
+            if (!matched) {
+              return { ok: false, error: `لم أجد العضو «${targetQuery}» في السيرفر.` };
+            }
+            targetMembers.push(matched);
+          }
+
+          const hasExplicitAssign = resolvedAssignIds.length > 0;
+          const hasExplicitPersonal = typeof args.createPersonalRole === 'boolean';
+
+          let grantAssignIds: string[] | undefined;
+          let grantCreatePersonal: boolean | undefined;
+          if (hasExplicitAssign || hasExplicitPersonal) {
+            grantAssignIds = hasExplicitAssign ? resolvedAssignIds : [];
+            grantCreatePersonal = hasExplicitPersonal ? Boolean(args.createPersonalRole) : false;
+          } else if (curCfg.assignRoleIds.length === 0 && !curCfg.createPersonalRole) {
+            return {
+              ok: false,
+              error: 'حدد هل تريد إنشاء رتبة باسمه (createPersonalRole) أو إعطاءه رتبة معينة (assignRoleNamesOrIds).',
+            };
+          }
+
+          const grantedResults: Array<{
+            userId: string;
+            username: string;
+            displayName: string;
+            grantedRoles: Array<{ id: string; name: string; created: boolean }>;
+          }> = [];
+          const allWarnings: string[] = [];
+
+          for (const tm of targetMembers) {
+            const rewardRes = await applyBoostRoleRewards(guild, tm, {
+              ...(grantAssignIds !== undefined ? { assignRoleIds: grantAssignIds } : {}),
+              ...(grantCreatePersonal !== undefined
+                ? { createPersonalRole: grantCreatePersonal }
+                : {}),
+              ...(typeof args.personalRoleColor === 'string' && args.personalRoleColor.trim()
+                ? { personalRoleColor: args.personalRoleColor.trim() }
+                : {}),
+              ...(typeof args.personalRoleTemplate === 'string' && args.personalRoleTemplate.trim()
+                ? { personalRoleTemplate: args.personalRoleTemplate.trim() }
+                : {}),
+              ...(typeof args.personalRoleHoist === 'boolean'
+                ? { personalRoleHoist: args.personalRoleHoist }
+                : {}),
+            });
+            if (rewardRes.grantedRoles.length > 0) {
+              grantedResults.push({
+                userId: tm.user.id,
+                username: tm.user.username,
+                displayName: tm.displayName || tm.user.globalName || tm.user.username,
+                grantedRoles: rewardRes.grantedRoles,
+              });
+            }
+            for (const w of rewardRes.warnings) {
+              if (!allWarnings.includes(w)) allWarnings.push(w);
+            }
+          }
+
+          return {
+            ok: grantedResults.length > 0,
+            grantedCount: grantedResults.length,
+            granted: grantedResults,
+            warnings: allWarnings,
+            ...(grantedResults.length === 0 && allWarnings.length > 0
+              ? { error: allWarnings.join(' | ') }
+              : {}),
+            formattingNote:
+              'Report the granted member displayName/@username and role name(s) clearly without raw unallowed <@id> tags.',
+          };
+        }
+
+        // action === 'configure' | 'enable'
+        const curCfg = getBoostThankConfig(guild.id);
+        const explicitChannelArg =
+          typeof args.channelNameOrId === 'string' ? args.channelNameOrId.trim() : '';
+
+        const hasRoleUpdates =
+          resolvedAssignIds.length > 0 ||
+          args.clearAssignedRoles === true ||
+          typeof args.createPersonalRole === 'boolean' ||
+          (typeof args.personalRoleColor === 'string' && Boolean(args.personalRoleColor.trim())) ||
+          (typeof args.personalRoleTemplate === 'string' && Boolean(args.personalRoleTemplate.trim())) ||
+          typeof args.personalRoleHoist === 'boolean';
+
+        const hasThankUpdates =
+          Boolean(explicitChannelArg) ||
+          action === 'enable' ||
+          (typeof args.message === 'string' && Boolean(args.message.trim())) ||
+          typeof args.useEmbed === 'boolean' ||
+          typeof args.mentionUser === 'boolean' ||
+          typeof args.sendDmToo === 'boolean' ||
+          (typeof args.rewardCoins === 'number' && Number.isFinite(args.rewardCoins)) ||
+          !hasRoleUpdates;
+
+        let targetChannelId = curCfg.channelId;
+        let nextEnabled = curCfg.enabled;
+
+        if (explicitChannelArg || (hasThankUpdates && !targetChannelId)) {
+          const resolvedCh = resolveToolTargetChannel(guild, explicitChannelArg || undefined, ctx, {
+            requireText: true,
+            allowDefaultPick: true,
+            currentChannelFallback: !ctx.isDm ? ctx.channel : null,
+          });
+          if (resolvedCh.error) return { ok: false, error: resolvedCh.error };
+          if (!resolvedCh.channel) {
+            return { ok: false, error: 'لم أجد الروم المحدد لشكر البوست.' };
+          }
+          targetChannelId = resolvedCh.channel.id;
+          nextEnabled = true;
+        } else if (hasThankUpdates && targetChannelId) {
+          nextEnabled = true;
+        }
+
+        const updated = updateBoostThankConfig(guild.id, {
+          enabled: nextEnabled,
+          ...(targetChannelId ? { channelId: targetChannelId } : {}),
+          ...(typeof args.message === 'string' && args.message.trim()
+            ? { customMessage: formatStructuredLines(args.message, true).slice(0, 1200) }
+            : {}),
+          ...(typeof args.useEmbed === 'boolean' ? { useEmbed: args.useEmbed } : {}),
+          ...(typeof args.mentionUser === 'boolean' ? { mentionUser: args.mentionUser } : {}),
+          ...(typeof args.sendDmToo === 'boolean' ? { sendDmToo: args.sendDmToo } : {}),
+          ...(typeof args.rewardCoins === 'number' && Number.isFinite(args.rewardCoins)
+            ? { rewardCoins: args.rewardCoins }
+            : {}),
+          ...(args.clearAssignedRoles === true
+            ? { assignRoleIds: [] }
+            : resolvedAssignIds.length > 0
+              ? { assignRoleIds: resolvedAssignIds }
+              : {}),
+          ...(typeof args.createPersonalRole === 'boolean'
+            ? { createPersonalRole: args.createPersonalRole }
+            : {}),
+          ...(typeof args.personalRoleColor === 'string' && args.personalRoleColor.trim()
+            ? { personalRoleColor: args.personalRoleColor.trim() }
+            : {}),
+          ...(typeof args.personalRoleTemplate === 'string' && args.personalRoleTemplate.trim()
+            ? { personalRoleTemplate: args.personalRoleTemplate.trim() }
+            : {}),
+          ...(typeof args.personalRoleHoist === 'boolean'
+            ? { personalRoleHoist: args.personalRoleHoist }
+            : {}),
+          configuredBy: ctx.callerId,
+        });
+
+        let existingBoostersUpdated = 0;
+        const existingWarnings: string[] = [];
+        if (args.applyToExistingBoosters === true && (updated.createPersonalRole || updated.assignRoleIds.length > 0)) {
+          const report = await getGuildBoostersReport(guild, false);
+          for (const b of report.activeBoosters) {
+            const gm =
+              guild.members.cache.get(b.userId) ??
+              (await guild.members.fetch(b.userId).catch(() => null));
+            if (!gm) continue;
+            const res = await applyBoostRoleRewards(guild, gm);
+            if (res.grantedRoles.length > 0) existingBoostersUpdated++;
+            for (const w of res.warnings) {
+              if (!existingWarnings.includes(w)) existingWarnings.push(w);
+            }
+          }
+        }
+
+        return {
+          ok: true,
+          enabled: updated.enabled,
+          channelId: updated.channelId || null,
+          customMessage: updated.customMessage || null,
+          useEmbed: updated.useEmbed,
+          mentionUser: updated.mentionUser,
+          sendDmToo: updated.sendDmToo,
+          rewardCoins: updated.rewardCoins,
+          createPersonalRole: updated.createPersonalRole,
+          personalRoleColor: updated.personalRoleColor,
+          personalRoleTemplate: updated.personalRoleTemplate,
+          personalRoleHoist: updated.personalRoleHoist,
+          assignedRoles: mapAssignedRoleInfo(updated.assignRoleIds),
+          ...(args.applyToExistingBoosters === true
+            ? { existingBoostersUpdated, warnings: existingWarnings }
+            : {}),
         };
       }
 
@@ -9101,9 +9779,14 @@ async function executeDiscordTool(
             : 'auto';
 
         let referenceImageBuffer: Buffer | null = null;
+        const looksLikeEditPrompt =
+          /عدل|عدّل|تعديل|غير\s*لون|غيّر\s*لون|بدل\s*لون|ضبابية|عزل\s*الخلفية|بوكيه|بدون\s*خلفية|شيل\s*الخلفية|حسن\s*الجودة|وضّح|وضح|اكتب\s*عليها|اضف\s*له|أضف\s*له|حول\s*الصورة|اقلب|اعكس|زووم|\b(edit\s*(this|the)\s*(image|photo|pic)|blur\s*(the\s*)?bg|blur\s*background|recolor|enhance\s*(this|the)\s*image|remove\s*bg|watermark)\b/i.test(
+            prompt
+          );
         const wantsEdit =
           (typeof args.editSource === 'string' && args.editSource !== 'none') ||
-          (typeof args.sourceImageUrl === 'string' && args.sourceImageUrl.trim().length > 0);
+          (typeof args.sourceImageUrl === 'string' && args.sourceImageUrl.trim().length > 0) ||
+          (looksLikeEditPrompt && Boolean(ctx.message?.attachments?.size || ctx.message?.reference?.messageId));
         if (wantsEdit) {
           const resolvedImg = await resolveDiscordImageInput({
             rawUrl: args.sourceImageUrl,
@@ -9234,8 +9917,105 @@ async function executeDiscordTool(
           transparent: Boolean(art.transparent),
           directImage: !useEmbed,
           provider: gen.provider,
+          qualityScore: art.qualityScore,
+          refined: Boolean(art.refined),
           iconApplied,
           iconNote: iconNote || undefined,
+        };
+      }
+
+      case 'generate_video': {
+        const prompt = String(args.prompt || '').trim();
+        if (!prompt) return { ok: false, error: 'اكتب وصفاً للفيديو المطلوب صناعته.' };
+        const aspect: VideoAspect =
+          args.aspect === '9:16' || args.aspect === '1:1' ? args.aspect : '16:9';
+        const scenes =
+          typeof args.scenes === 'number' && Number.isFinite(args.scenes)
+            ? Math.max(2, Math.min(4, Math.round(args.scenes)))
+            : 3;
+        const style = typeof args.style === 'string' ? args.style.trim() : '';
+        const voiceover = args.voiceover === true;
+        const narrationText =
+          typeof args.narrationText === 'string' && args.narrationText.trim()
+            ? args.narrationText.trim()
+            : undefined;
+
+        let referenceImageBuffer: Buffer | null = null;
+        if (args.animateAttached === true) {
+          const resolvedImg = await resolveDiscordImageInput({
+            source: 'attached',
+            ctx,
+            guild,
+            allowAttachedFallback: true,
+          });
+          if (resolvedImg.file?.attachment) {
+            referenceImageBuffer = resolvedImg.file.attachment;
+          } else if (resolvedImg.url && isSafeHttpUrl(resolvedImg.url)) {
+            const resp = await fetch(resolvedImg.url, { signal: AbortSignal.timeout(8000) }).catch(() => null);
+            if (resp?.ok) {
+              const buf = Buffer.from(await resp.arrayBuffer());
+              if (buf.length > 512 && buf.length <= 15 * 1024 * 1024) {
+                referenceImageBuffer = buf;
+              }
+            }
+          }
+        }
+
+        const vid = await generateCustomVideoMp4({
+          prompt,
+          aspect,
+          sceneCount: scenes,
+          style,
+          voiceover,
+          narrationText,
+          referenceImageBuffer,
+          userId: ctx.callerId,
+          guildId: guild?.id || null,
+        });
+
+        if (!vid.ok || !vid.artifact) {
+          return { ok: false, error: vid.error || 'تعذر صناعة الفيديو حالياً.' };
+        }
+
+        const art = vid.artifact;
+        let targetCh: ReturnType<typeof smartFindChannel> = null;
+        if (guild && args.channelNameOrId) {
+          const resolvedCh = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
+            requireText: true,
+          });
+          if (resolvedCh.error) return { ok: false, error: resolvedCh.error };
+          if (resolvedCh.explicitRequested && resolvedCh.channel && 'send' in resolvedCh.channel) {
+            targetCh = resolvedCh.channel as ReturnType<typeof smartFindChannel>;
+          }
+        }
+
+        if (targetCh && targetCh.isTextBased() && 'send' in targetCh && targetCh.id !== ctx.channel?.id) {
+          await targetCh.send({
+            content: `🎬 **فيديو جاهز:** ${prompt.slice(0, 180)}\n📐 ${art.width}×${art.height} • ${art.durationSec}s • ${art.sceneCount} مشاهد${art.hasVoiceover ? ' • بصوت AI' : ''}`,
+            files: [{ attachment: art.buffer, name: art.filename }],
+            allowedMentions: { parse: [] },
+          });
+          return {
+            ok: true,
+            postedChannelId: targetCh.id,
+            filename: art.filename,
+            durationSec: art.durationSec,
+            sceneCount: art.sceneCount,
+            hasVoiceover: art.hasVoiceover,
+          };
+        }
+
+        extras.files.push({ attachment: art.buffer, name: art.filename });
+        return {
+          ok: true,
+          generatedFilename: art.filename,
+          width: art.width,
+          height: art.height,
+          durationSec: art.durationSec,
+          sceneCount: art.sceneCount,
+          hasVoiceover: art.hasVoiceover,
+          qualityScore: art.qualityScore,
+          narration: art.narration,
         };
       }
 
@@ -10333,6 +11113,9 @@ async function executeDiscordTool(
           if (!created.ok || !created.row) {
             return { ok: false, error: created.error || 'تعذر إنشاء القيفواي.' };
           }
+          if (ctx.message && 'deletable' in ctx.message && ctx.message.deletable) {
+            await ctx.message.delete().catch(() => {});
+          }
           if (targetCh.id === ctx.channel?.id) {
             extras.alreadyPostedToCurrentChannel = true;
           }
@@ -10343,6 +11126,7 @@ async function executeDiscordTool(
             channelId: created.row.channel_id,
             winnersCount: created.row.winners_count,
             endsAt: created.row.ends_at,
+            triggerDeleted: true,
           };
         }
 
@@ -10906,22 +11690,24 @@ async function executeDiscordTool(
 
       case 'react_to_message': {
         if (!ctx.channel) return { ok: false, error: 'لا توجد قناة نشطة للتفاعل فيها.' };
-        const emojiInput = String(args.emoji || '').trim();
-        if (!emojiInput) return { ok: false, error: 'حدد الإيموجي المطلوب للرياكشن.' };
-
-        let resolved = resolveEmojiForReact(guild, emojiInput);
-        if (!resolved && guild && args.autoAddFromEmojiGg !== false) {
-          const added = await addEmojiToGuild(guild, {
-            searchQuery: emojiInput,
-            reason: `Auto-added for reaction by ${ctx.callerUsername}`,
-          });
-          if (added.ok && added.emojiId) {
-            resolved = added.emojiId;
+        const rawList: string[] = [];
+        if (Array.isArray(args.emojis)) {
+          for (const item of args.emojis) {
+            if (typeof item === 'string' && item.trim()) rawList.push(item.trim());
           }
         }
-        if (!resolved) {
-          return { ok: false, error: `لم أجد الإيموجي "${emojiInput}" في السيرفر أو البحث.` };
+        const emojiInput = String(args.emoji || '').trim();
+        if (emojiInput && !rawList.includes(emojiInput)) {
+          rawList.unshift(emojiInput);
         }
+        const requestedCount = Math.max(1, Math.min(20, Math.round(Number(args.count) || rawList.length || 1)));
+        const fallbackPool = ['🔥', '😂', '❤️', '👏', '⭐', '👍', '😎', '💯', '🎉', '✨', '🫡', '⚡', '💎', '👑', '🤩'];
+        while (rawList.length < requestedCount) {
+          const next = fallbackPool.find((e) => !rawList.includes(e));
+          if (!next) break;
+          rawList.push(next);
+        }
+        if (rawList.length === 0) return { ok: false, error: 'حدد الإيموجي المطلوب للرياكشن.' };
 
         let targetMsg = ctx.message ?? null;
         const explicitMsgId =
@@ -10934,8 +11720,26 @@ async function executeDiscordTool(
         }
         if (!targetMsg) return { ok: false, error: 'لم أجد الرسالة المستهدفة لإضافة الرياكشن.' };
 
-        await targetMsg.react(resolved);
-        return { ok: true, reactedWith: resolved, targetMessageId: targetMsg.id };
+        const applied: string[] = [];
+        for (const em of rawList.slice(0, requestedCount)) {
+          let resolved = resolveEmojiForReact(guild, em);
+          if (!resolved && guild && args.autoAddFromEmojiGg !== false) {
+            const added = await addEmojiToGuild(guild, {
+              searchQuery: em,
+              reason: `Auto-added for reaction by ${ctx.callerUsername}`,
+            });
+            if (added.ok && added.emojiId) {
+              resolved = added.emojiId;
+            }
+          }
+          if (resolved) {
+            await targetMsg.react(resolved).then(() => applied.push(resolved!)).catch(() => {});
+          }
+        }
+        if (applied.length === 0) {
+          return { ok: false, error: `لم أتمكن من إضافة أي رياكشن على الرسالة المستهدفة.` };
+        }
+        return { ok: true, reactedWith: applied, count: applied.length, targetMessageId: targetMsg.id };
       }
 
       case 'manage_guild_stickers': {
@@ -11567,16 +12371,21 @@ async function executeDiscordTool(
         if (ctx.channel && 'send' in ctx.channel && typeof ctx.channel.send === 'function') {
           await ctx.channel
             .send({
-              content: '⚡ بدأت استعراض القوة الكاملة! جاري تجهيز الخطة، تنظيف السيرفر، وبناء حتى 500 قناة و 240 رتبة مع كامل الأنظمة... قد يستغرق الأمر دقيقة إلى دقيقتين.',
+              content: '⚡ بدأت استعراض القوة الكاملة! جاري تجهيز الخطة الفريدة، تنظيف السيرفر، وبناء جميع أنواع القنوات والرتب مع كامل الأنظمة... يمكنك إرسال **"توقف"** في أي لحظة لإيقاف البناء فوراً.',
               allowedMentions: { parse: [] },
             })
             .catch(() => {});
         }
 
+        startServerBuildTrack(guild.id);
+        try {
         // Build complete architect plan BEFORE deleting old channels so we never leave an empty server on error
         const plan = await generateRichFullServerPlan(theme, targetChannels - 16, targetRoles, {
           includeStaffApply: true,
         });
+        if (isServerBuildAborted(guild.id)) {
+          return { ok: false, error: '🛑 تم إيقاف عملية إعادة بناء السيرفر قبل الحذف.' };
+        }
 
         // 1) Safely remove old channels in bounded throttled batches (except current channel until end)
         const oldChannels = Array.from((await guild.channels.fetch().catch(() => guild.channels.cache)).values()).filter(
@@ -11700,8 +12509,22 @@ async function executeDiscordTool(
           return ch;
         };
 
+        // Mandatory rule: Welcome channel ALWAYS placed at the very top (position: 0)
+        const welcomeCh = await withDiscordRetry(() =>
+          guild.channels.create({
+            name: '👋・الترحيب-التلقائي',
+            type: ChannelType.GuildText,
+            position: 0,
+            topic: 'ترحيب تلقائي بكل عضو جديد',
+          })
+        );
+        if (welcomeCh) {
+          channelsCreated += 1;
+          createdSysNames.add(welcomeCh.name.toLowerCase());
+          await welcomeCh.setPosition(0).catch(() => {});
+        }
+
         const rulesCh = await makeSysCh('📜・القوانين-العامة', ChannelType.GuildText, 'قوانين السيرفر الرسمية (للقراءة فقط)', { readOnly: true });
-        const welcomeCh = await makeSysCh('👋・الترحيب-التلقائي', ChannelType.GuildText, 'ترحيب تلقائي بكل عضو جديد', { readOnly: true });
         const rolesCh = await makeSysCh('🎭・اختيار-الرتب', ChannelType.GuildText, 'اختر رتبك بضغطة زر', { readOnly: true });
         const ticketPanelCh = await makeSysCh('🎫・فتح-التذاكر', ChannelType.GuildText, 'افتح تذكرة دعم أو شكوى');
         const giveawayCh = await makeSysCh('🎁・القيف-اواي', ChannelType.GuildText, 'سحوبات وجوائز السيرفر المستمرة');
@@ -11714,6 +12537,31 @@ async function executeDiscordTool(
         const tempHubCh = await makeSysCh('➕・اصنع-رومك-الصوتي', ChannelType.GuildVoice);
         const voiceLoungeCh = await makeSysCh('🎙️・المجلس-الصوتي', ChannelType.GuildVoice, 'المجلس الصوتي الرئيسي للسيرفر');
         const mainAnnounceCh = await makeSysCh('📢・لوحة-قوة-تيرو', ChannelType.GuildText, 'ملخص السيرفر وجميع الأنظمة المفعّلة');
+
+        // Utilize ALL Discord channel types (Stage, Forum, Announcement — fallback to Text if guild lacks Community)
+        await withDiscordRetry(() =>
+          guild.channels.create({
+            name: '🎤・مسرح-الفعاليات',
+            type: ChannelType.GuildStageVoice,
+            parent: sysCat?.id,
+          })
+        ).then((c) => { if (c) channelsCreated += 1; }).catch(() => {});
+        await withDiscordRetry(() =>
+          guild.channels.create({
+            name: '💬・منتدى-النقاشات',
+            type: ChannelType.GuildForum,
+            parent: sysCat?.id,
+            topic: 'منتدى مواضيع ونقاشات الأعضاء المنظمة',
+          })
+        ).then((c) => { if (c) channelsCreated += 1; }).catch(() => {});
+        await withDiscordRetry(() =>
+          guild.channels.create({
+            name: '📣・الإعلانات-الرسمية',
+            type: ChannelType.GuildAnnouncement,
+            parent: sysCat?.id,
+            topic: 'أخبار وإعلانات السيرفر الرسمية',
+          })
+        ).then((c) => { if (c) channelsCreated += 1; }).catch(() => {});
 
         // 5) Wire ALL automated Discord systems cleanly in their dedicated channels
         const serverThumb = guild.iconURL({ extension: 'png', size: 256 }) || undefined;
@@ -11878,7 +12726,7 @@ async function executeDiscordTool(
         let remCh = Math.max(0, 500 - curChCount);
         let catsCreated = sysCat ? 1 : 0;
         for (const cat of plan.categories) {
-          if (remCh <= 1) break;
+          if (remCh <= 1 || isServerBuildAborted(guild.id)) break;
           const pendingChannels = cat.channels
             .filter((c) => !createdSysNames.has(c.name.toLowerCase()))
             .slice(0, remCh - 1);
@@ -11909,9 +12757,18 @@ async function executeDiscordTool(
             withDiscordRetry(() =>
               guild.channels.create({
                 name: chSpec.name.slice(0, 80),
-                type: chSpec.type === 'voice' ? ChannelType.GuildVoice : ChannelType.GuildText,
+                type:
+                  chSpec.type === 'voice'
+                    ? ChannelType.GuildVoice
+                    : chSpec.type === 'stage'
+                      ? ChannelType.GuildStageVoice
+                      : chSpec.type === 'forum'
+                        ? ChannelType.GuildForum
+                        : chSpec.type === 'announcement'
+                          ? ChannelType.GuildAnnouncement
+                          : ChannelType.GuildText,
                 parent: catParentId,
-                topic: chSpec.type === 'text' ? chSpec.topic?.slice(0, 300) : undefined,
+                topic: chSpec.type === 'text' || chSpec.type === 'forum' || chSpec.type === 'announcement' ? chSpec.topic?.slice(0, 300) : undefined,
               })
             )
           , 150);
@@ -11997,6 +12854,9 @@ async function executeDiscordTool(
           announceChannelId: mainAnnounceCh?.id,
           note: 'Official Discord caps: max 500 channels and 250 roles per server.',
         };
+        } finally {
+          finishServerBuildTrack(guild.id);
+        }
       }
 
       case 'configure_channel_auto_reactions': {
@@ -13137,6 +13997,536 @@ async function executeDiscordTool(
         };
       }
 
+      case 'create_playable_game_or_file': {
+        const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+        if (!prompt) {
+          return { ok: false, error: 'اذكر وصف اللعبة أو التطبيق أو الملف المطلوب صناعته.' };
+        }
+        const kindRaw = String(args.kind || 'game');
+        const kind =
+          kindRaw === 'file' || kindRaw === 'project' || kindRaw === 'app' ? kindRaw : 'game';
+        const includeDatabase = args.includeDatabase === true || kind === 'app';
+        const preferredExt =
+          typeof args.preferredExtension === 'string'
+            ? args.preferredExtension.trim()
+            : undefined;
+        const backgroundBuildArg =
+          typeof args.backgroundBuild === 'boolean' ? args.backgroundBuild : undefined;
+        const scaleArg = typeof args.scale === 'string' ? args.scale : undefined;
+
+        if (
+          ctx.client &&
+          shouldUseMultiFileBackgroundStudio({
+            prompt,
+            kind,
+            preferredExtension: preferredExt,
+            multiFileZip: args.multiFileZip === true,
+            backgroundBuild: backgroundBuildArg,
+            scale: scaleArg,
+          })
+        ) {
+          const queued = launchBackgroundGameBuild({
+            client: ctx.client,
+            prompt,
+            kind,
+            preferredExtension: preferredExt,
+            guildId: guild?.id || 'dm',
+            channelId: ctx.channel?.id || '',
+            ownerId: ctx.callerId,
+            ownerUsername: ctx.callerUsername,
+            appBaseUrl: getAppBaseUrl(),
+          });
+          return {
+            ok: true,
+            queuedInBackground: true,
+            jobId: queued.jobId,
+            projectId: queued.projectId,
+            engineStyle: queued.engineStyle,
+            note:
+              'The multi-file game build has started in the BACKGROUND! Tell the user concisely in Arabic that TIRO is now building all organized game files/modules in the background (without blocking chat) and will automatically send the full downloadable ZIP package & play link here as soon as it finishes!',
+          };
+        }
+
+        const res = await generateForgedGameOrFile({
+          prompt,
+          kind,
+          preferredExtension: preferredExt,
+          multiFileZip: args.multiFileZip === true,
+          includeDatabase,
+          guildId: guild?.id || 'dm',
+          channelId: ctx.channel?.id || '',
+          ownerId: ctx.callerId,
+          ownerUsername: ctx.callerUsername,
+          appBaseUrl: getAppBaseUrl(),
+        });
+        if (!res.ok || !res.project || !res.artifact) {
+          return { ok: false, error: res.error || 'تعذر صناعة الملف أو التطبيق.' };
+        }
+        extras.files.push({
+          attachment: res.artifact.buffer,
+          name: res.artifact.filename,
+        });
+        return {
+          ok: true,
+          projectId: res.project.id,
+          title: res.project.title,
+          kind: res.project.kind,
+          version: res.project.currentVersion,
+          filename: res.artifact.filename,
+          isZip: res.artifact.isZip,
+          fileCount: res.project.files.length,
+          filesIncluded: res.project.files.map((f) => f.path),
+          sizeBytes: res.artifact.buffer.length,
+          playUrl: res.playUrl || null,
+          downloadUrl: res.downloadUrl || null,
+          dbApiUrl: res.dbApiUrl || null,
+          summary: res.project.summary,
+          controls: res.project.controls || null,
+          note:
+            'The complete downloadable game/app/file is ALREADY attached directly to this Discord response! Do NOT paste code blocks in chat — summarize what was built (including live database connection if app), controls/how to use, mention projectId for future edits, and share playUrl/downloadUrl cleanly.',
+        };
+      }
+
+      case 'github_to_app_and_sync': {
+        const action = String(args.action || 'create_from_github');
+        const baseUrl = getAppBaseUrl().replace(/\/+$/, '');
+
+        if (action === 'create_from_github') {
+          const repoUrl = typeof args.repoUrl === 'string' ? args.repoUrl.trim() : '';
+          if (!repoUrl) {
+            return { ok: false, error: 'أرسل رابط مستودع GitHub المطلوب تحويله إلى تطبيق.' };
+          }
+          const res = await buildAppFromGithubRepo({
+            repoUrl,
+            extraInstructions:
+              typeof args.extraInstructions === 'string' ? args.extraInstructions.trim() : undefined,
+            autoSync: args.autoSync !== false,
+            multiFileZip: args.multiFileZip === true,
+            guildId: guild?.id || 'dm',
+            channelId: ctx.channel?.id || '',
+            ownerId: ctx.callerId,
+            ownerUsername: ctx.callerUsername,
+            appBaseUrl: baseUrl,
+          });
+          if (!res.ok || !res.project || !res.artifact) {
+            return { ok: false, error: res.error || 'تعذر تحويل مستودع GitHub إلى تطبيق.' };
+          }
+          extras.files.push({
+            attachment: res.artifact.buffer,
+            name: res.artifact.filename,
+          });
+          return {
+            ok: true,
+            projectId: res.project.id,
+            title: res.project.title,
+            version: res.project.currentVersion,
+            filename: res.artifact.filename,
+            playUrl: res.playUrl || null,
+            downloadUrl: res.downloadUrl || null,
+            dbApiUrl: res.dbApiUrl || null,
+            autoSync: res.autoSync,
+            webhookUrl: `${baseUrl}/api/forge/github-webhook/${res.project.id}`,
+            repoInfo: res.repoBundle
+              ? {
+                  fullName: res.repoBundle.fullName,
+                  branch: res.repoBundle.branch,
+                  stars: res.repoBundle.stars,
+                  forks: res.repoBundle.forks,
+                  license: res.repoBundle.license,
+                  languages: Object.keys(res.repoBundle.languages).slice(0, 6),
+                  latestCommitSha: res.repoBundle.latestCommitSha.slice(0, 7),
+                  latestCommitMessage: res.repoBundle.latestCommitMessage,
+                  filesIndexed: res.repoBundle.treePaths.length,
+                }
+              : null,
+            summary: res.project.summary,
+            note:
+              'The GitHub repo has been converted into a live database-connected app AND attached in Discord! Highlight the repo info extracted, live app URL, download URL, DB integration, and confirm that GitHub Auto-Sync is monitoring commits automatically.',
+          };
+        }
+
+        if (action === 'enable_autosync' || action === 'disable_autosync') {
+          const enable = action === 'enable_autosync';
+          const res = setGithubLinkAutoSync({
+            projectQuery:
+              typeof args.projectQuery === 'string' ? args.projectQuery.trim() : undefined,
+            ownerId: ctx.callerId,
+            guildId: guild?.id || 'dm',
+            channelId: ctx.channel?.id || '',
+            autoSync: enable,
+          });
+          if (!res.ok || !res.project || !res.link) {
+            return { ok: false, error: res.error || 'تعذر تغيير حالة المزامنة التلقائية.' };
+          }
+          return {
+            ok: true,
+            projectId: res.project.id,
+            title: res.project.title,
+            repo: `${res.link.repo_owner}/${res.link.repo_name}`,
+            branch: res.link.branch,
+            autoSync: res.link.auto_sync === 1,
+            notifyChannelId: res.link.notify_channel_id || null,
+          };
+        }
+
+        const target = findTargetForgedProject({
+          query: typeof args.projectQuery === 'string' ? args.projectQuery.trim() : undefined,
+          ownerId: ctx.callerId,
+          guildId: guild?.id,
+          channelId: ctx.channel?.id,
+        });
+        if (!target) {
+          return { ok: false, error: 'لم أجد تطبيقاً مربوطاً بـ GitHub بهذا الاسم أو المعرف.' };
+        }
+        const link = getGithubLinkByProjectId(target.id);
+        if (!link) {
+          return { ok: false, error: `المشروع «${target.title}» غير مربوط بمستودع GitHub حالياً.` };
+        }
+
+        if (action === 'status') {
+          return {
+            ok: true,
+            projectId: target.id,
+            title: target.title,
+            version: target.currentVersion,
+            repo: `${link.repo_owner}/${link.repo_name}`,
+            repoUrl: link.repo_url,
+            branch: link.branch,
+            autoSync: link.auto_sync === 1,
+            lastCommitSha: link.last_commit_sha.slice(0, 7),
+            lastCommitMessage: link.last_commit_message,
+            lastCheckedAt: link.last_checked_at,
+            lastSyncedAt: link.last_synced_at,
+            playUrl: isWebPlayableProject(target) ? `${baseUrl}/play/${target.id}/` : null,
+            downloadUrl: `${baseUrl}/download/${target.id}`,
+            dbCollections: listAppDbCollections(target.id),
+          };
+        }
+
+        // action === 'sync_now'
+        const syncRes = await syncForgedAppFromGithub({
+          projectId: target.id,
+          appBaseUrl: baseUrl,
+          force: args.forceSync === true,
+        });
+        if (!syncRes.ok) {
+          return { ok: false, error: syncRes.error || 'تعذر مزامنة التطبيق من GitHub.' };
+        }
+        if (syncRes.updated && syncRes.artifact && syncRes.project) {
+          extras.files.push({
+            attachment: syncRes.artifact.buffer,
+            name: syncRes.artifact.filename,
+          });
+          return {
+            ok: true,
+            updated: true,
+            projectId: syncRes.project.id,
+            title: syncRes.project.title,
+            version: syncRes.project.currentVersion,
+            filename: syncRes.artifact.filename,
+            latestSha: syncRes.latestSha?.slice(0, 7),
+            commitMessage: syncRes.commitMessage,
+            changedFiles: syncRes.changedFiles || [],
+            playUrl: syncRes.playUrl || null,
+            downloadUrl: syncRes.downloadUrl || null,
+          };
+        }
+        return {
+          ok: true,
+          updated: false,
+          projectId: target.id,
+          title: target.title,
+          version: target.currentVersion,
+          latestSha: syncRes.latestSha?.slice(0, 7),
+          commitMessage: syncRes.commitMessage,
+          note: 'التطبيق محدث بالفعل على آخر Commit في GitHub ولا توجد تغييرات جديدة بعد.',
+        };
+      }
+
+      case 'edit_forged_game_or_file': {
+        const editInstruction =
+          typeof args.editInstruction === 'string' ? args.editInstruction.trim() : '';
+        if (!editInstruction) {
+          return { ok: false, error: 'اذكر التعديلات المطلوبة على اللعبة أو الملف.' };
+        }
+
+        // Collect any attached or replied-to text/HTML/code files in case the caller uploaded a file to modify
+        const externalFiles: ForgeVirtualFile[] = [];
+        const isTextLikeAttachment = (name: string, contentType?: string) => {
+          const ct = (contentType || '').toLowerCase();
+          if (ct.startsWith('text/') || ct.includes('json') || ct.includes('javascript') || ct.includes('xml')) {
+            return true;
+          }
+          return /\.(?:html?|js|mjs|cjs|ts|tsx|jsx|css|py|json|csv|md|txt|lua|cs|sql|xml|yaml|yml|svg|sh|bat)$/i.test(
+            name
+          );
+        };
+
+        const candidateAtts: Array<{ url: string; name: string; contentType?: string }> = [
+          ...(ctx.attachments || []).map((a) => ({
+            url: a.url,
+            name: a.name || 'file.txt',
+            contentType: a.contentType || undefined,
+          })),
+        ];
+
+        if (
+          ctx.referencedMessageId &&
+          ctx.channel &&
+          'messages' in ctx.channel &&
+          typeof ctx.channel.messages?.fetch === 'function'
+        ) {
+          const refMsg = await ctx.channel.messages.fetch(ctx.referencedMessageId).catch(() => null);
+          if (refMsg && refMsg.attachments.size > 0) {
+            for (const att of refMsg.attachments.values()) {
+              candidateAtts.push({
+                url: att.url,
+                name: att.name || 'file.txt',
+                contentType: att.contentType || undefined,
+              });
+            }
+          }
+        }
+
+        for (const att of candidateAtts.slice(0, 3)) {
+          if (!isTextLikeAttachment(att.name, att.contentType)) continue;
+          try {
+            const resp = await fetch(att.url, { signal: AbortSignal.timeout(10_000) });
+            if (!resp.ok) continue;
+            const buf = Buffer.from(await resp.arrayBuffer());
+            if (buf.length > 0 && buf.length <= 450_000) {
+              externalFiles.push({
+                path: att.name,
+                content: buf.toString('utf8'),
+              });
+            }
+          } catch {
+            // non-fatal
+          }
+        }
+
+        const res = await editForgedGameOrFile({
+          editInstruction,
+          projectQuery:
+            typeof args.projectQuery === 'string' ? args.projectQuery.trim() : undefined,
+          externalFiles: externalFiles.length > 0 ? externalFiles : undefined,
+          externalTitle: externalFiles[0]?.path,
+          guildId: guild?.id || 'dm',
+          channelId: ctx.channel?.id || '',
+          actorId: ctx.callerId,
+          actorUsername: ctx.callerUsername,
+          appBaseUrl: getAppBaseUrl(),
+          forceZip: args.forceZip === true,
+        });
+
+        if (!res.ok || !res.project || !res.artifact) {
+          return { ok: false, error: res.error || 'تعذر تعديل اللعبة أو الملف.' };
+        }
+
+        extras.files.push({
+          attachment: res.artifact.buffer,
+          name: res.artifact.filename,
+        });
+
+        return {
+          ok: true,
+          projectId: res.project.id,
+          title: res.project.title,
+          kind: res.project.kind,
+          version: res.project.currentVersion,
+          filename: res.artifact.filename,
+          isZip: res.artifact.isZip,
+          fileCount: res.project.files.length,
+          sizeBytes: res.artifact.buffer.length,
+          playUrl: res.playUrl || null,
+          downloadUrl: res.downloadUrl || null,
+          summary: res.project.summary,
+          controls: res.project.controls || null,
+          note:
+            'The updated downloadable file/game is ALREADY attached to this Discord response! Summarize the applied edits clearly without pasting large code blocks.',
+        };
+      }
+
+      case 'manage_forged_projects': {
+        const action = String(args.action || 'list');
+        const baseUrl = getAppBaseUrl().replace(/\/+$/, '');
+
+        if (action === 'jobs') {
+          if (typeof args.projectQuery === 'string' && args.projectQuery.trim()) {
+            const single = getForgeJobById(args.projectQuery.trim());
+            if (single) {
+              return { ok: true, job: single };
+            }
+          }
+          const jobs = listForgeJobs({
+            ownerId: ctx.callerId,
+            guildId: guild?.id,
+            limit: 8,
+          });
+          return { ok: true, count: jobs.length, jobs };
+        }
+
+        if (action === 'list') {
+          let projects = listForgedProjects({
+            ownerId: ctx.callerId,
+            guildId: guild?.id,
+            limit: 10,
+          });
+          if (projects.length === 0 && guild?.id) {
+            projects = listForgedProjects({ guildId: guild.id, limit: 10 });
+          }
+          const recentJobs = listForgeJobs({
+            ownerId: ctx.callerId,
+            guildId: guild?.id,
+            limit: 5,
+          });
+          return {
+            ok: true,
+            count: projects.length,
+            activeBackgroundJobs: recentJobs.filter(
+              (j) => j.status === 'queued' || j.status === 'planning' || j.status === 'building' || j.status === 'packaging'
+            ),
+            recentJobs,
+            projects: projects.map((p) => {
+              const gh = getGithubLinkByProjectId(p.id);
+              return {
+                projectId: p.id,
+                title: p.title,
+                kind: p.kind,
+                version: p.currentVersion,
+                entryFile: p.entryFile,
+                fileCount: p.files.length,
+                dbCollections: listAppDbCollections(p.id),
+                githubAutoSync: gh ? { repo: `${gh.repo_owner}/${gh.repo_name}`, branch: gh.branch, autoSync: gh.auto_sync === 1 } : null,
+                playUrl: isWebPlayableProject(p) ? `${baseUrl}/play/${p.id}/` : null,
+                downloadUrl: `${baseUrl}/download/${p.id}`,
+                updatedAt: p.updatedAt,
+              };
+            }),
+          };
+        }
+
+        const target = findTargetForgedProject({
+          query: typeof args.projectQuery === 'string' ? args.projectQuery.trim() : undefined,
+          ownerId: ctx.callerId,
+          guildId: guild?.id,
+          channelId: ctx.channel?.id,
+        });
+        if (!target) {
+          return { ok: false, error: 'لم أجد لعبة أو ملفاً محفوظاً بهذا الاسم أو المعرف.' };
+        }
+
+        if (action === 'rollback') {
+          const targetVer =
+            typeof args.targetVersion === 'number' && Number.isFinite(args.targetVersion)
+              ? Math.round(args.targetVersion)
+              : undefined;
+          const rb = rollbackForgedProject(target.id, targetVer, ctx.callerId);
+          if (!rb.ok || !rb.project) {
+            return { ok: false, error: rb.error || 'تعذر استرجاع النسخة السابقة.' };
+          }
+          const artifact = buildDownloadableArtifact(rb.project, {
+            forceZip: args.forceZip === true || rb.project.files.length > 1,
+          });
+          extras.files.push({ attachment: artifact.buffer, name: artifact.filename });
+          return {
+            ok: true,
+            restoredFromVersion: rb.restoredFrom,
+            projectId: rb.project.id,
+            title: rb.project.title,
+            version: rb.project.currentVersion,
+            filename: artifact.filename,
+            playUrl: isWebPlayableProject(rb.project) ? `${baseUrl}/play/${rb.project.id}/` : null,
+            downloadUrl: `${baseUrl}/download/${rb.project.id}`,
+          };
+        }
+
+        // action === 'download'
+        const artifact = buildDownloadableArtifact(target, {
+          forceZip: args.forceZip === true || target.files.length > 1,
+        });
+        extras.files.push({ attachment: artifact.buffer, name: artifact.filename });
+        return {
+          ok: true,
+          projectId: target.id,
+          title: target.title,
+          version: target.currentVersion,
+          filename: artifact.filename,
+          playUrl: isWebPlayableProject(target) ? `${baseUrl}/play/${target.id}/` : null,
+          downloadUrl: `${baseUrl}/download/${target.id}`,
+        };
+      }
+
+      case 'download_platform_video': {
+        let videoUrl = typeof args.url === 'string' ? args.url.trim() : '';
+        const extractHttpUrl = (txt: string | null | undefined): string => {
+          const m = String(txt || '').match(/https?:\/\/[^\s<>]+/i);
+          return m ? m[0].replace(/[.,!?;:)\]]+$/, '') : '';
+        };
+        if (!videoUrl) {
+          videoUrl = extractHttpUrl(ctx.originalQuery);
+        }
+        if (
+          !videoUrl &&
+          ctx.referencedMessageId &&
+          ctx.channel &&
+          'messages' in ctx.channel &&
+          typeof ctx.channel.messages?.fetch === 'function'
+        ) {
+          const refMsg =
+            ctx.channel.messages.cache.get(ctx.referencedMessageId) ??
+            (await ctx.channel.messages.fetch(ctx.referencedMessageId).catch(() => null));
+          if (refMsg) {
+            videoUrl =
+              extractHttpUrl(refMsg.content) ||
+              extractHttpUrl(refMsg.embeds.map((e) => e.url || '').join(' '));
+          }
+        }
+        if (!videoUrl) {
+          return { ok: false, error: 'أرسل رابط الفيديو من أي منصة ليتم تحميله لك.' };
+        }
+
+        const baseUrl = getAppBaseUrl().replace(/\/+$/, '');
+        const res = await downloadPlatformVideoAndPurge({
+          url: videoUrl,
+          appBaseUrl: baseUrl,
+        });
+        if (!res.ok) {
+          return { ok: false, error: res.error || 'تعذر تحميل الفيديو من هذا الرابط.' };
+        }
+
+        if (res.attachmentBuffer && res.filename) {
+          extras.files.push({
+            attachment: res.attachmentBuffer,
+            name: res.filename,
+          });
+          return {
+            ok: true,
+            title: res.title,
+            platform: res.platform,
+            filename: res.filename,
+            sizeBytes: res.sizeBytes,
+            deliveredAs: 'discord_attachment',
+            purgedFromDatabaseAndServer: true,
+            note:
+              'The video file is ALREADY attached to this Discord message, and every temporary copy + database entry has been immediately deleted/purged. Tell the user concisely and confirm it was deleted from TIRO database/storage.',
+          };
+        }
+
+        return {
+          ok: true,
+          title: res.title,
+          platform: res.platform,
+          filename: res.filename,
+          sizeBytes: res.sizeBytes,
+          deliveredAs: 'one_time_self_destruct_link',
+          oneTimeDownloadUrl: res.oneTimeDownloadUrl,
+          purgedFromDatabaseAndServer: 'auto_purged_immediately_after_download_or_10min',
+          note:
+            'The video exceeded Discord attachment size so a one-time direct download link was generated. Share oneTimeDownloadUrl clearly and confirm that both the file and its database record auto-delete the instant the download finishes.',
+        };
+      }
+
       default:
         return { ok: false, error: `Unknown tool: ${toolName}` };
     }
@@ -13193,13 +14583,17 @@ export async function runDiscordSmartAgent(
       privateDmMessages: [],
     };
   }
-  if (/^(اسكت|اصمت|انكتم|اكتم\s*نفسك|mute\s*yourself|silence)$/i.test(qNorm)) {
+  if (matchSilenceCommand(query)) {
     await executeDiscordTool('silence_bot', { scope: 'both' }, ctx, embeds, privateDmMessages);
-    return { replyText: '🤫 تم. قل "تكلم" متى بغيت أرجع.', embeds, privateDmMessages };
+    return {
+      replyText: ctx.isVoiceCommand ? '' : '🤫 تم، بسكت وما راح أتكلم لين تقولي **"تكلم"**.',
+      embeds,
+      privateDmMessages,
+    };
   }
-  if (/^(تكلم|اتكلم|انطق|فك\s*الكتم|unsilence|unmute|speak)$/i.test(qNorm)) {
+  if (matchUnsilenceCommand(query)) {
     await executeDiscordTool('unsilence_bot', { scope: 'both' }, ctx, embeds, privateDmMessages);
-    return { replyText: '🔊 رجعت!', embeds, privateDmMessages };
+    return { replyText: '🔊 رجعت أتكلم، آمرني!', embeds, privateDmMessages };
   }
   if (/(حالة\s*البوت|bot\s*status|وين\s*تنزل\s*الأخبار|وين\s*الأخبار)/i.test(qNorm)) {
     const st = await executeDiscordTool('get_bot_status', {}, ctx, embeds, privateDmMessages);
@@ -13750,7 +15144,8 @@ Rules:
 6. Inviting Other Bots (\`invite_discord_bot\`): When asked to add/invite another bot (ProBot, MEE6, Carl-bot, Wick, or any Client ID) to the server, call \`invite_discord_bot\` and return its clickable Markdown invite link.
 7. Voice Channel, Audio File Reading & Spoken Conversation: Tiro stays connected while audio plays and replies to multiple voice speakers strictly in order (FIFO). Use \`play_audio\` (supports \`voiceChannelNameOrId\` to play in a specific voice room, ANY YouTube song/video, ANY Quran surah or specific ayah like آية الكرسي) & \`control_audio\`. Use \`read_audio_file\` when asked to read/transcribe/summarize/translate an attached or replied audio/video file (and optionally play it in a voice room!).
 8. Image Creation, Server & Nicknames, Fancy Names & Room Styles:
-   - \`generate_image\`: Create any custom artwork/avatar/logo/banner/thumbnail/Instagram post/story/wallpaper/emoji/sticker on demand ("اصنع لي صورة ..."). Images are sent DIRECTLY as raw image attachments (NO embed wrapper unless user asks!). Always pass the right \`preset\` (\`profile\`, \`banner\`, \`discord_banner\`, \`thumbnail\`, \`instagram\`, \`instagram_portrait\`, \`story\`, \`wallpaper\`, \`emoji\`, \`sticker\`, \`twitter_header\`) OR exact custom \`width\`/\`height\` pixels! If the user asks for "بدون خلفية" / "خلفية شفافة" / transparent PNG, set \`transparent: true\`. Set \`applyAsServerIcon: true\` if also asked to make it the server icon!
+   - \`generate_image\`: Create OR surgically edit any custom image/avatar/logo/banner/thumbnail/Instagram post/story/wallpaper/emoji/sticker ("اصنع لي صورة ...", "عدّل الصورة ..."). When creating a BRAND-NEW image (especially of characters), ALWAYS set \`editSource: "none"\` and keep the character names verbatim (e.g. "Big Smoke and CJ GTA San Andreas"). When editing an attached/replied/previous image, set \`editSource\` (\`attached\`, \`replied\`, or \`last_generated\`). Local surgical edits (blur background, transparent cutout, lighting, contrast, B&W, cinema grade, selective recolor, sharpen/HD, flip, rotate, zoom, text overlay, border) preserve 100% of original faces/poses/untouched details instantaneously with zero distortion! Images are sent DIRECTLY as raw attachments (NO embed wrapper unless user asks). Pass the right \`preset\` OR exact \`width\`/\`height\`, and set \`transparent: true\` for transparent PNG.
+   - \`generate_video\`: Create a real playable HD 30fps MP4 video with dynamic multi-camera cuts, crossfades, optional Arabic/English AI voiceover narration, AND epic character-vs-character action/fight effects (e.g. "فيديو بيق سموك يتقاتل مع سيجي", Goku vs Vegeta, etc. — automatically applies iconic character outfits, fast cuts, impact camera shake, white hit-flash & bass thump!). Always choose \`aspect\` (\`16:9\`, \`9:16\` for Reels/TikTok/Shorts, or \`1:1\`), set \`voiceover: true\` when narration/sound is requested, and set \`animateAttached: true\` when animating an attached/replied image!
    - \`update_server_appearance\`: Rename the server or set server icon from a Discord server invite link (e.g. discord.gg/...), another server ID, a member's avatar (@user), an attached image, a URL, or last generated image.
    - \`update_bot_global_profile\`: When creator ياسين or Admin asks to change Tiro's own profile avatar, banner (\`bannerSource\` / \`useLastGeneratedBanner\` / \`clearBanner\`), username, bio/About Me (\`botBio\`, synced live to Discord), or presence status/activity, call \`update_bot_global_profile\`. Supported presence modes: \`botStatus\`: \`online\` (متصل/أخضر), \`idle\` (خامل/الهلال الأصفر), \`dnd\` (مشغول/عدم الإزعاج/أحمر), \`invisible\` (مغلوق/مخفي/أوفلاين); \`isMobile: true\` (متصل من الهاتف/الجوال); \`activityType\`: \`streaming\` (بث مباشر تويتش مع \`activityUrl\`), \`watching\` (واتشينغ/يشاهد قناة أو رابط تويتش), \`playing\`, \`listening\`, \`custom\`.
    - \`forgive_user\`: CREATOR-ONLY (ياسين). When ياسين says to forgive someone or forgive everyone ("سامح فلان", "سامح الكل", "خله طبيعي مع @user"), call \`forgive_user\` immediately.
@@ -13883,6 +15278,21 @@ Rules:
     - UNIVERSAL MULTIMODAL VISION & FILE HEARING (\`analyze_file\`): Every image, GIF, voice/audio file, video, PDF, DOCX/XLSX/PPTX, ZIP archive, and code/text/log file attached or replied-to is ALREADY loaded into your eyes, ears, and context! Analyze it directly in detail, and use \`analyze_file\` if asked for deep extraction or analyzing a link.
 34. WEB VISUAL LOOKUP & PERSON/CHARACTER IDENTIFICATION (\`identify_image_subject\`):
     - Whenever a user sends or replies to an image and asks **who is in the photo, what character/movie/game/landmark/product it shows, or asks to search the web for the image** ("مين هذا لي في الصورة؟", "ابحث عن الصورة في الويب", "وش اسم الشخصية ذي؟", "من وين ذا المشهد؟") -> ALWAYS call \`identify_image_subject\` so Tiro inspects the image AND verifies via live Web / Google Search before answering!
+    35. SERVER BOOSTERS, AUTO-THANK CHANNEL & BOOSTER ROLE REWARDS (\`get_server_boosters\`, \`configure_boost_thanks\`):
+    - Whenever asked **who boosted the server / how many boosts / boosters list** ("مين سوى بوست؟", "مين البوسترز؟", "كم بوست عندنا؟") -> ALWAYS call \`get_server_boosters\`!
+    - Whenever told **anyone who boosts, thank them in a specific room** ("اي شخص يسوي بوست اشكره في روم ...", "خلي شكر البوست في #...", "اشكر الداعمين هنا", "عدل رسالة شكر البوست") -> call \`configure_boost_thanks\` with \`action: "configure"\` and the target \`channelNameOrId\` (plus optional custom \`message\`, \`sendDmToo\`, or \`rewardCoins\`)!
+    - Whenever told to **automatically give boosters a personal role named after them OR specific existing role(s)** ("اي شخص يسوي بوست عطه رتبة باسمه", "اعطي كل بوستر رتبة باسمه بلون ...", "اي شخص يسوي بوست عطه رتبة VIP") -> call \`configure_boost_thanks\` with \`action: "configure"\`, setting \`createPersonalRole: true\` (plus optional \`personalRoleColor\` / \`personalRoleTemplate\` / \`personalRoleHoist\`) and/or \`assignRoleNamesOrIds\` (even WITHOUT a thank-you room!). Pass \`applyToExistingBoosters: true\` if asked to apply to current boosters too.
+    - Whenever told to **immediately grant a personal role or specific role(s) to a booster right now** ("اعطه رتبة باسمه", "اعطي آخر واحد سوى بوست رتبة ...", "اعطي فلان رتبة باسمه", "اعطي كل البوسترز رتبة معينة") -> ALWAYS call \`configure_boost_thanks\` with \`action: "grant_now"\`, \`targetBoosterQuery\` (\`"latest"\`, \`"all"\`, or the booster name/mention/ID from context), and \`createPersonalRole: true\` and/or \`assignRoleNamesOrIds\`!
+    36. TIRO NATIVE GAME ENGINE (.EXE + TEXTURES + AUDIO), CS 1.6-TIER 3D GAMES, DB APPS & GITHUB-TO-APP (\`create_playable_game_or_file\`, \`github_to_app_and_sync\`, \`edit_forged_game_or_file\`, \`manage_forged_projects\`):
+    - TIRO NATIVE GAME ENGINE (REAL STANDALONE .EXE — ZERO LOCALHOST): TIRO has its own built-in native C++17 / Win32 / OpenGL32 Game Engine! Whenever asked to **build a game** ("اصنع لي لعبة ...", "اصنع لعبة ملفات وتكتشر و exe", "لعبة حقيقية مش localhost", "اصنع لعبة كبيرة زي cs1.6", "اصنعها بالخلفية") -> call \`create_playable_game_or_file\` with \`kind: "game"\`, \`multiFileZip: true\`, \`backgroundBuild: true\`, \`scale: "large"\`, and \`preferredExtension: "exe"\` (unless the user explicitly asks for browser HTML / Pygame / Godot / Unity!). The engine generates real PNG+TGA textures (\`assets/textures/*\`), synthesized WAV sounds (\`assets/audio/*\`), editable map config (\`data/world.cfg\`), C++ source (\`src/*.cpp/.hpp\`), and compiles a genuine standalone 64-bit Windows executable (\`<slug>.exe\`) in the background — zero localhost, zero browser needed — then delivers the full downloadable ZIP package!
+    - CS 1.6 vs CS2 EXPECTATION: For 3D tactical shooters like CS 1.6, build full retro GoldSrc low-poly 3D arenas, procedural textures, 3D weapon viewmodels, buy menu & economy, bot squads, radar, and synthesized SFX cleanly — never claim photorealistic CS2 AAA graphics.
+    - BACKGROUND BUILD STATUS CHECKS: If user asks "وين لعبتي؟" or "خلصت اللعبة؟", call \`manage_forged_projects\` with \`action: "jobs"\`.
+    - FULL-STACK DATABASE-CONNECTED APPS: Whenever asked to **build a complete web app connected to a database / accounts / dashboard / store / tracker** ("اصنع لي تطبيق كامل بداتابيز", "سوي لي تطبيق بحسابات وقاعدة بيانات", "موقع متكامل مع داتابيز") -> ALWAYS call \`create_playable_game_or_file\` with \`kind: "app"\` and \`includeDatabase: true\`! Every generated app automatically connects to its live persistent database & auth API (\`/api/app-db/:projectId/*\`) and is both playable live (\`playUrl\`) and downloadable!
+    - GITHUB REPO -> FULL APP + AUTO-SYNC: Whenever the user gives a **GitHub repo link** and asks to turn it into a complete app with all info, or asks to **auto-update the app whenever GitHub updates** ("حول رابط قيت هب لتطبيق كامل", "اربط التطبيق بقيت هب وكلما تحدث الكود يتحدث التطبيق", "شيك على تحديث قيت هب", "وقف/شغل تحديث قيت هب التلقائي") -> ALWAYS call \`github_to_app_and_sync\` (\`create_from_github\` with \`autoSync: true\`, or \`sync_now\`, \`enable_autosync\`, \`disable_autosync\`, \`status\`)!
+    - ITERATIVE EDITS & VERSIONING: Whenever asked to **modify, upgrade, or fix a previously created game, app, or file** ("عدل اللعبة ...", "عدل التطبيق ...", "ضيف ميزة/صفحة/مرحلة", "عدل الملف المرفق") -> call \`edit_forged_game_or_file\` (omit \`projectQuery\` to edit their latest item automatically). Use \`manage_forged_projects\` to list, re-download, or rollback versions.
+    37. EPHEMERAL MULTI-PLATFORM VIDEO DOWNLOADER (\`download_platform_video\`):
+    - Whenever the user gives ANY video/social-media URL (YouTube, TikTok, Instagram, X/Twitter, Reddit, Facebook, Snapchat, Twitch, Pinterest, Vimeo, or direct .mp4) — or replies to a message with a video link — and asks to download it ("اعطيني الفيديو للتحميل", "حمل لي هذا الفيديو", "نزل المقطع", "حمله من تيك توك/يوتيوب/انستقرام", "download this video") -> ALWAYS call \`download_platform_video\`!
+    - After sending the attached video (or one-time link), ALWAYS confirm clearly that the temporary video file and its record have been purged/deleted from TIRO's database and storage.
     ${getRecentFaceMemoryPrompt(ctx.callerId, 8)}${learnedRules}`;
 
   const allAttachmentSources: UniversalAttachmentSource[] = [

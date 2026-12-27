@@ -1,6 +1,8 @@
 import 'dotenv/config';
 import express from 'express';
 import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs';
 import {
   getDiscordBotInfo,
   getDiscordClient,
@@ -14,6 +16,14 @@ import {
   getDatabaseHealth,
 } from './server/db.ts';
 import { getAiCascadeStatus } from './server/aiCascade.ts';
+import { registerLifeOsRoutes } from './server/lifeOsRoutes.ts';
+import { registerForgeRoutes } from './server/discordForge.ts';
+import { registerGithubForgeWebhookRoute } from './server/discordForgeGithub.ts';
+import {
+  purgeExpiredEphemeralVideos,
+  registerTempVideoDownloadRoute,
+} from './server/discordVideoDownloader.ts';
+import { markStaleForgeJobsOnBoot } from './server/discordGameStudio.ts';
 
 const app = express();
 app.use(express.json({ limit: '10mb' }));
@@ -112,18 +122,55 @@ function formatUptime(seconds: number): string {
   return parts.join(' ');
 }
 
-// Pure raw bot endpoint - Zero UI, zero HTML, zero extras. Plain text heartbeat only.
-app.get(['/', '/status'], (_req, res) => {
+// Register AI Life & OS Dashboard API routes (3D Smart House, Discord/Instagram simulator & webhooks)
+registerLifeOsRoutes(app);
+// Register TIRO Forge live game play (/play/:id/), DB API (/api/app-db/:id/*) & file/ZIP download (/download/:id) routes
+registerForgeRoutes(app);
+registerGithubForgeWebhookRoute(app, () => {
+  const raw = process.env['APP_URL'];
+  return raw && raw !== 'MY_APP_URL'
+    ? raw.replace(/\/+$/, '')
+    : 'https://ais-pre-3wdtkvfzvcbqvcmwubvmdk-118933595421.europe-west2.run.app';
+});
+// Register one-time self-destructing video download route & purge any leftover expired temp videos
+registerTempVideoDownloadRoute(app);
+purgeExpiredEphemeralVideos();
+markStaleForgeJobsOnBoot();
+
+// Plain text heartbeat for uptime monitors
+app.get('/status', (_req, res) => {
   res.type('text/plain').status(200).send('OK');
 });
 
 const PORT = Number(process.env.PORT) || 3000;
 const httpServer = http.createServer(app);
 
-httpServer.listen(PORT, '0.0.0.0', () => {
-  console.log(`[STAR VICE] Raw Discord Bot Engine listening on http://0.0.0.0:${PORT}`);
-  void startDiscordBot();
-});
+async function bootstrap(): Promise<void> {
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir));
+      app.get('*', (req, res, next) => {
+        if (req.path.startsWith('/api/')) return next();
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`[STAR VICE] AI Life OS & Discord Bot listening on http://0.0.0.0:${PORT}`);
+    void startDiscordBot();
+  });
+}
+
+void bootstrap();
 
 let shuttingDown = false;
 function gracefulShutdown(signal: string): void {

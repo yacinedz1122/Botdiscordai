@@ -1,0 +1,960 @@
+import crypto from 'node:crypto';
+import type { Client } from 'discord.js';
+import esbuild from 'esbuild';
+import { runUnifiedAi } from './aiCascade.ts';
+import { db } from './db.ts';
+import {
+  buildDownloadableArtifact,
+  createForgedProjectRecord,
+  generateForgeId,
+  isWebPlayableProject,
+  sanitizeArchiveEntryPath,
+  sanitizeFilenameSlug,
+  type ForgeKind,
+  type ForgedProject,
+  type ForgeVirtualFile,
+} from './discordForge.ts';
+import { forgeNativeExeGame } from './tiroEngine/nativeGameForge.ts';
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS discord_forge_jobs (
+    id TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    guild_id TEXT NOT NULL DEFAULT 'dm',
+    channel_id TEXT NOT NULL DEFAULT '',
+    owner_id TEXT NOT NULL,
+    owner_username TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    prompt TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'game',
+    engine_style TEXT NOT NULL DEFAULT 'multifile',
+    status TEXT NOT NULL DEFAULT 'queued',
+    phase_note TEXT NOT NULL DEFAULT '',
+    file_count INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_discord_forge_jobs_owner
+    ON discord_forge_jobs (owner_id, created_at DESC);
+`);
+
+export type ForgeJobStatus =
+  | 'queued'
+  | 'planning'
+  | 'building'
+  | 'packaging'
+  | 'completed'
+  | 'failed';
+
+export interface ForgeJobRow {
+  id: string;
+  project_id: string;
+  guild_id: string;
+  channel_id: string;
+  owner_id: string;
+  owner_username: string;
+  title: string;
+  prompt: string;
+  kind: string;
+  engine_style: string;
+  status: ForgeJobStatus;
+  phase_note: string;
+  file_count: number;
+  error: string;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export function markStaleForgeJobsOnBoot(): void {
+  const now = new Date().toISOString();
+  db.prepare(
+    `UPDATE discord_forge_jobs
+     SET status = 'failed',
+         error = 'توقفت العملية بسبب إعادة تشغيل الخادم قبل الاكتمال.',
+         updated_at = ?
+     WHERE status IN ('queued', 'planning', 'building', 'packaging')`
+  ).run(now);
+}
+
+export function listForgeJobs(params: {
+  ownerId?: string;
+  guildId?: string;
+  limit?: number;
+}): ForgeJobRow[] {
+  const limit = Math.max(1, Math.min(20, params.limit ?? 8));
+  if (params.ownerId && params.guildId) {
+    return db
+      .prepare(
+        `SELECT * FROM discord_forge_jobs
+         WHERE owner_id = ? AND guild_id = ?
+         ORDER BY created_at DESC LIMIT ?`
+      )
+      .all(params.ownerId, params.guildId, limit) as ForgeJobRow[];
+  }
+  if (params.ownerId) {
+    return db
+      .prepare(
+        `SELECT * FROM discord_forge_jobs
+         WHERE owner_id = ?
+         ORDER BY created_at DESC LIMIT ?`
+      )
+      .all(params.ownerId, limit) as ForgeJobRow[];
+  }
+  return db
+    .prepare('SELECT * FROM discord_forge_jobs ORDER BY created_at DESC LIMIT ?')
+    .all(limit) as ForgeJobRow[];
+}
+
+export function getForgeJobById(jobId: string): ForgeJobRow | null {
+  const clean = String(jobId || '').trim();
+  if (!clean) return null;
+  const row = db
+    .prepare('SELECT * FROM discord_forge_jobs WHERE id = ? OR project_id = ?')
+    .get(clean, clean) as ForgeJobRow | undefined;
+  return row || null;
+}
+
+export function detectEngineStyleHint(
+  prompt: string,
+  preferredExtension?: string
+):
+  | 'tiro_native_exe'
+  | 'threejs_modular_fps'
+  | 'threejs_modular_3d'
+  | 'pygame_project'
+  | 'godot_project'
+  | 'unity_csharp'
+  | 'cpp_raylib'
+  | 'canvas_modular_2d' {
+  const p = `${prompt || ''} ${preferredExtension || ''}`.toLowerCase();
+  const ext = (preferredExtension || '').trim().toLowerCase();
+  if (/(?:pygame|python|بايثون|\.py)/i.test(p)) return 'pygame_project';
+  if (/(?:godot|غودوت|جودوت|\.gd\b|gdscript)/i.test(p)) return 'godot_project';
+  if (/(?:unity|يونيتي|c#|csharp|\.cs\b)/i.test(p)) return 'unity_csharp';
+  if (/(?:c\+\+|cpp|raylib|sdl2|\.cpp\b)/i.test(p)) return 'cpp_raylib';
+
+  const wantsWebExplicitly =
+    ext === 'html' ||
+    ext === 'htm' ||
+    /(?:في\s*المتصفح|عبر\s*المتصفح|ملف\s*html|ويب|browser|web\s*game|three\.?js)/i.test(p);
+  if (!wantsWebExplicitly) {
+    if (
+      ext === 'exe' ||
+      /(?:\.exe|\bexe\b|مش\s*localhost|بدون\s*localhost|لعبة\s*حقيقية|تكتشر|textures|cs\s*1\.?6|counter[\s-]*strike|كاونتر|fps|first[\s-]*person|تصويب|شوتر|حرب|3d|ثلاثي|ثلاثية|لعبة\s*كبيرة|لعبة\s*ضخمة)/i.test(
+        p
+      )
+    ) {
+      return 'tiro_native_exe';
+    }
+  }
+
+  if (
+    /(?:cs\s*1\.?6|counter[\s-]*strike|كاونتر|fps|first[\s-]*person|تصويب\s*منظور\s*أول|شوتر\s*3d|حرب\s*تكتيكية)/i.test(
+      p
+    )
+  ) {
+    return 'threejs_modular_fps';
+  }
+  if (/(?:3d|ثلاثي\s*الأبعاد|ثلاثية\s*الأبعاد|three\.?js|عالم\s*مفتوح|سباق\s*3d|منظور\s*ثالث)/i.test(p)) {
+    return 'threejs_modular_3d';
+  }
+  return wantsWebExplicitly ? 'canvas_modular_2d' : 'tiro_native_exe';
+}
+
+export function shouldUseMultiFileBackgroundStudio(params: {
+  prompt: string;
+  kind: ForgeKind;
+  preferredExtension?: string;
+  multiFileZip?: boolean;
+  backgroundBuild?: boolean;
+  scale?: string;
+}): boolean {
+  if (params.kind !== 'game' && params.kind !== 'project') return false;
+  if (params.backgroundBuild === false && params.multiFileZip !== true && params.scale !== 'large') {
+    return false;
+  }
+  if (params.backgroundBuild === true || params.scale === 'large' || params.multiFileZip === true) {
+    return true;
+  }
+
+  const p = params.prompt || '';
+  const explicitSingleHtml =
+    /(?:ملف\s*html\s*واحد|صفحة\s*html\s*واحدة|فقط\s*html\s*واحد|single[\s-]*file\s*html|one\s*html\s*file)/i.test(
+      p
+    );
+  if (explicitSingleHtml && (!params.preferredExtension || /^html?$/i.test(params.preferredExtension))) {
+    return false;
+  }
+
+  // Every game defaults to real multi-file project synthesis in the background!
+  if (params.kind === 'game') return true;
+
+  const ext = (params.preferredExtension || '').trim().toLowerCase();
+  if (ext && ext !== 'html' && ext !== 'htm') return true;
+
+  return /(?:ملفات|مش\s*بس\s*html|مو\s*بس\s*html|بالخلفية|في\s*الخلفية|فلخلفية|zip|مجلد|بروجكت|مشروع\s*كامل|cs\s*1\.?6|counter[\s-]*strike|كاونتر|pygame|godot|unity|c\+\+|three\.?js|multi[\s-]*file|large\s+game|background)/i.test(
+    p
+  );
+}
+
+// ── Multi-Stage Game Blueprint & Batched Synthesis ──────────────────────────
+
+interface BlueprintModuleSpec {
+  path: string;
+  responsibility: string;
+  importsFrom: string[];
+  exportsSymbols: string[];
+}
+
+interface GameBlueprint {
+  title: string;
+  slug: string;
+  entryFile: string;
+  engineStyle: string;
+  summary: string;
+  controls: string;
+  sharedContracts: string;
+  modules: BlueprintModuleSpec[];
+}
+
+const BLUEPRINT_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    title: { type: 'string' },
+    slug: { type: 'string' },
+    entryFile: { type: 'string' },
+    engineStyle: { type: 'string' },
+    summary: { type: 'string' },
+    controls: { type: 'string' },
+    sharedContracts: {
+      type: 'string',
+      description:
+        'Exact cross-file contract: shared DOM IDs, exported class/function names and signatures, Three.js scene/camera conventions, AABB collision object shape {minX,maxX,minY,maxY,minZ,maxZ}, HUD update signatures, and event callbacks so every generated file connects with zero mismatches.',
+    },
+    modules: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          responsibility: { type: 'string' },
+          importsFrom: { type: 'array', items: { type: 'string' } },
+          exportsSymbols: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['path', 'responsibility', 'importsFrom', 'exportsSymbols'],
+      },
+    },
+  },
+  required: [
+    'title',
+    'slug',
+    'entryFile',
+    'engineStyle',
+    'summary',
+    'controls',
+    'sharedContracts',
+    'modules',
+  ],
+};
+
+const FILE_BATCH_SCHEMA: Record<string, unknown> = {
+  type: 'object',
+  properties: {
+    files: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          path: { type: 'string' },
+          content: { type: 'string' },
+        },
+        required: ['path', 'content'],
+      },
+    },
+  },
+  required: ['files'],
+};
+
+function extractJsonObject(raw: string): Record<string, unknown> {
+  let clean = (raw || '').trim();
+  if (clean.startsWith('```')) {
+    clean = clean.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+  }
+  const first = clean.indexOf('{');
+  const last = clean.lastIndexOf('}');
+  if (first >= 0 && last > first) {
+    clean = clean.slice(first, last + 1);
+  }
+  return JSON.parse(clean) as Record<string, unknown>;
+}
+
+function buildEngineArchitectureGuide(engineStyle: ReturnType<typeof detectEngineStyleHint>): string {
+  switch (engineStyle) {
+    case 'threejs_modular_fps':
+      return `TARGET ARCHITECTURE: CS 1.6-Tier Retro 3D Tactical FPS (GoldSrc / Low-Poly 3D Aesthetic, Multi-File ES Modules + Three.js Importmap).
+- Scale target: Genuine Counter-Strike 1.6 tactical feel (low-poly architectural geometry, crisp procedural sandstone/crate/metal CanvasTextures, articulated blocky soldier meshes — NOT photorealistic CS2!).
+- Required modular file structure (9–11 source files + index.html + styles/hud.css):
+  1. index.html — Clean game shell ONLY (no inline game logic!) with:
+     <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
+     linking ./styles/hud.css and loading <script type="module" src="./src/main.js"></script>, plus crisp HUD DOM overlays (title/team-select screen CT vs T, crosshair, AWP scope overlay, HP/Armor/Ammo/Money, round timer, radar canvas, killfeed, B Buy Menu overlay, Tab scoreboard, Pause/Settings, mobile touch controls).
+  2. styles/hud.css — Retro CS 1.6 GoldSrc tactical green/amber HUD styling, responsive buy menu grid, scoreboard table, killfeed banners, sniper scope reticle.
+  3. src/textures/proceduralTextures.js — Procedural HTML5 Canvas -> THREE.CanvasTexture generator creating sharp retro textures (dust sandstone brick, wooden crate with X slats, concrete floor, metal double doors, bombsite A/B decals, target markings) with Nearest/Linear crisp filtering. Zero external image URLs!
+  4. src/maps/arenaMap.js — Complete Dust2-inspired multi-zone 3D tactical map (T Spawn, CT Spawn, Mid double doors, A Long, Bombsite A, Bombsite B, Catwalk/Short, cover crates & ramps) returning { colliders: AABB[], bombsites: {A, B}, spawns: {CT, T}, waypoints: Vector3[], buildMap(scene) }.
+  5. src/weapons/arsenal.js — Full CS 1.6 arsenal config + 3D low-poly viewmodel builder attached to camera (Knife, USP/Glock, AK-47, M4A1, AWP w/ zoom FOV toggle, HE Grenade, Flashbang) with damage, headshot multiplier, recoil kick, spread, fire rate, reload time, price ($), muzzle flash light & bullet tracer lines.
+  6. src/audio/sfxEngine.js — Web Audio procedural sound engine (caliber-distinct gunshots, reload clack, dry-fire click, footsteps, headshot metallic dink, bomb plant/tick/explode, flashbang ring, buy register click).
+  7. src/ai/botSquad.js — Articulated low-poly 3D CT & T soldier meshes with separate Head + Torso hitboxes (for true raycast headshots!), patrol along map waypoints, strafe/peek line-of-sight combat, shooting accuracy & reaction delay, and bomb carrier/defuser state machine.
+  8. src/ui/hudManager.js — Manages DOM updates, Buy Menu ('B' key + clickable cards for armor/weapons/grenades), 2D Radar minimap canvas (draws map outline, player yaw cone, teammates, spotted enemies, bomb), killfeed entries, Tab scoreboard, damage directional flash.
+  9. src/main.js — Ties everything together: Three.js WebGLRenderer, PointerLock FPS camera + WASD movement + Sprint/Shift-walk + Crouch(Ctrl/C) + Jump(Space) + AABB sliding wall collisions, raycast shooting against bots + walls, C4 plant/defuse ('E' near bombsite), round economy loop (Buy Phase -> Combat -> Round End -> Next Round), title/team selector, pause menu.`;
+
+    case 'threejs_modular_3d':
+      return `TARGET ARCHITECTURE: Large Retro 3D Multi-File Game (Three.js Importmap + Modular ES6 Modules).
+- Organize cleanly into index.html (shell + Three.js importmap CDN 0.170.0 + DOM HUD), styles/game.css, src/textures/proceduralTextures.js (100% procedural CanvasTextures, zero external images), src/world/levelBuilder.js, src/entities/playerController.js, src/entities/enemySystem.js, src/audio/sfxEngine.js, src/ui/hudManager.js, and src/main.js.`;
+
+    case 'pygame_project':
+      return `TARGET ARCHITECTURE: Complete Multi-File Python / Pygame Project (NOT HTML!).
+- Entry file: main.py.
+- Organize into clean Python modules: main.py, settings.py, engine/game_loop.py, entities/player.py, entities/enemies.py, world/level_map.py, weapons/combat.py, ui/hud.py, audio/sound_synth.py (procedural pygame.sndarray wave synthesis with fallback if mixer disabled), requirements.txt (pygame>=2.5.0, numpy).
+- Include clear docstrings, type hints, delta-time physics, crisp HUD, and zero external missing PNG/WAV paths (draw crisp procedural surfaces/sprites with pygame.draw + numpy/array audio!).`;
+
+    case 'godot_project':
+      return `TARGET ARCHITECTURE: Complete Multi-File Godot 4 Project (NOT HTML!).
+- Entry file: project.godot.
+- Organize into clean Godot 4 files: project.godot, scenes/Main.tscn, scenes/Player.tscn, scenes/Enemy.tscn, scripts/Main.gd, scripts/PlayerController.gd, scripts/WeaponSystem.gd, scripts/EnemyAI.gd, scripts/GameHUD.gd with valid Godot 4 GDScript syntax & scene node definitions.`;
+
+    case 'unity_csharp':
+      return `TARGET ARCHITECTURE: Complete Multi-File Unity C# Project Scripts & Setup (NOT HTML!).
+- Entry file: Assets/Scripts/GameManager.cs (plus README.md with Unity setup steps).
+- Organize into clean C# MonoBehaviour scripts under Assets/Scripts/: GameManager.cs, PlayerController.cs, WeaponArsenal.cs, EnemySquadAI.cs, MapZoneController.cs, HudController.cs, AudioManager.cs.`;
+
+    case 'cpp_raylib':
+      return `TARGET ARCHITECTURE: Complete Multi-File C++17 / Raylib Game Project (NOT HTML!).
+- Entry file: src/main.cpp (plus CMakeLists.txt & Makefile).
+- Organize cleanly into include/*.hpp and src/*.cpp modules (player, map, weapons, bots, hud, main).`;
+
+    default:
+      return `TARGET ARCHITECTURE: Large Multi-File Modular Canvas/Web Game Package.
+- Entry file: index.html (clean shell linking ./styles/game.css and <script type="module" src="./src/main.js"></script>).
+- Separate modules into src/core/, src/world/, src/entities/, src/audio/sfxEngine.js, src/ui/hudManager.js, and src/main.js — rich multi-level progression, procedural sprites/textures, Web Audio SFX, dual PC + mobile controls.`;
+  }
+}
+
+function buildStarterSupportFiles(
+  blueprint: GameBlueprint,
+  engineStyle: ReturnType<typeof detectEngineStyleHint>,
+  existingPaths: Set<string>
+): ForgeVirtualFile[] {
+  const extra: ForgeVirtualFile[] = [];
+  const isWeb =
+    engineStyle === 'threejs_modular_fps' ||
+    engineStyle === 'threejs_modular_3d' ||
+    engineStyle === 'canvas_modular_2d';
+
+  if (isWeb && !existingPaths.has('package.json')) {
+    extra.push({
+      path: 'package.json',
+      content: JSON.stringify(
+        {
+          name: blueprint.slug.replace(/_/g, '-'),
+          version: '1.0.0',
+          private: true,
+          description: blueprint.summary || blueprint.title,
+          scripts: {
+            start: 'npx --yes serve -l 4173 .',
+          },
+        },
+        null,
+        2
+      ),
+    });
+  }
+
+  if (isWeb && !existingPaths.has('start_game.bat')) {
+    extra.push({
+      path: 'start_game.bat',
+      content: [
+        '@echo off',
+        `title ${blueprint.title}`,
+        'echo Launching local game server at http://localhost:4173 ...',
+        'start "" http://localhost:4173',
+        'where python >nul 2>nul && (python -m http.server 4173 & goto :eof)',
+        'npx --yes serve -l 4173 .',
+        '',
+      ].join('\r\n'),
+    });
+  }
+
+  if (isWeb && !existingPaths.has('start_game.sh')) {
+    extra.push({
+      path: 'start_game.sh',
+      content: [
+        '#!/usr/bin/env bash',
+        'set -e',
+        'PORT=4173',
+        'echo "Starting game on http://localhost:$PORT ..."',
+        '(sleep 1 && (xdg-open "http://localhost:$PORT" 2>/dev/null || open "http://localhost:$PORT" 2>/dev/null || true)) &',
+        'if command -v python3 >/dev/null 2>&1; then',
+        '  python3 -m http.server "$PORT"',
+        'else',
+        '  npx --yes serve -l "$PORT" .',
+        'fi',
+        '',
+      ].join('\n'),
+    });
+  }
+
+  if (engineStyle === 'pygame_project' && !existingPaths.has('run_game.bat')) {
+    extra.push({
+      path: 'run_game.bat',
+      content: [
+        '@echo off',
+        'pip install -r requirements.txt',
+        'python main.py',
+        'pause',
+        '',
+      ].join('\r\n'),
+    });
+  }
+
+  if (!existingPaths.has('README.md')) {
+    const filesList = Array.from(existingPaths)
+      .sort()
+      .map((p) => `- \`${p}\``)
+      .join('\n');
+    const runSteps = isWeb
+      ? `1. Unzip the archive.\n2. Double-click \`start_game.bat\` (Windows) or run \`./start_game.sh\` (Linux/Mac) — or run \`python3 -m http.server 4173\` inside the folder (ES modules require HTTP rather than \`file://\`).\n3. Or play instantly online via the live link sent in Discord!`
+      : engineStyle === 'pygame_project'
+        ? `1. Unzip the archive.\n2. Install dependencies: \`pip install -r requirements.txt\`\n3. Run \`python main.py\` (or double-click \`run_game.bat\`).`
+        : `1. Unzip the archive and open \`${blueprint.entryFile}\` in your target engine/toolchain.`;
+
+    extra.push({
+      path: 'README.md',
+      content: `# ${blueprint.title}\n\n${blueprint.summary}\n\n## How to Run\n${runSteps}\n\n## Controls\n${blueprint.controls || 'Standard WASD / Mouse / Keyboard controls'}\n\n## Project Files\n${filesList}\n`,
+    });
+  }
+
+  return extra;
+}
+
+function validateAndNormalizeWebModules(files: ForgeVirtualFile[]): {
+  files: ForgeVirtualFile[];
+  brokenJsFiles: Array<{ file: ForgeVirtualFile; error: string }>;
+} {
+  const pathSet = new Set(files.map((f) => f.path));
+  const normalized: ForgeVirtualFile[] = [];
+  const brokenJsFiles: Array<{ file: ForgeVirtualFile; error: string }> = [];
+
+  for (const f of files) {
+    let content = f.content;
+
+    // Ensure Three.js importmap exists in index.html if any JS file imports 'three'
+    if (
+      /\.(html|htm)$/i.test(f.path) &&
+      files.some((m) => /\.(js|mjs)$/i.test(m.path) && /from\s+['"]three['"]/.test(m.content)) &&
+      !/type=["']importmap["']/i.test(content)
+    ) {
+      const importMapTag = `<script type="importmap">\n{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}\n</script>`;
+      if (/<head[^>]*>/i.test(content)) {
+        content = content.replace(/<head([^>]*)>/i, `<head$1>\n${importMapTag}`);
+      } else {
+        content = `${importMapTag}\n${content}`;
+      }
+    }
+
+    // Auto-check JS/MJS syntax using esbuild
+    if (/\.(js|mjs)$/i.test(f.path)) {
+      // Fix missing .js extensions in relative imports if file exists with .js
+      content = content.replace(
+        /(from\s+['"])(\.[^'"]+)(['"])/g,
+        (full, pre, spec, post) => {
+          if (/\.[a-z0-9]+$/i.test(spec)) return full;
+          const dir = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
+          const candidate = sanitizeArchiveEntryPath(
+            dir ? `${dir}/${spec}.js` : `${spec}.js`
+          );
+          return pathSet.has(candidate) ? `${pre}${spec}.js${post}` : full;
+        }
+      );
+
+      try {
+        esbuild.transformSync(content, { loader: 'js', sourcefile: f.path });
+      } catch (err) {
+        brokenJsFiles.push({
+          file: { path: f.path, content },
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    normalized.push({ path: f.path, content });
+  }
+
+  return { files: normalized, brokenJsFiles };
+}
+
+export async function synthesizeLargeMultiFileGame(params: {
+  prompt: string;
+  kind: ForgeKind;
+  preferredExtension?: string;
+  reservedProjectId: string;
+  guildId: string;
+  channelId: string;
+  ownerId: string;
+  ownerUsername: string;
+  appBaseUrl: string;
+  onProgress?: (status: ForgeJobStatus, note: string, extra?: { title?: string; fileCount?: number }) => void;
+}): Promise<{
+  ok: boolean;
+  project?: ForgedProject;
+  artifact?: { buffer: Buffer; filename: string; isZip: boolean };
+  playUrl?: string;
+  downloadUrl?: string;
+  error?: string;
+}> {
+  const engineStyle = detectEngineStyleHint(params.prompt, params.preferredExtension);
+  if (engineStyle === 'tiro_native_exe') {
+    return forgeNativeExeGame({
+      prompt: params.prompt,
+      kind: params.kind,
+      reservedProjectId: params.reservedProjectId,
+      guildId: params.guildId,
+      channelId: params.channelId,
+      ownerId: params.ownerId,
+      ownerUsername: params.ownerUsername,
+      appBaseUrl: params.appBaseUrl,
+      onProgress: (status, note, extra) => params.onProgress?.(status, note, extra),
+    });
+  }
+
+  const archGuide = buildEngineArchitectureGuide(engineStyle);
+  const baseUrl = params.appBaseUrl.replace(/\/+$/, '');
+
+  params.onProgress?.('planning', 'تخطيط معمارية اللعبة وتقسيم الملفات والأنظمة...');
+
+  // ── STAGE 1: Architecture Blueprint ─────────────────────────────────────────
+  const blueprintAi = await runUnifiedAi({
+    startGeminiModel: 'gemini-4-hydrogen',
+    thinking_level: 'medium',
+    system_instruction: `You are TIRO Game Studio Lead Architect.
+Design a COMPLETE, multi-file, modular game project blueprint tailored to the user's request.
+${archGuide}
+
+CRITICAL DESIGN RULES:
+1. NEVER cram everything into one single HTML file — split cleanly into organized modules (between 6 and 12 meaningful code/UI/map/weapon/audio/AI files).
+2. In \`sharedContracts\`, specify EXACT exported function/class names, exact DOM element IDs, exact map collider & spawn structures, and exact data flow so every module generated in parallel batches compiles and connects seamlessly on first try!
+3. Keep aesthetics & complexity realistic for smooth 60fps performance (e.g., for CS 1.6 style: authentic low-poly tactical Dust arena + procedural textures + weapon viewmodels + bots + buy menu + round economy — NOT photorealistic CS2!).
+4. Omit trivial README.md / package.json / .bat / .sh from \`modules\` (those launchers will be appended cleanly automatically).`,
+    input: `User Game Request: ${params.prompt}\nRequested Kind: ${params.kind}\nPreferred Engine/Extension: ${params.preferredExtension || engineStyle}`,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: BLUEPRINT_SCHEMA,
+    },
+    timeoutMs: 90_000,
+  });
+
+  const bpRaw = extractJsonObject(blueprintAi.output_text);
+  const rawModules = Array.isArray(bpRaw.modules) ? bpRaw.modules : [];
+  const modules: BlueprintModuleSpec[] = rawModules
+    .map((m) => {
+      const obj = (m || {}) as Record<string, unknown>;
+      return {
+        path: sanitizeArchiveEntryPath(String(obj.path || ''), ''),
+        responsibility: String(obj.responsibility || '').trim(),
+        importsFrom: Array.isArray(obj.importsFrom)
+          ? obj.importsFrom.map((x) => String(x))
+          : [],
+        exportsSymbols: Array.isArray(obj.exportsSymbols)
+          ? obj.exportsSymbols.map((x) => String(x))
+          : [],
+      };
+    })
+    .filter((m) => m.path && !/^(readme\.md|package\.json|start_game\.(bat|sh)|run_game\.bat)$/i.test(m.path))
+    .slice(0, 12);
+
+  if (modules.length === 0) {
+    throw new Error('لم يتمكن المخطط من تقسيم ملفات اللعبة بشكل صحيح.');
+  }
+
+  const blueprint: GameBlueprint = {
+    title: String(bpRaw.title || 'TIRO Multi-File Game').trim() || 'TIRO Multi-File Game',
+    slug: sanitizeFilenameSlug(String(bpRaw.slug || bpRaw.title || 'tiro_game'), 'tiro_game'),
+    entryFile: sanitizeArchiveEntryPath(
+      String(bpRaw.entryFile || modules[0].path),
+      modules[0].path
+    ),
+    engineStyle: String(bpRaw.engineStyle || engineStyle),
+    summary: String(bpRaw.summary || '').trim(),
+    controls: String(bpRaw.controls || '').trim(),
+    sharedContracts: String(bpRaw.sharedContracts || '').trim(),
+    modules,
+  };
+
+  params.onProgress?.(
+    'building',
+    `برمجة ${modules.length} ملفات مترابطة (${blueprint.title})...`,
+    { title: blueprint.title, fileCount: modules.length }
+  );
+
+  // ── STAGE 2: Batched Parallel Module Code Generation ────────────────────────
+  const batches: BlueprintModuleSpec[][] = [];
+  for (let i = 0; i < modules.length; i += 2) {
+    batches.push(modules.slice(i, i + 2));
+  }
+
+  const moduleListText = modules
+    .map(
+      (m) =>
+        `- ${m.path}: ${m.responsibility} | imports: [${m.importsFrom.join(', ')}] | exports: [${m.exportsSymbols.join(', ')}]`
+    )
+    .join('\n');
+
+  const generatedFilesMap = new Map<string, ForgeVirtualFile>();
+
+  // Run batches with controlled concurrency (max 3 concurrent AI calls) so large 10-file games finish in ~25-55s
+  const CONCURRENCY = 3;
+  for (let idx = 0; idx < batches.length; idx += CONCURRENCY) {
+    const chunk = batches.slice(idx, idx + CONCURRENCY);
+    const results = await Promise.all(
+      chunk.map(async (batch) => {
+        const targetPaths = batch.map((b) => b.path).join(', ');
+        const aiOut = await runUnifiedAi({
+          startGeminiModel: 'gemini-4-hydrogen',
+          thinking_level: 'medium',
+          system_instruction: `You are TIRO Game Studio Senior Engineer.
+Write the COMPLETE, production-grade code ONLY for the requested target file(s): ${targetPaths}.
+
+FULL PROJECT ARCHITECTURE (${blueprint.title}):
+Engine Style: ${blueprint.engineStyle}
+Entry File: ${blueprint.entryFile}
+User Request: ${params.prompt}
+
+ALL MODULES IN THIS PROJECT:
+${moduleListText}
+
+STRICT SHARED CROSS-FILE CONTRACTS (MUST FOLLOW 100% EXACTLY):
+${blueprint.sharedContracts}
+
+CODE QUALITY RULES:
+1. Write COMPLETE, runnable, rich implementations — ZERO placeholders, ZERO "// TODO", ZERO abbreviated methods.
+2. Every import path between files MUST match the exact relative path from that file's directory (e.g. from \`src/main.js\` importing \`src/maps/arenaMap.js\` -> \`import ... from './maps/arenaMap.js';\`, or from \`index.html\` -> \`<script type="module" src="./src/main.js"></script>\`).
+3. If web/Three.js: use \`import * as THREE from 'three';\` (resolved by the importmap in \`index.html\`), handle null/edge checks cleanly, include procedural CanvasTextures/WebAudio rather than any external CDN image/sound URLs, and ensure BOTH PC (PointerLock + Keyboard/Mouse) AND Mobile Touch fallback controls work smoothly.
+4. Use crisp Arabic + English tactical UI labels matching the user's language.`,
+          input: `Generate the complete code for these files NOW:\n${batch
+            .map(
+              (m) =>
+                `* PATH: ${m.path}\n  Responsibility: ${m.responsibility}\n  Must import from: ${m.importsFrom.join(', ') || 'none'}\n  Must export: ${m.exportsSymbols.join(', ') || 'n/a'}`
+            )
+            .join('\n\n')}`,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: FILE_BATCH_SCHEMA,
+          },
+          timeoutMs: 95_000,
+        });
+
+        const parsed = extractJsonObject(aiOut.output_text);
+        const batchFiles = Array.isArray(parsed.files) ? parsed.files : [];
+        const out: ForgeVirtualFile[] = [];
+        for (const item of batchFiles) {
+          if (!item || typeof item !== 'object') continue;
+          const obj = item as { path?: unknown; content?: unknown };
+          const cleanPath = sanitizeArchiveEntryPath(String(obj.path || ''), '');
+          const content = typeof obj.content === 'string' ? obj.content : String(obj.content ?? '');
+          if (cleanPath && content.trim()) {
+            out.push({ path: cleanPath, content });
+          }
+        }
+        return out;
+      })
+    );
+
+    for (const fileArr of results) {
+      for (const f of fileArr) {
+        generatedFilesMap.set(f.path, f);
+      }
+    }
+  }
+
+  let assembledFiles = Array.from(generatedFilesMap.values());
+  if (assembledFiles.length === 0) {
+    throw new Error('لم يتم توليد أي ملفات للعبة.');
+  }
+
+  // ── STAGE 3: Syntax Validation & Auto-Repair Pass (JS/ESM) ──────────────────
+  params.onProgress?.('packaging', 'فحص الملفات برمجياً وتغليف حزمة اللعبة الكاملة...');
+  let audit = validateAndNormalizeWebModules(assembledFiles);
+  assembledFiles = audit.files;
+
+  if (audit.brokenJsFiles.length > 0) {
+    const fixedResults = await Promise.all(
+      audit.brokenJsFiles.slice(0, 3).map(async ({ file, error }) => {
+        try {
+          const fixRes = await runUnifiedAi({
+            startGeminiModel: 'gemini-4-hydrogen',
+            thinking_level: 'low',
+            system_instruction:
+              'Fix the JavaScript syntax error in this single ES module file without removing features. Return JSON { "files": [{ "path": "...", "content": "..." }] }.',
+            input: `File: ${file.path}\nSyntax error: ${error}\n\nCode:\n${file.content}`,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: FILE_BATCH_SCHEMA,
+            },
+            timeoutMs: 45_000,
+          });
+          const parsed = extractJsonObject(fixRes.output_text);
+          const first = Array.isArray(parsed.files) ? (parsed.files[0] as { content?: string }) : null;
+          if (first && typeof first.content === 'string' && first.content.trim()) {
+            esbuild.transformSync(first.content, { loader: 'js', sourcefile: file.path });
+            return { path: file.path, content: first.content };
+          }
+        } catch {
+          // keep original if repair didn't beat esbuild
+        }
+        return null;
+      })
+    );
+    for (const fixed of fixedResults) {
+      if (fixed) {
+        assembledFiles = assembledFiles.map((f) => (f.path === fixed.path ? fixed : f));
+      }
+    }
+  }
+
+  // Append clean launcher scripts & README.md
+  const existingPathSet = new Set(assembledFiles.map((f) => f.path));
+  const supportFiles = buildStarterSupportFiles(blueprint, engineStyle, existingPathSet);
+  const finalFiles = [...assembledFiles, ...supportFiles];
+
+  const entryExists = finalFiles.some(
+    (f) => f.path.toLowerCase() === blueprint.entryFile.toLowerCase()
+  );
+  const resolvedEntry = entryExists
+    ? blueprint.entryFile
+    : finalFiles.find((f) => /\.(html|py|cs|gd|cpp)$/i.test(f.path))?.path || finalFiles[0].path;
+
+  const project = createForgedProjectRecord({
+    id: params.reservedProjectId,
+    guildId: params.guildId,
+    channelId: params.channelId,
+    ownerId: params.ownerId,
+    ownerUsername: params.ownerUsername,
+    title: blueprint.title,
+    slug: blueprint.slug,
+    kind: params.kind,
+    entryFile: resolvedEntry,
+    summary: blueprint.summary,
+    controls: blueprint.controls,
+    files: finalFiles,
+    changeNote: `بناء حزمة ملفات متكاملة في الخلفية (${finalFiles.length} ملفاً)`,
+  });
+
+  const artifact = buildDownloadableArtifact(project, { forceZip: true });
+  const playUrl = isWebPlayableProject(project) ? `${baseUrl}/play/${project.id}/` : undefined;
+  const downloadUrl = `${baseUrl}/download/${project.id}.zip`;
+
+  return { ok: true, project, artifact, playUrl, downloadUrl };
+}
+
+// ── Background Job Runner + Proactive Discord Delivery ──────────────────────
+
+async function deliverBackgroundGameResult(params: {
+  client: Client;
+  channelId: string;
+  ownerId: string;
+  jobId: string;
+  result: Awaited<ReturnType<typeof synthesizeLargeMultiFileGame>>;
+}): Promise<void> {
+  const { client, channelId, ownerId, result } = params;
+
+  const sendPayload = async (
+    payload: Parameters<Extract<Awaited<ReturnType<Client['channels']['fetch']>>, { send: unknown }>['send']>[0]
+  ) => {
+    if (channelId) {
+      const ch =
+        client.channels.cache.get(channelId) ??
+        (await client.channels.fetch(channelId).catch(() => null));
+      if (ch && ch.isTextBased() && 'send' in ch && typeof ch.send === 'function') {
+        await ch.send(payload);
+        return;
+      }
+    }
+    const user = await client.users.fetch(ownerId).catch(() => null);
+    if (user) {
+      const dm = await user.createDM().catch(() => null);
+      if (dm) await dm.send(payload);
+    }
+  };
+
+  if (!result.ok || !result.project || !result.artifact) {
+    await sendPayload({
+      content: `<@${ownerId}> ❌ تعذر إكمال بناء ملفات اللعبة في الخلفية: ${result.error || 'حدث خطأ غير متوقع.'}`,
+      allowedMentions: { users: [ownerId] },
+    }).catch(() => {});
+    return;
+  }
+
+  const project = result.project;
+  const artifact = result.artifact;
+  const fileTreePreview = project.files
+    .slice(0, 14)
+    .map((f) => `• \`${f.path}\``)
+    .join('\n');
+  const moreCount = Math.max(0, project.files.length - 14);
+
+  const isNativeExe = project.entryFile.toLowerCase().endsWith('.exe');
+  const lines = [
+    `<@${ownerId}> ✅ **جاهز! اكتمل بناء ملفات اللعبة في الخلفية (${project.files.length} ملفاً):**`,
+    `🎮 **${project.title}** (\`${project.id}\` | v${project.currentVersion})`,
+    isNativeExe
+      ? `🖥️ **نسخة Windows حقيقية مستقلة (\`${project.entryFile}\`)** — فك الضغط وشغّل ملف \`${project.entryFile}\` مباشرة بدون localhost أو متصفح!`
+      : '',
+    project.summary ? `📝 ${project.summary.slice(0, 350)}` : '',
+    project.controls ? `🕹️ **التحكم:** ${project.controls.slice(0, 260)}` : '',
+    '',
+    `📁 **هيكل ملفات المشروع والتكتشرز:**`,
+    fileTreePreview,
+    moreCount > 0 ? `• ...و \`${moreCount}\` ملفات أخرى داخل الحزمة.` : '',
+    '',
+    result.playUrl ? `▶️ **تشغيل مباشر في المتصفح:** ${result.playUrl}` : '',
+    result.downloadUrl ? `📦 **رابط تحميل ملفات اللعبة الكامل (ZIP):** ${result.downloadUrl}` : '',
+    `💡 إذا تبغى تعديل أو إضافة ميزة أو خريطة أو سلاح جديد بس قلّي: \`عدل اللعبة ...\``,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const safeAttachUnderDiscordCap = artifact.buffer.length <= 9.4 * 1024 * 1024;
+  await sendPayload({
+    content: lines.slice(0, 1950),
+    files: safeAttachUnderDiscordCap
+      ? [{ attachment: artifact.buffer, name: artifact.filename }]
+      : [],
+    allowedMentions: { users: [ownerId] },
+  }).catch((err) => {
+    console.error('[TIRO Background Studio] Failed to deliver finished game:', err);
+  });
+}
+
+export function launchBackgroundGameBuild(params: {
+  client: Client;
+  prompt: string;
+  kind: ForgeKind;
+  preferredExtension?: string;
+  guildId: string;
+  channelId: string;
+  ownerId: string;
+  ownerUsername: string;
+  appBaseUrl: string;
+}): {
+  jobId: string;
+  projectId: string;
+  engineStyle: ReturnType<typeof detectEngineStyleHint>;
+} {
+  const jobId = `job_${crypto.randomBytes(4).toString('hex')}`;
+  const projectId = generateForgeId(params.kind);
+  const engineStyle = detectEngineStyleHint(params.prompt, params.preferredExtension);
+  const now = new Date().toISOString();
+
+  db.prepare(
+    `INSERT INTO discord_forge_jobs
+      (id, project_id, guild_id, channel_id, owner_id, owner_username, title, prompt, kind, engine_style, status, phase_note, file_count, error, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, 'queued', 'تمت جدولة البناء في الخلفية...', 0, '', ?, ?)`
+  ).run(
+    jobId,
+    projectId,
+    params.guildId || 'dm',
+    params.channelId || '',
+    params.ownerId,
+    params.ownerUsername || '',
+    params.prompt.slice(0, 4000),
+    params.kind,
+    engineStyle,
+    now,
+    now
+  );
+
+  const updateJob = (
+    status: ForgeJobStatus,
+    phaseNote: string,
+    extra?: { title?: string; fileCount?: number; error?: string }
+  ) => {
+    const ts = new Date().toISOString();
+    const completedAt = status === 'completed' || status === 'failed' ? ts : null;
+    db.prepare(
+      `UPDATE discord_forge_jobs
+       SET status = ?,
+           phase_note = ?,
+           title = CASE WHEN ? != '' THEN ? ELSE title END,
+           file_count = CASE WHEN ? > 0 THEN ? ELSE file_count END,
+           error = CASE WHEN ? != '' THEN ? ELSE error END,
+           updated_at = ?,
+           completed_at = COALESCE(?, completed_at)
+       WHERE id = ?`
+    ).run(
+      status,
+      phaseNote.slice(0, 400),
+      extra?.title || '',
+      (extra?.title || '').slice(0, 140),
+      extra?.fileCount || 0,
+      extra?.fileCount || 0,
+      extra?.error || '',
+      (extra?.error || '').slice(0, 500),
+      ts,
+      completedAt,
+      jobId
+    );
+  };
+
+  void (async () => {
+    try {
+      const result = await synthesizeLargeMultiFileGame({
+        prompt: params.prompt,
+        kind: params.kind,
+        preferredExtension: params.preferredExtension,
+        reservedProjectId: projectId,
+        guildId: params.guildId,
+        channelId: params.channelId,
+        ownerId: params.ownerId,
+        ownerUsername: params.ownerUsername,
+        appBaseUrl: params.appBaseUrl,
+        onProgress: (status, note, extra) => updateJob(status, note, extra),
+      });
+
+      if (result.ok && result.project) {
+        updateJob('completed', `اكتمل البناء (${result.project.files.length} ملفاً)`, {
+          title: result.project.title,
+          fileCount: result.project.files.length,
+        });
+      } else {
+        updateJob('failed', 'فشل بناء ملفات اللعبة', {
+          error: result.error || 'Unknown build failure',
+        });
+      }
+
+      await deliverBackgroundGameResult({
+        client: params.client,
+        channelId: params.channelId,
+        ownerId: params.ownerId,
+        jobId,
+        result,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+      updateJob('failed', 'حدث خطأ أثناء البناء', { error: msg });
+      await deliverBackgroundGameResult({
+        client: params.client,
+        channelId: params.channelId,
+        ownerId: params.ownerId,
+        jobId,
+        result: { ok: false, error: msg },
+      });
+    }
+  })();
+
+  return { jobId, projectId, engineStyle };
+}

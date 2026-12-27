@@ -12,7 +12,7 @@ export interface ArchitectRoleSpec {
 
 export interface ArchitectChannelSpec {
   name: string;
-  type: 'text' | 'voice';
+  type: 'text' | 'voice' | 'stage' | 'forum' | 'announcement';
   topic: string;
   staffOnly?: boolean;
   readOnly?: boolean;

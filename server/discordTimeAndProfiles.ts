@@ -11,6 +11,8 @@ import { joinGuildVoiceChannel, playAudioInGuild } from './discordVoice.ts';
 import { processDueSubscriptionAndCardCutoffs } from './workspaceBridge.ts';
 import { pollDueMonitors } from './discordMonitors.ts';
 import { pollDueGiveaways } from './discordGiveaways.ts';
+import { pollDueGithubSyncs } from './discordForgeGithub.ts';
+import { purgeExpiredEphemeralVideos } from './discordVideoDownloader.ts';
 
 export type TaskRecurrenceType =
   | 'once'
@@ -691,6 +693,13 @@ export function startDiscordTaskScheduler(client: Client): void {
 
         await pollDueMonitors(client);
         await pollDueGiveaways(client);
+        const appUrlRaw = process.env['APP_URL'];
+        const forgeBaseUrl =
+          appUrlRaw && appUrlRaw !== 'MY_APP_URL'
+            ? appUrlRaw.replace(/\/+$/, '')
+            : 'https://ais-pre-3wdtkvfzvcbqvcmwubvmdk-118933595421.europe-west2.run.app';
+        await pollDueGithubSyncs(client, forgeBaseUrl);
+        purgeExpiredEphemeralVideos();
       } catch (err) {
         console.error('[STAR VICE Scheduler] Task tick error:', err);
       } finally {

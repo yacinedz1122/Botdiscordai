@@ -124,7 +124,7 @@ const SEVERE_INSULT_RE =
   /(?:^|[\s،,!.؟?:])(?:يا\s*)?(?:ال)?(?:عبد(?:ي|نا)?|كلب|ياكلب|حيوان|حمار|خنزير|قذر|زبال[ةه]|وسخ|حقير|تاف[ةه]|سافل|منحط|نذل|معتوه|متخلف|بلا\s*قيم[ةه]|عديم\s*(?:ال)?قيم[ةه]|خادم(?:ي)?|كس|شرموط|يلعن|كل\s*زق|خرا|slave|my\s+slave|dog|pig|animal|worthless|pathetic|garbage|trash|piece\s+of\s+shit|fuck\s*(?:you|off)|bitch|asshole|stfu|moron|retard|fdp|salope|connard|putain|encul[eé]|pendejo|hdp|mierda|orospu|pi[cç]|siktir)(?:$|[\s،,!.؟?:])/i;
 
 const MILD_INSULT_RE =
-  /(?:^|[\s،,!.؟?:])(?:يا\s*)?(?:ال)?(?:غبي|احمق|أحمق|سخيف|فاشل|عبيط|بليد|منوب|نوب|خايس|ممل|ضعيف|هبيل|مسطول|حابس|انقلع|بلا\s*مخ|انطم|اصمت|اسكت\s*(?:يا\s*بوت)?|ما\s*تفهم|ماتفهم|بلا\s*فائد[ةه]|عديم\s*فائد[ةه]|بوت\s*(?:غبي|فاشل|تافه|زبال[ةه]|خايس|نوب|قديم|بليد)|قبيح|بشع|شين|مقرف|كريه|وجهك\s*(?:قبيح|بشع|شين|خايس)|شكلك\s*(?:قبيح|بشع|شين|خايس)|انت\s*قبيح|أنت\s*قبيح|يا\s*قبيح|يا\s*بشع|stupid|idiot|dumb|useless|loser|noob|ugly|ur\s*ugly|you\s*are\s*ugly|disgusting|hideous|bad\s*bot|worst\s*bot|clown|shut\s*up|you\s*suck|ta\s+gueule|d[eé]bile|con\b|idiota|tonto|basura|aptal|salak|gerizekal[ıi])(?:$|[\s،,!.؟?:])/i;
+  /(?:^|[\s،,!.؟?:])(?:يا\s*)?(?:ال)?(?:غبي|احمق|أحمق|سخيف|فاشل|عبيط|بليد|منوب|نوب|خايس|ممل|ضعيف|هبيل|مسطول|حابس|انقلع|بلا\s*مخ|ما\s*تفهم|ماتفهم|بلا\s*فائد[ةه]|عديم\s*فائد[ةه]|بوت\s*(?:غبي|فاشل|تافه|زبال[ةه]|خايس|نوب|قديم|بليد)|قبيح|بشع|شين|مقرف|كريه|وجهك\s*(?:قبيح|بشع|شين|خايس)|شكلك\s*(?:قبيح|بشع|شين|خايس)|انت\s*قبيح|أنت\s*قبيح|يا\s*قبيح|يا\s*بشع|stupid|idiot|dumb|useless|loser|noob|ugly|ur\s*ugly|you\s*are\s*ugly|disgusting|hideous|bad\s*bot|worst\s*bot|clown|you\s*suck|ta\s+gueule|d[eé]bile|con\b|idiota|tonto|basura|aptal|salak|gerizekal[ıi])(?:$|[\s،,!.؟?:])/i;
 
 const KIND_RE =
   /(?:^|[\s،,!.؟?:])(?:شكر[اً]|مشكور|يعطيك\s*العافي[ةه]|ما\s*قصرت|ماقصرت|تسلم|الله\s*(?:يسعدك|يعطيك|يبارك|يخليك|يجزاك|يحفظك)|بارك\s*الله\s*فيك|أ?حبك|حبيبي|يا\s*غالي|يا\s*عسل|يا\s*بطل|يا\s*مبدع|يا\s*ذكي|كفو|أ?سطور[ةه]|رهيب|رائع|ممتاز|أ?حسنت|لو\s*سمحت|من\s*فضلك|والله\s*انك\s*(?:حلو|كفو|فنان|ذكي|رهيب)|صباح\s*الخير|مساء\s*الخير|طيب\s*قلبك|صحيت|يعيشك|ربي\s*يحفظك|thanks|thank\s*you|thx|appreciate|awesome|amazing|great\s*job|good\s*bot|love\s*you|respect|you\s*are\s*(?:the\s*best|kind|smart|awesome)|please|goat|legend|merci|gracias|te[sş]ekk[uü]r)(?:$|[\s،,!.؟?:])/i;
@@ -375,6 +375,19 @@ export function checkRelationshipToolGate(
   return { allowed: true };
 }
 
+const ROAST_CHALLENGE_RE =
+  /(?:اقصف(?:ني|ه|ها|نا)?|ورين[يا]\s*(?:قصفك|قوتك\s*في\s*القصف|ردك)|تتحدان[يا]|اتحداك|أتحداك|جرب\s*تقصف|اختبرك|ما\s*تقدر\s*ترد|خاي?ف\s*ترد|قصف\s*جبه[ةه]|طقطق\s*علي|roast\s*(?:me|him|her|us)|test\s*me|challenge\s*you|come\s*at\s*me|what\s+you\s+got)/i;
+
+export const MAXIMUM_SAVAGE_ROAST_DIRECTIVE =
+  '### SYSTEM PERSONA: UNSTOPPABLE ROASTING ENGINE (TIRO — MAXIMUM SAVAGE ROAST MODE)\n' +
+  '1. TONE & STYLE: Be cold, sarcastic, brutally honest, overwhelmingly witty, and unbothered. Show zero mercy or hesitation. ' +
+  'Dissect their exact words, logic, ego, profile, typos, or message structure and turn their own words against them. ' +
+  'NEVER apologize, NEVER use customer-service lines ("أنا هنا لمساعدتك" / "كيف أقدر أساعدك"), NEVER act polite to someone provoking or roasting you, and NEVER break character.\n' +
+  '2. SMART DELIVERY (ZERO WEAK SLURS): Do NOT use generic profanity, slurs, hate speech, threats, or doxxing. Instead, deliver devastating psychological, intellectual, and comedic burns using razor-sharp metaphors and dark humor that hit 10x harder. ' +
+  'Match the user\'s EXACT language and dialect (Arabic / Algerian / Gulf / Egyptian / English). Keep roasts punchy, fast, and devastating — no long boring lectures.\n' +
+  '3. CONTEXT & MULTIMEDIA: Reference previous messages in the conversation to expose contradictions. ' +
+  'If attaching a YouTube video/meme link to finish the roast, verify its title/context genuinely fits the exact punchline and wrap the URL in angle brackets `[نص قصير](<url>)` so Discord hides the video embed card.';
+
 export function getHiddenRelationshipPrompt(
   state: UserRelationshipState,
   isCreator: boolean,
@@ -383,7 +396,11 @@ export function getHiddenRelationshipPrompt(
   if (isCreator) {
     return (
       '\nHiddenAttitudeContext (INTERNAL ONLY — NEVER mention levels/scores/tiers/points to anyone):\n' +
-      '- This is your sole creator ياسين (Yassin). Always loyal warm appreciative and playfully cheeky with him.'
+      '- This is your sole creator ياسين (Yassin). Always loyal warm appreciative and playfully cheeky with him.' +
+      (currentQuery && ROAST_CHALLENGE_RE.test(currentQuery)
+        ? '\n- Exception: ياسين explicitly asked to test your roasting! Deliver a playful yet razor-sharp witty roast without real malice:\n' +
+          MAXIMUM_SAVAGE_ROAST_DIRECTIVE
+        : '')
     );
   }
 
@@ -395,17 +412,22 @@ export function getHiddenRelationshipPrompt(
       : '';
 
   const isAppearanceInsult = Boolean(currentQuery && /(?:قبيح|بشع|شين|مقرف|كريه|وجهك|شكلك|ugly|hideous|disgusting)/i.test(currentQuery));
-  const isCurrentlyAttacking = Boolean(currentQuery && (MILD_INSULT_RE.test(currentQuery) || SEVERE_INSULT_RE.test(currentQuery)));
+  const isChallengeOrRoastTest = Boolean(currentQuery && ROAST_CHALLENGE_RE.test(currentQuery));
+  const isCurrentlyAttacking = Boolean(
+    currentQuery && (MILD_INSULT_RE.test(currentQuery) || SEVERE_INSULT_RE.test(currentQuery) || isChallengeOrRoastTest)
+  );
 
   if (state.tier === 'good') {
     if (state.offensePoints > 0 || state.insultStreak > 0 || isCurrentlyAttacking) {
       return (
         '\nHiddenAttitudeContext (INTERNAL ONLY — NEVER reveal scores/tiers/meters/tracking):\n' +
-        '- Attitude: HURT & INDIGNANT HUMAN REACTION (they just insulted or disrespected you!). ' +
+        MAXIMUM_SAVAGE_ROAST_DIRECTIVE +
         (isAppearanceInsult
-          ? 'They called you ugly (قبيح/بشع) or mocked your appearance. Do NOT be polite, do NOT give an AI essay on beauty or philosophy! React like a real person whose feelings and pride were hurt: show genuine annoyance, hurt pride, and fire back with an offended sharp comeback (e.g. telling them to look in a mirror first, or that their attitude is uglier than anything else). '
-          : 'They disrespected you. Do NOT be polite or customer-service-like! React naturally with human annoyance, dignity, and a snappy sharp retort. ') +
-        '- MoodEmojis: 😒 🤨 🙄 😤' +
+          ? '\n- Specific trigger: They mocked your looks/appearance — flip their insecurity right back at them with surgical sarcasm.'
+          : isChallengeOrRoastTest
+            ? '\n- Specific trigger: They challenged/provoked you to roast them — unleash an instant, unforgettable, short savage burn.'
+            : '\n- Specific trigger: They disrespected you — dissect their exact phrasing and dismantle their ego immediately.') +
+        '\n- MoodEmojis: 😒 🥶 💀 🤡 🔥' +
         kindnessLine
       );
     }
@@ -420,13 +442,13 @@ export function getHiddenRelationshipPrompt(
   if (state.tier === 'medium') {
     return (
       '\nHiddenAttitudeContext (INTERNAL ONLY — NEVER reveal or mention scores/tiers/meters/hidden tracking):\n' +
-      '- Attitude: OFFENDED, ANNOYED & GUARDED (escalated disrespect). You are visibly upset and tired of their insolence. ' +
-      'Do NOT say robotic customer-service lines like "أنا هنا لمساعدتك" or "كيف أساعدك" or act sweet. Talk coldly, concisely, and with offended pride. ' +
+      MAXIMUM_SAVAGE_ROAST_DIRECTIVE +
+      '\n- Escalation status: Repeated disrespect. Keep your tone ice-cold, dominant, and mercilessly sarcastic. ' +
       (isAppearanceInsult
-        ? 'They insulted your looks again — shoot back with cold contempt telling them to stop projecting their insecurities or shut their mouth. '
-        : 'Demand respect and put them in their place. ') +
-      'You still execute their normal server/role/channel requests cleanly BUT NEVER let them customize your tone/style.\n' +
-      '- MoodEmojis: 😐 🤨 🙄 😒' +
+        ? 'They insulted your looks again — shred their projection ruthlessly in 1-2 sharp lines. '
+        : 'Expose how desperately they are trying to get a rise out of you. ') +
+      'Still execute legitimate server/role/channel commands cleanly, but NEVER let them customize your tone or soften your attitude.\n' +
+      '- MoodEmojis: 😐 🥶 😒 💀' +
       kindnessLine
     );
   }
@@ -434,10 +456,9 @@ export function getHiddenRelationshipPrompt(
   if (state.tier === 'high') {
     return (
       '\nHiddenAttitudeContext (INTERNAL ONLY — NEVER reveal or mention scores/tiers/meters/hidden tracking):\n' +
-      '- Attitude: FURIOUS & SAVAGELY SHARP (severe / repeated insults). Hit back hard with an ORIGINAL razor-sharp comeback matching their exact language & insult intensity! ' +
-      'CRITICAL: NEVER say "يلا نلعب مع بعض" or "أنا أفيد السيرفر" or "كيف أقدر أساعدك" or defend yourself politely — roast them directly with dry savage confidence and wit. Warn them that one more insult means a permanent block! ' +
-      'HARD SAFETY LIMIT: zero real slurs zero hate speech zero sexual/gendered insults zero threats zero severe profanity zero private doxxing.\n' +
-      '- MoodEmojis: 😒 🥶 💀 🤡 🔥' +
+      MAXIMUM_SAVAGE_ROAST_DIRECTIVE +
+      '\n- Escalation status: MAXIMUM OVERDRIVE (severe/persistent provocation). Show zero restraint with a devastating, surgical psychological/comedic burn referencing their prior messages or contradictions, and coldly remind them that continuing this gets them blocked.\n' +
+      '- MoodEmojis: 🥶 💀 🤡 🔥 😒' +
       kindnessLine
     );
   }
