@@ -159,25 +159,102 @@ function paintPixelTexture(
           setPx(x, y, pr * 0.72 + micro, pg * 0.7 + micro, pb * 0.64 + micro);
         }
       } else if (kind === 'soldier_ct') {
-        const helmet = y < height * 0.28;
-        const visor = y >= height * 0.14 && y <= height * 0.23 && x > width * 0.25 && x < width * 0.75;
-        const vest = y >= height * 0.32 && y <= height * 0.7;
-        if (visor) setPx(x, y, 36, 46, 60);
-        else if (helmet) setPx(x, y, 38 + micro, 62 + micro, 108 + micro);
-        else if (vest) setPx(x, y, 42 + n * 0.6, 74 + n * 0.6, 128 + n * 0.6);
-        else setPx(x, y, 48 + n * 0.5, 62 + n * 0.5, 86 + n * 0.5);
+        const head = y < height * 0.28;
+        const goggles = y >= height * 0.13 && y <= height * 0.22 && x > width * 0.22 && x < width * 0.78;
+        const balaclava = head && !goggles;
+        const vest = y >= height * 0.28 && y <= height * 0.65;
+        const pouches = vest && y >= height * 0.42 && y <= height * 0.58 && ((x >> 3) % 2 === 0);
+        const belt = y > height * 0.65 && y <= height * 0.72;
+        const kneepads = y >= height * 0.82 && y <= height * 0.88;
+        const boots = y > height * 0.88;
+
+        if (goggles) {
+          setPx(x, y, 18, 24, 34); // dark ballistic tint
+        } else if (balaclava) {
+          setPx(x, y, 32 + micro, 40 + micro, 52 + micro); // tactical swat hood
+        } else if (pouches) {
+          setPx(x, y, 24 + micro, 34 + micro, 48 + micro); // ammo pouches
+        } else if (vest) {
+          setPx(x, y, 46 + n * 0.6, 68 + n * 0.6, 96 + n * 0.6); // navy kevlar
+        } else if (belt || boots || kneepads) {
+          setPx(x, y, 22 + micro, 26 + micro, 32 + micro); // black leather/pads
+        } else {
+          setPx(x, y, 52 + n * 0.5, 64 + n * 0.5, 82 + n * 0.5); // fatigues
+        }
       } else if (kind === 'soldier_t') {
         const head = y < height * 0.28;
-        const bandana = y >= height * 0.16 && y <= height * 0.24;
-        const vest = y >= height * 0.32 && y <= height * 0.7;
-        if (bandana) setPx(x, y, 165 + micro, 48, 38);
-        else if (head) setPx(x, y, 192 + micro, 152 + micro, 118 + micro);
-        else if (vest) setPx(x, y, 118 + n * 0.7, 102 + n * 0.7, 68 + n * 0.7);
-        else setPx(x, y, 88 + n * 0.5, 82 + n * 0.5, 64 + n * 0.5);
+        const bandana = y >= height * 0.12 && y <= height * 0.22;
+        const beardOrFace = head && !bandana;
+        const harness = y >= height * 0.28 && y <= height * 0.65;
+        const ammoStrap = harness && Math.abs(x - y) < 8;
+        const belt = y > height * 0.65 && y <= height * 0.72;
+        const boots = y > height * 0.88;
+
+        if (bandana) {
+          setPx(x, y, 178 + micro, 45, 36); // red/brown rebel shemagh
+        } else if (beardOrFace) {
+          setPx(x, y, 196 + micro, 148 + micro, 112 + micro); // skin tone
+        } else if (ammoStrap) {
+          setPx(x, y, 190, 155, 42); // brass ammo rounds
+        } else if (harness) {
+          setPx(x, y, 126 + n * 0.7, 108 + n * 0.7, 74 + n * 0.7); // desert camo
+        } else if (belt || boots) {
+          setPx(x, y, 42 + micro, 36 + micro, 28 + micro); // combat boots
+        } else {
+          setPx(x, y, 96 + n * 0.5, 88 + n * 0.5, 68 + n * 0.5); // olive/khaki
+        }
+      } else if (kind === 'hands') {
+        // High-detail tactical combat gloves with knuckle armor and wrist strap
+        const isGloveBase = y < height * 0.78;
+        const knuckles = y >= height * 0.32 && y <= height * 0.44 && x > width * 0.18 && x < width * 0.82;
+        const knucklePlate = knuckles && ((x >> 3) % 2 === 0);
+        const palmGrip = y > height * 0.44 && y < height * 0.70;
+        const wristStrap = y >= height * 0.70 && y <= height * 0.78;
+        const fingersSkin = y >= height * 0.78; // finger cutouts / skin fingertips
+
+        if (knucklePlate) {
+          setPx(x, y, 28, 30, 36); // molded carbon armor plate
+        } else if (knuckles) {
+          setPx(x, y, 44 + micro, 46 + micro, 52 + micro);
+        } else if (palmGrip) {
+          const ribbed = (y % 6 < 2);
+          setPx(x, y, ribbed ? 35 : 55 + micro, ribbed ? 38 : 58 + micro, ribbed ? 44 : 66 + micro);
+        } else if (wristStrap) {
+          setPx(x, y, 168 + micro, 82, 34); // accent utility strap
+        } else if (isGloveBase) {
+          setPx(x, y, 48 + n * 0.4, 52 + n * 0.4, 60 + n * 0.4);
+        } else {
+          // Warm realistic skin tone
+          setPx(x, y, 208 + micro, 162 + micro, 128 + micro);
+        }
+      } else if (kind === 'sleeves') {
+        // Tactical combat sleeve cloth with realistic folds and camo pattern
+        const fold = Math.sin((y + hash2d(x >> 2, y, 77) * 4) * 0.35) * 16;
+        const camoPatch = ((x ^ y) >> 4) % 3 === 0;
+        if (camoPatch) {
+          setPx(x, y, 58 + fold + micro, 72 + fold + micro, 54 + fold + micro);
+        } else {
+          setPx(x, y, 42 + fold + micro, 52 + fold + micro, 64 + fold + micro);
+        }
       } else if (kind === 'weapon') {
-        const grip = y > height * 0.62;
-        if (grip) setPx(x, y, 112 + micro, 68 + micro, 38 + micro);
-        else setPx(x, y, 56 + n * 0.5, 60 + n * 0.5, 66 + n * 0.5);
+        // Multi-textured weapon components: brushed steel, wooden stock/grip, and ejection port
+        const isWoodStock = y > height * 0.65;
+        const isReceiver = y >= height * 0.22 && y <= height * 0.65;
+        const ejectionPort = isReceiver && y >= height * 0.32 && y <= height * 0.42 && x > width * 0.40 && x < width * 0.72;
+        const picatinnyRail = isReceiver && y < height * 0.28 && (x % 6 < 3);
+
+        if (ejectionPort) {
+          setPx(x, y, 25, 27, 32); // deep chamber cutout
+        } else if (picatinnyRail) {
+          setPx(x, y, 75 + micro, 82 + micro, 92 + micro); // metallic rail slots
+        } else if (isReceiver) {
+          setPx(x, y, 48 + n * 0.5, 52 + n * 0.5, 58 + n * 0.5); // gunmetal blued steel
+        } else if (isWoodStock) {
+          const woodGrain = Math.sin(x * 0.25 + hash2d(x, y >> 2, 33) * 3) * 14;
+          setPx(x, y, 128 + woodGrain, 78 + woodGrain * 0.8, 42 + woodGrain * 0.6); // walnut grain
+        } else {
+          setPx(x, y, 38 + micro, 42 + micro, 48 + micro); // barrel/iron sights
+        }
       } else if (kind === 'sky') {
         const t = y / height;
         const r = pr * (0.45 + 0.55 * t) + n * 0.25;
@@ -212,6 +289,8 @@ export async function generateTexturePackAssets(params: {
     { name: 'bombsite_b', kind: 'bombsite_b', primary: '#b6a584', accent: '#e5a526' },
     { name: 'soldier_ct', kind: 'soldier_ct' },
     { name: 'soldier_t', kind: 'soldier_t' },
+    { name: 'hands', kind: 'hands' },
+    { name: 'sleeves', kind: 'sleeves' },
     { name: 'weapon', kind: 'weapon' },
     { name: 'sky', kind: 'sky', primary: params.skyHex || '#82a9c9', accent: '#e6d3b3' },
   ];

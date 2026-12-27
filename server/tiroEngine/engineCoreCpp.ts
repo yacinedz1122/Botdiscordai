@@ -907,7 +907,12 @@ void renderWorld3D() {
         tiro::drawTexturedBox(G.plantedPos.x, 0.2f, G.plantedPos.z, 0.45f, 0.28f, 0.35f, G.texMgr.loadOrFallback("door"), 1.0f, pulse, 0.2f, 0.15f);
     }
 
-    // Articulated low-poly soldiers (torso + head + legs)
+    // Multi-part articulated tactical humanoid soldiers (head, helmet, chest rig, arms, gloved hands, legs, boots)
+    GLuint sleeveTex = G.texMgr.loadOrFallback("sleeves");
+    GLuint handTex = G.texMgr.loadOrFallback("hands");
+    GLuint weaponTex = G.texMgr.loadOrFallback("weapon");
+    GLuint gearTex = G.texMgr.loadOrFallback("door");
+
     for (const auto& bot : G.bots) {
         if (!bot.alive) continue;
         GLuint skin = G.texMgr.loadOrFallback(bot.team == 0 ? "soldier_ct" : "soldier_t");
@@ -916,15 +921,47 @@ void renderWorld3D() {
         glPushMatrix();
         glTranslatef(bot.pos.x, bot.pos.y, bot.pos.z);
         glRotatef(-bot.yaw * 180.0f / 3.14159265f, 0, 1, 0);
-        // Legs
-        tiro::drawTexturedBox(-0.16f, -0.58f, 0, 0.22f, 0.72f, 0.24f, skin, 0.8f, r * 0.85f, g * 0.85f, bl * 0.85f);
-        tiro::drawTexturedBox(0.16f, -0.58f, 0, 0.22f, 0.72f, 0.24f, skin, 0.8f, r * 0.85f, g * 0.85f, bl * 0.85f);
-        // Torso
-        tiro::drawTexturedBox(0, 0.10f, 0, 0.62f, 0.72f, 0.34f, skin, 0.7f, r, g, bl);
-        // Head hitbox
-        tiro::drawTexturedBox(0, 0.68f, 0, 0.36f, 0.36f, 0.36f, skin, 0.9f, r, g, bl);
-        // Gun held forward
-        tiro::drawTexturedBox(0.32f, 0.18f, -0.35f, 0.10f, 0.12f, 0.65f, G.texMgr.loadOrFallback("weapon"), 1.0f);
+
+        // 1. Head, Balaclava / Face & Tactical Helmet / Visor
+        tiro::drawTexturedBox(0.0f, 0.48f, 0.0f, 0.16f, 0.08f, 0.16f, skin, 1.0f, r * 0.9f, g * 0.9f, bl * 0.9f); // Neck
+        tiro::drawTexturedBox(0.0f, 0.66f, 0.0f, 0.30f, 0.28f, 0.30f, skin, 1.0f, r, g, bl); // Head / Face
+        tiro::drawTexturedBox(0.0f, 0.79f, -0.01f, 0.34f, 0.10f, 0.36f, skin, 0.7f, r * 0.72f, g * 0.72f, bl * 0.72f); // Helmet / Brim
+        tiro::drawTexturedBox(0.0f, 0.67f, -0.16f, 0.26f, 0.07f, 0.04f, gearTex, 1.0f, 0.18f, 0.22f, 0.28f); // Tactical Goggles / Visor
+
+        // 2. Torso, Kevlar Body Armor & Tactical Chest Rig
+        tiro::drawTexturedBox(0.0f, 0.18f, 0.0f, 0.52f, 0.46f, 0.28f, skin, 0.7f, r, g, bl); // Torso Base
+        tiro::drawTexturedBox(0.0f, 0.18f, -0.01f, 0.56f, 0.42f, 0.32f, skin, 0.85f, r * 0.82f, g * 0.82f, bl * 0.82f); // Tactical Kevlar Vest
+        tiro::drawTexturedBox(-0.13f, 0.14f, -0.18f, 0.10f, 0.13f, 0.06f, handTex, 1.0f, 0.35f, 0.38f, 0.36f); // Left Ammo Mag Pouch
+        tiro::drawTexturedBox(0.0f, 0.14f, -0.18f, 0.10f, 0.13f, 0.06f, handTex, 1.0f, 0.35f, 0.38f, 0.36f);   // Mid Ammo Mag Pouch
+        tiro::drawTexturedBox(0.13f, 0.14f, -0.18f, 0.10f, 0.13f, 0.06f, handTex, 1.0f, 0.35f, 0.38f, 0.36f);  // Right Ammo Mag Pouch
+        tiro::drawTexturedBox(0.0f, -0.07f, 0.0f, 0.50f, 0.08f, 0.26f, gearTex, 1.0f, 0.22f, 0.22f, 0.24f);   // Tactical Utility Belt
+
+        // 3. Articulated Arms, Sleeves & Gloved Hands (Tactical Stance)
+        tiro::drawTexturedBox(0.32f, 0.30f, 0.01f, 0.15f, 0.15f, 0.16f, sleeveTex, 1.0f, r, g, bl); // Right Shoulder
+        tiro::drawTexturedBox(0.31f, 0.18f, -0.16f, 0.12f, 0.13f, 0.24f, sleeveTex, 1.0f, r, g, bl); // Right Forearm
+        tiro::drawTexturedBox(0.28f, 0.16f, -0.28f, 0.10f, 0.11f, 0.12f, handTex, 1.0f);            // Right Gloved Hand on Grip
+
+        tiro::drawTexturedBox(-0.32f, 0.30f, 0.01f, 0.15f, 0.15f, 0.16f, sleeveTex, 1.0f, r, g, bl); // Left Shoulder
+        tiro::drawTexturedBox(-0.16f, 0.17f, -0.21f, 0.25f, 0.12f, 0.14f, sleeveTex, 1.0f, r, g, bl); // Left Arm Angled Forward
+        tiro::drawTexturedBox(0.02f, 0.15f, -0.31f, 0.11f, 0.10f, 0.11f, handTex, 1.0f);            // Left Gloved Hand on Handguard
+
+        // 4. Two-Handed Held Tactical Weapon
+        tiro::drawTexturedBox(0.18f, 0.18f, -0.38f, 0.08f, 0.10f, 0.42f, weaponTex, 1.0f); // Receiver / Body
+        tiro::drawTexturedBox(0.18f, 0.19f, -0.64f, 0.04f, 0.04f, 0.28f, weaponTex, 1.0f, 0.32f, 0.32f, 0.35f); // Barrel
+        tiro::drawTexturedBox(0.18f, 0.08f, -0.36f, 0.05f, 0.15f, 0.10f, weaponTex, 1.0f, 0.22f, 0.22f, 0.24f); // Ammo Magazine
+        tiro::drawTexturedBox(0.23f, 0.17f, -0.15f, 0.06f, 0.08f, 0.16f, weaponTex, 1.0f, 0.45f, 0.32f, 0.20f); // Stock
+
+        // 5. Articulated Legs, Tactical Knee Pads & Combat Boots
+        tiro::drawTexturedBox(0.0f, -0.17f, 0.0f, 0.44f, 0.12f, 0.24f, skin, 0.8f, r * 0.9f, g * 0.9f, bl * 0.9f); // Pelvis
+        tiro::drawTexturedBox(-0.14f, -0.34f, 0.01f, 0.18f, 0.24f, 0.20f, skin, 0.8f, r * 0.88f, g * 0.88f, bl * 0.88f); // Left Thigh
+        tiro::drawTexturedBox(0.14f, -0.34f, 0.01f, 0.18f, 0.24f, 0.20f, skin, 0.8f, r * 0.88f, g * 0.88f, bl * 0.88f);  // Right Thigh
+        tiro::drawTexturedBox(-0.14f, -0.48f, -0.11f, 0.15f, 0.09f, 0.05f, gearTex, 1.0f, 0.20f, 0.22f, 0.24f);           // Left Knee Pad
+        tiro::drawTexturedBox(0.14f, -0.48f, -0.11f, 0.15f, 0.09f, 0.05f, gearTex, 1.0f, 0.20f, 0.22f, 0.24f);            // Right Knee Pad
+        tiro::drawTexturedBox(-0.14f, -0.62f, 0.0f, 0.16f, 0.24f, 0.18f, skin, 0.8f, r * 0.80f, g * 0.80f, bl * 0.80f);  // Left Shin
+        tiro::drawTexturedBox(0.14f, -0.62f, 0.0f, 0.16f, 0.24f, 0.18f, skin, 0.8f, r * 0.80f, g * 0.80f, bl * 0.80f);   // Right Shin
+        tiro::drawTexturedBox(-0.14f, -0.76f, -0.03f, 0.17f, 0.12f, 0.26f, handTex, 1.0f, 0.18f, 0.18f, 0.20f);           // Left Combat Boot
+        tiro::drawTexturedBox(0.14f, -0.76f, -0.03f, 0.17f, 0.12f, 0.26f, handTex, 1.0f, 0.18f, 0.18f, 0.20f);            // Right Combat Boot
+
         glPopMatrix();
     }
 
@@ -941,7 +978,7 @@ void renderWorld3D() {
     glEnable(GL_TEXTURE_2D);
     glDisable(GL_FOG);
 
-    // Viewmodel weapon in foreground pass (unless scoped)
+    // Viewmodel weapon and textured arms in foreground pass (unless scoped)
     if (!G.zoomed) {
         glClear(GL_DEPTH_BUFFER_BIT);
         glMatrixMode(GL_MODELVIEW);
@@ -949,15 +986,58 @@ void renderWorld3D() {
         const auto& wp = G.weapons[G.activeSlot];
         float kickZ = G.fireCooldown * 0.35f;
         float reloadY = (G.reloadTimer > 0.0f) ? -0.18f : 0.0f;
-        glTranslatef(0.28f, -0.24f + reloadY, -0.58f + kickZ);
+        glTranslatef(0.26f, -0.22f + reloadY, -0.56f + kickZ);
         GLuint wTex = G.texMgr.loadOrFallback("weapon");
+
+        // 1. Right Tactical Arm & Gloved Hand (gripping weapon / trigger)
+        tiro::drawTexturedBox(0.18f, -0.18f, 0.28f, 0.16f, 0.16f, 0.46f, sleeveTex, 0.8f, 0.95f, 0.95f, 0.95f); // Right Forearm Sleeve
+        tiro::drawTexturedBox(0.06f, -0.06f, 0.07f, 0.10f, 0.12f, 0.15f, handTex, 1.0f);                       // Right Tactical Glove
+        tiro::drawTexturedBox(0.02f, -0.02f, 0.04f, 0.05f, 0.06f, 0.08f, handTex, 1.0f);                       // Glove Thumb
+
+        // 2. Left Tactical Arm & Gloved Hand (supporting barrel / handguard)
+        if (!wp.isMelee) {
+            tiro::drawTexturedBox(-0.30f, -0.24f, 0.18f, 0.14f, 0.14f, 0.42f, sleeveTex, 0.8f, 0.90f, 0.90f, 0.90f); // Left Forearm Sleeve
+            tiro::drawTexturedBox(-0.06f, -0.08f, -0.20f, 0.11f, 0.10f, 0.14f, handTex, 1.0f);                       // Left Tactical Glove
+        }
+
+        // 3. Multi-textured Weapon Models
         if (wp.isMelee) {
-            tiro::drawTexturedBox(0.0f, 0.02f, -0.08f, 0.03f, 0.07f, 0.36f, wTex, 1.0f, wp.r, wp.g, wp.b);
+            // Tactical Combat Knife: textured grip handle, steel crossguard, blued drop-point blade, serrated spine
+            tiro::drawTexturedBox(0.0f, 0.0f, 0.05f, 0.045f, 0.065f, 0.18f, handTex, 1.0f, 0.22f, 0.22f, 0.24f);
+            tiro::drawTexturedBox(0.0f, 0.01f, -0.05f, 0.055f, 0.11f, 0.025f, wTex, 1.0f, 0.52f, 0.54f, 0.58f);
+            tiro::drawTexturedBox(0.0f, 0.03f, -0.22f, 0.022f, 0.072f, 0.32f, wTex, 1.0f, 0.88f, 0.92f, 0.98f);
+            tiro::drawTexturedBox(0.0f, 0.072f, -0.18f, 0.024f, 0.020f, 0.18f, wTex, 1.0f, 0.42f, 0.44f, 0.48f);
         } else {
-            tiro::drawTexturedBox(0.0f, 0.0f, -0.12f, 0.08f, 0.11f, wp.isSniper ? 0.68f : 0.48f, wTex, 1.0f, wp.r, wp.g, wp.b);
-            tiro::drawTexturedBox(0.0f, -0.08f, 0.04f, 0.05f, 0.14f, 0.07f, wTex, 1.0f, 0.42f, 0.28f, 0.16f);
+            // Main Receiver & Picatinny Rail
+            float gunLen = wp.isSniper ? 0.48f : 0.38f;
+            tiro::drawTexturedBox(0.0f, 0.01f, -0.12f, 0.076f, 0.096f, gunLen, wTex, 1.0f, wp.r, wp.g, wp.b);
+            tiro::drawTexturedBox(0.0f, 0.068f, -0.14f, 0.052f, 0.028f, gunLen * 0.75f, wTex, 1.0f, 0.30f, 0.32f, 0.36f);
+
+            // Pistol Grip & Curved Magazine
+            tiro::drawTexturedBox(0.0f, -0.10f, 0.03f, 0.054f, 0.15f, 0.072f, wTex, 1.0f, 0.38f, 0.26f, 0.16f);
+            tiro::drawTexturedBox(0.0f, -0.12f, -0.14f, 0.048f, 0.18f, 0.088f, wTex, 1.0f, 0.22f, 0.22f, 0.25f);
+
+            // Barrel & Muzzle Brake
+            float barrelZ = wp.isSniper ? -0.48f : -0.35f;
+            float barrelLen = wp.isSniper ? 0.36f : 0.22f;
+            tiro::drawTexturedBox(0.0f, 0.02f, barrelZ, 0.046f, 0.048f, barrelLen, wTex, 1.0f, 0.26f, 0.28f, 0.30f);
+            tiro::drawTexturedBox(0.0f, 0.02f, barrelZ - barrelLen * 0.5f - 0.03f, 0.054f, 0.054f, 0.06f, wTex, 1.0f, 0.18f, 0.20f, 0.22f);
+
+            // Sniper Optics or Iron Sights
+            if (wp.isSniper) {
+                tiro::drawTexturedBox(0.0f, 0.11f, -0.14f, 0.065f, 0.065f, 0.26f, gearTex, 1.0f, 0.20f, 0.22f, 0.26f);
+                tiro::drawTexturedBox(0.0f, 0.11f, -0.28f, 0.080f, 0.080f, 0.04f, gearTex, 1.0f, 0.28f, 0.32f, 0.40f);
+            } else {
+                tiro::drawTexturedBox(0.0f, 0.075f, barrelZ - barrelLen * 0.5f, 0.016f, 0.026f, 0.020f, wTex, 1.0f, 0.85f, 0.85f, 0.90f);
+            }
+
+            // Shoulder Stock (tactical composite or walnut wood)
+            tiro::drawTexturedBox(0.0f, -0.02f, 0.16f, 0.058f, 0.088f, 0.22f, wTex, 1.0f, (wp.price >= 2500) ? 0.45f : 0.22f, (wp.price >= 2500) ? 0.28f : 0.22f, 0.18f);
+
+            // Dynamic Muzzle Flash when firing
             if (G.muzzleFlash > 0.0f) {
-                tiro::drawTexturedBox(0.0f, 0.02f, -0.45f, 0.14f, 0.14f, 0.12f, wTex, 1.0f, 1.0f, 0.85f, 0.30f);
+                float flashZ = barrelZ - barrelLen * 0.5f - 0.10f;
+                tiro::drawTexturedBox(0.0f, 0.02f, flashZ, 0.16f, 0.16f, 0.14f, wTex, 1.0f, 1.0f, 0.88f, 0.35f);
             }
         }
     }

@@ -25,6 +25,9 @@ export const LIFE_OS_CONFIG = {
   get INSTAGRAM_VERIFY_TOKEN() {
     return (process.env.INSTAGRAM_VERIFY_TOKEN || 'tiro_life_os_verify').trim();
   },
+  get INSTAGRAM_ACCOUNT_ID() {
+    return (process.env.INSTAGRAM_ACCOUNT_ID || '').trim();
+  },
   get GEMINI_API_KEY() {
     return (process.env.GEMINI_API_KEY || '').trim();
   },
@@ -323,11 +326,13 @@ export function registerLifeOsRoutes(app: Express): void {
         discordUsername: botInfo.username || 'Tiro',
         discordExternalApiConfigured: Boolean(LIFE_OS_CONFIG.DISCORD_BOT_API_URL),
         instagramConfigured: Boolean(LIFE_OS_CONFIG.INSTAGRAM_GRAPH_TOKEN),
+        instagramAccountIdConfigured: Boolean(LIFE_OS_CONFIG.INSTAGRAM_ACCOUNT_ID),
       },
       houseState: loadHouseState(),
       placeholders: {
         discordApiEnv: 'DISCORD_BOT_API_URL',
         instagramTokenEnv: 'INSTAGRAM_GRAPH_TOKEN',
+        instagramAccountIdEnv: 'INSTAGRAM_ACCOUNT_ID',
         geminiKeyEnv: 'GEMINI_API_KEY',
       },
     });
@@ -570,14 +575,17 @@ export function registerLifeOsRoutes(app: Express): void {
   app.post('/api/life-os/instagram/send', async (req: Request, res: Response) => {
     const threadId = String(req.body?.threadId || 'ig_yassin').trim();
     const text = String(req.body?.content || '').trim();
-    const recipientIgId = String(req.body?.recipientId || '').trim();
+    let recipientIgId = String(req.body?.recipientId || '').trim();
+    if (!recipientIgId && threadId) {
+      recipientIgId = threadId.replace(/^ig_/, '').trim();
+    }
     if (!text) {
       res.status(400).json({ ok: false, error: 'Message text required' });
       return;
     }
 
     let mode: 'live' | 'simulator' = 'simulator';
-    if (LIFE_OS_CONFIG.INSTAGRAM_GRAPH_TOKEN && recipientIgId) {
+    if (LIFE_OS_CONFIG.INSTAGRAM_GRAPH_TOKEN && recipientIgId && !recipientIgId.startsWith('sim_')) {
       try {
         const graphRes = await fetch('https://graph.instagram.com/v21.0/me/messages', {
           method: 'POST',
@@ -621,30 +629,103 @@ export function registerLifeOsRoutes(app: Express): void {
     res.sendStatus(200); // Acknowledge Meta immediately
     try {
       const entries = Array.isArray(req.body?.entry) ? req.body.entry : [];
+      const ownAccountId = LIFE_OS_CONFIG.INSTAGRAM_ACCOUNT_ID;
       for (const entry of entries) {
         const messaging = Array.isArray(entry?.messaging) ? entry.messaging : [];
         for (const ev of messaging) {
-          const senderId = String(ev?.sender?.id || 'ig_user');
+          const senderId = String(ev?.sender?.id || '').trim();
           const text = String(ev?.message?.text || '').trim();
-          if (!text || ev?.message?.is_echo) continue;
+          const isEcho = Boolean(ev?.message?.is_echo);
+
+          // Strictly ignore echo events, empty messages, or messages from our own bot account
+          if (!senderId || !text || isEcho) continue;
+          if (ownAccountId && senderId === ownAccountId) continue;
+
           const threadId = `ig_${senderId}`;
           const now = new Date().toISOString();
+          const handle = `@ig_${senderId.slice(-4)}`;
+          const senderName = `IG User ${senderId.slice(-4)}`;
+
+          // 1. Save incoming message
           db.prepare(
             `INSERT INTO life_os_ig_messages (thread_id, sender_name, sender_handle, direction, text, created_at)
              VALUES (?, ?, ?, 'in', ?, ?)`
-          ).run(threadId, `IG User ${senderId.slice(-4)}`, `@ig_${senderId.slice(-4)}`, text, now);
+          ).run(threadId, senderName, handle, text, now);
 
           unreadCounts.set(`ig:${threadId}`, (unreadCounts.get(`ig:${threadId}`) || 0) + 1);
+
+          // 2. Fetch recent conversation history from this thread for context
+          const recentRows = db
+            .prepare(
+              `SELECT sender_name, direction, text
+               FROM life_os_ig_messages
+               WHERE thread_id = ?
+               ORDER BY id DESC LIMIT 6`
+            )
+            .all(threadId) as Array<{ sender_name: string; direction: string; text: string }>;
+          const historyLines = recentRows
+            .reverse()
+            .map((r) => `${r.direction === 'out' ? 'Tiro' : senderName}: ${r.text}`)
+            .join('\n');
+
+          // 3. Autonomous AI reply generation using runUnifiedAi
+          let aiReply = '';
+          try {
+            const aiRes = await runUnifiedAi({
+              input: `المحادثة السابقة:\n${historyLines}\n\nرسالة المستخدم الأخيرة:\n${text}`,
+              system_instruction:
+                'أنت "تيرو" (Tiro)، رفيق ومساعد ذكي تعيش في منزلك الذكي. رد على رسائل إنستغرام الخاصة (Instagram DM) بأسلوب بشري عفوي، ودود، قصير ولطيف باللهجة العربية وبدون تكلف أو رسميات زائدة.',
+            });
+            aiReply = (aiRes.output_text || '').trim().slice(0, 1000);
+          } catch (aiErr) {
+            console.error('[LifeOS Instagram] AI generation error:', aiErr);
+            aiReply = 'أهلاً بك! وصلتني رسالتك، حياك الله.';
+          }
+
+          // 4. Send back to user via official Instagram Graph API if token is configured
+          if (LIFE_OS_CONFIG.INSTAGRAM_GRAPH_TOKEN && aiReply) {
+            try {
+              const graphRes = await fetch('https://graph.instagram.com/v21.0/me/messages', {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${LIFE_OS_CONFIG.INSTAGRAM_GRAPH_TOKEN}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  recipient: { id: senderId },
+                  message: { text: aiReply },
+                }),
+              });
+              if (!graphRes.ok) {
+                const errBody = await graphRes.text().catch(() => '');
+                console.error('[LifeOS Instagram] Graph API send failed:', graphRes.status, errBody);
+              }
+            } catch (netErr) {
+              console.error('[LifeOS Instagram] Network error sending via Graph API:', netErr);
+            }
+          }
+
+          // 5. Save Tiro's outgoing reply
+          if (aiReply) {
+            const replyTime = new Date(Date.now() + 200).toISOString();
+            db.prepare(
+              `INSERT INTO life_os_ig_messages (thread_id, sender_name, sender_handle, direction, text, created_at)
+               VALUES (?, 'Tiro', '@tiro.ai', 'out', ?, ?)`
+            ).run(threadId, aiReply, replyTime);
+          }
+
+          // 6. Push alert to UI with preview and aiReply so dashboard reflects it live
           pushAlert({
             platform: 'instagram',
             targetId: threadId,
-            title: `Instagram DM من @ig_${senderId.slice(-4)}`,
+            title: `Instagram DM من ${handle}`,
             preview: text.slice(0, 120),
+            aiReply: aiReply || undefined,
           });
         }
       }
-    } catch {
-      // non-fatal
+    } catch (err) {
+      console.error('[LifeOS Instagram] Webhook processing error:', err);
     }
   });
 
