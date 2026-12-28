@@ -274,7 +274,7 @@ export function updateUserPersona(
       facts.push(f);
     }
   }
-  const trimmedFacts = facts.slice(-80); // retain up to 80 permanent facts
+  const trimmedFacts = facts.slice(-40); // retain up to 40 permanent facts
 
   const phrases = [...current.samplePhrases];
   if (typeof patch.addPhrase === 'string' && patch.addPhrase.trim()) {
@@ -304,15 +304,14 @@ export function updateUserPersona(
 }
 
 /**
- * Automatically capture dialect/style hints, explicit self-introductions & likes/dislikes after each turn
+ * Automatically capture dialect/style hints & explicit self-introductions after each turn
  * with zero extra LLM latency.
  */
 export function observeUserMessageForPersona(
   userId: string,
   messageText: string,
   username?: string | null,
-  globalName?: string | null,
-  options?: { skipInteractionIncrement?: boolean }
+  globalName?: string | null
 ): void {
   const t = messageText.trim();
   if (!t) return;
@@ -339,37 +338,14 @@ export function observeUserMessageForPersona(
   }
 
   const autoFacts: string[] = [];
-  const fromMatch = t.match(/(?:أنا\s*من|انا\s*من|أعيش\s*في|ساكن\s*في|i['’]?m\s+from)\s+([\u0600-\u06FFa-zA-Z\s]{2,40})/i);
+  const fromMatch = t.match(/(?:أنا\s*من|انا\s*من|أعيش\s*في|ساكن\s*في|i['’]?m\s+from)\s+([\u0600-\u06FFa-zA-Z\s]{2,30})/i);
   if (fromMatch?.[1]) autoFacts.push(`من ${fromMatch[1].trim().replace(/[.,!؟]+$/, '')}`);
 
-  const cleanPreferencePhrase = (rawVal: string): string =>
-    rawVal
-      .replace(/(?:احفظ(?:ها|هم)?|تذكر(?:ها|هم)?|سجل(?:ها|هم)?|لا\s*تنسى|وانت\s*(?:وش|شو)\s*تحب|وش\s*رايك).*$/i, '')
-      .replace(/[.,!؟]+$/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-  const isCommandVerbStart = /^(?:أن\s+|ان\s+)?(?:تقول|تسوي|تروح|تجيب|تكتب|ترد|تعطي|تغير|تفتح|تغلق|تشغل|تطفي|تبني)/i;
-
-  const likesMatches = t.matchAll(
-    /(?:^|[\s،,.!؟])(?:أنا\s*|انا\s*)?(?:أحب|احب|بحب|أعشق|اعشق|أفضل|افضل|مفضل[ةي]?\s*(?:عندي|لي)?|أكثر\s*شي\s*أحبه|اكثر\s*شي\s*احبه|هوايت[يي]\s*(?:هي)?|أستمتع\s*ب|استمتع\s*ب|الأكل[ةه]\s*المفضل[ةه]\s*(?:عندي|لي)?|لعبت[يي]\s*المفضل[ةه]|أنمي[يي]?\s*المفضل|فريقي\s*المفضل|لوني\s*المفضل|i\s+love|i\s+really\s+like|i\s+like|my\s+favorite(?:\s+\w+)?\s+is)\s+([^\n.!؟]{2,220})/gi
-  );
-  for (const m of likesMatches) {
-    if (!m[1]) continue;
-    const val = cleanPreferencePhrase(m[1]);
-    if (val.length >= 2 && val.length <= 220 && !isCommandVerbStart.test(val) && !/^(?:أقول|اقول|اسأل|أسأل)\b/.test(val)) {
+  const likesMatch = t.match(/(?:أحب|احب|أعشق|أفضل|مفضل[ةي]?|i\s+love|i\s+like)\s+([\u0600-\u06FFa-zA-Z0-9\s]{2,35})/i);
+  if (likesMatch?.[1]) {
+    const val = likesMatch[1].trim().replace(/[.,!؟]+$/, '');
+    if (val.length >= 2 && val.length <= 35 && !/(تقول|تسوي|تروح|تجيب|تكتب)/.test(val)) {
       autoFacts.push(`يحب ${val}`);
-    }
-  }
-
-  const dislikesMatches = t.matchAll(
-    /(?:^|[\s،,.!؟])(?:أنا\s*|انا\s*)?(?:ما\s*أحب|ما\s*احب|مااحب|ما\s*أطيق|ما\s*اطيق|أكره|اكره|ما\s*أفضل|ما\s*افضل|i\s+hate|i\s+dislike|i\s+don'?t\s+like)\s+([^\n.!؟]{2,180})/gi
-  );
-  for (const m of dislikesMatches) {
-    if (!m[1]) continue;
-    const val = cleanPreferencePhrase(m[1]);
-    if (val.length >= 2 && val.length <= 180 && !isCommandVerbStart.test(val)) {
-      autoFacts.push(`ما يحب ${val}`);
     }
   }
 
@@ -380,16 +356,15 @@ export function observeUserMessageForPersona(
     }
   }
 
-  const incrementSql = options?.skipInteractionIncrement ? '' : 'interactions_count = interactions_count + 1, ';
   db.prepare(
     `UPDATE discord_user_profiles
      SET preferred_name = ?, style_notes = ?, long_term_facts_json = ?,
-         ${incrementSql}last_seen_at = ?, updated_at = ?
+         interactions_count = interactions_count + 1, last_seen_at = ?, updated_at = ?
      WHERE user_id = ?`
   ).run(
     newName || current.preferredName,
     styleHint,
-    JSON.stringify(mergedFacts.slice(-80)),
+    JSON.stringify(mergedFacts.slice(-40)),
     now,
     now,
     userId

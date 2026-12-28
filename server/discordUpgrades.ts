@@ -152,18 +152,15 @@ export function isBotSleeping(): boolean {
 
 export function setBotSleepMode(sleeping: boolean, client?: Client | null): void {
   setSetting('tiro_sleep_mode', sleeping ? 'true' : 'false');
-  if (!sleeping) {
-    // Returning to active mode explicitly restores Online status ("يشتغل ويحط وضع الأونلاين")
-    setSetting('global_bot_status', 'online');
-  }
   if (client?.user) {
     try {
       if (sleeping) {
         client.user.setPresence({ status: 'invisible', activities: [] });
       } else {
+        const savedStatus = (getSetting('global_bot_status') || 'online') as 'online' | 'idle' | 'dnd' | 'invisible';
         const activityText = (getSetting('global_bot_activity_text') || '').trim();
         client.user.setPresence({
-          status: 'online',
+          status: savedStatus === 'invisible' ? 'online' : savedStatus,
           activities: activityText ? [{ name: activityText, state: activityText, type: 4 }] : [],
         });
       }
@@ -174,32 +171,11 @@ export function setBotSleepMode(sleeping: boolean, client?: Client | null): void
 }
 
 export function matchSleepCommand(text: string): 'sleep' | 'wake' | null {
-  const clean = (text || '')
-    .replace(/<@!?\d+>/g, ' ')
-    .replace(/[\u064B-\u065F\u0670]/g, '')
-    .replace(/[.,!?؟،…~`'"()[\]{}<>]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!clean) return null;
-
-  const core = clean
-    .replace(/^(?:يا\s*)?(?:تيرو|تييرو|tiro)\s+/i, '')
-    .replace(/\s+(?:يا\s*)?(?:تيرو|تييرو|tiro)$/i, '')
-    .trim();
-  if (!core) return null;
-
-  if (
-    /^(?:انطفي|انطفئ|انطفا|اطفا|اطفئ|إطفاء|اطفى|طفّي|طفي|نام|سوي\s*ايقاف|ايقاف\s*تيرو|اسكت\s*(?:و?\s*انطفي|نهائيا|ولا\s*تتكلم\s*حتى\s*معي|حتى\s*أ?قو?ل(?:لك|ك)?\s*اشتغل|لين\s*أ?قو?ل(?:لك|ك)?\s*اشتغل)|لا\s*تتكلم\s*حتى\s*معي|صير\s*اوفلاين)(?:\s*(?:حالك|نفسك|يا\s*تيرو|تيرو|حتى\s*معي|لين\s*اقلك\s*اشتغل|الى\s*ان\s*اقلك\s*اشتغل|إلى\s*أن\s*أقولك\s*اشتغل))*$/i.test(
-      core
-    )
-  ) {
+  const clean = (text || '').trim();
+  if (/^(?:يا\s*)?(?:تيرو\s+)?(?:اطفا|اطفئ|إطفاء|اطفى|طفّي|طفي)\s*(?:حالك|نفسك)?(?:\s*يا\s*تيرو|\s*تيرو)?$/i.test(clean)) {
     return 'sleep';
   }
-  if (
-    /^(?:اشتغل|استيقظ|اصحى|اصحي|صحى|قوم|افتح|ارجع\s*اشتغل|ارجع\s*اونلاين|رجع\s*اونلاين|حط\s*(?:وضع\s*)?(?:ال)?اونلاين|شغّل\s*نفسك|شغل\s*نفسك|wake\s*up|turn\s*on)(?:\s+(?:يا\s*تيرو|تيرو|وضع\s*الأونلاين|وضع\s*اونلاين|اونلاين))*$/i.test(
-      core
-    )
-  ) {
+  if (/^(?:يا\s*)?(?:تيرو\s+)?(?:اشتغل|استيقظ|اصحى|اصحي|ارجع\s*اشتغل|شغّل\s*نفسك|شغل\s*نفسك)(?:\s*يا\s*تيرو|\s*تيرو)?$/i.test(clean)) {
     return 'wake';
   }
   return null;
@@ -236,7 +212,7 @@ const SILENCE_HAS_NEGATION_OF_SPEAK_RE =
   /(?:^|\s)(?:لا|ما|لات|مات|بدون|ممنوع|مو|مش|بطل|وقف)\s*ت*تكلم(?:\s|$)|(?:^|\s)(?:لا|ما|لات|مات)\s*(?:تنطق|ترد|تحكي|تسولف)(?:\s|$)/i;
 
 const SILENCE_UNTIL_SPEAK_RE =
-  /(?:لين|الين|لحد|حتى|الى\s*ان|إلى\s*أن|الا\s*لما|إلا\s*لما|لما)\s*(?:أ|ا)?قو?ل(?:لك|ك)?\s*(?:تكلم|اتكلم|انطق|اشتغل|speak)/i;
+  /(?:لين|الين|لحد|حتى|الى\s*ان|إلى\s*أن|الا\s*لما|إلا\s*لما|لما)\s*(?:أ|ا)?قو?ل(?:لك|ك)?\s*(?:تكلم|اتكلم|انطق|speak)/i;
 
 const SILENCE_EXPLICIT_AUDIO_TARGET_RE =
   /(?:^|\s)(?:ال)?(?:صوت|تشغيل|مقطع|قران|قرآن|سورة|سوره|تلاوة|اغنية|أغنية|اغاني|أغاني|انشودة|أنشودة|موسيقى|راديو|بث|مهمة|مهمه)(?:\s|$)/i;
@@ -290,7 +266,7 @@ export function matchUnsilenceCommand(raw: string): boolean {
 
   if (!core) return false;
 
-  return /^(?:اشتغل|ارجع\s*اشتغل|تكلم|تتكلم|اتكلم|انطق|ارجع\s*(?:تكلم|تتكلم|اتكلم|انطق|رد)|فك\s*(?:ال)?(?:كتم|ميوت|سكوت|صمت|مايك|قفل)|شيل\s*(?:ال)?(?:كتم|ميوت|صمت)|افتح\s*(?:ال)?(?:مايك|صوت)|(?:تكلم|تتكلم)\s*عادي|speak(?:\s*now|\s*again)?|talk(?:\s*again|\s*now)?|you\s*can\s*(?:speak|talk)|unmute(?:\s*yourself)?|unsilence(?:\s*yourself)?)(?:\s+(?:يا\s*(?:تيرو|تييرو|بوت)|تيرو|tiro|خلاص|الحين|الان|الآن|عادي|لو\s*سمحت|ممكن))*$/i.test(
+  return /^(?:تكلم|تتكلم|اتكلم|انطق|ارجع\s*(?:تكلم|تتكلم|اتكلم|انطق|رد)|فك\s*(?:ال)?(?:كتم|ميوت|سكوت|صمت|مايك|قفل)|شيل\s*(?:ال)?(?:كتم|ميوت|صمت)|افتح\s*(?:ال)?(?:مايك|صوت)|(?:تكلم|تتكلم)\s*عادي|speak(?:\s*now|\s*again)?|talk(?:\s*again|\s*now)?|you\s*can\s*(?:speak|talk)|unmute(?:\s*yourself)?|unsilence(?:\s*yourself)?)(?:\s+(?:يا\s*(?:تيرو|تييرو|بوت)|تيرو|tiro|خلاص|الحين|الان|الآن|عادي|لو\s*سمحت|ممكن))*$/i.test(
     core
   );
 }

@@ -558,11 +558,8 @@ export async function handleSlashCommandInteraction(interaction: ChatInputComman
   const serverArg = options.getString('server');
   const isOwner = isCallerBotMaster(interaction.user.id, interaction.user.username);
 
-  if (isBotSleeping() && !(isOwner && commandName === 'wake')) {
-    await interaction.reply({
-      content: '😴 تيرو منطفي حالياً ولا يتكلم مع أحد (حتى المالك) إلى أن تقول **"اشتغل"** أو تستخدم `/wake`.',
-      ephemeral: true,
-    });
+  if (isBotSleeping() && !isOwner && commandName !== 'wake') {
+    await interaction.reply({ content: '😴 البوت في وضع الإيقاف المؤقت حالياً.', ephemeral: true });
     return;
   }
 

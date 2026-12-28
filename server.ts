@@ -7,7 +7,6 @@ import {
   getDiscordBotInfo,
   getDiscordClient,
   getRecentBotErrors,
-  restartDiscordBot,
   startDiscordBot,
 } from './server/discordBot.ts';
 import { getActiveVoiceSessionsSummary } from './server/discordVoice.ts';
@@ -15,8 +14,6 @@ import {
   closeDatabaseGracefully,
   getBotMasterInfo,
   getDatabaseHealth,
-  getSetting,
-  setSetting,
 } from './server/db.ts';
 import { getAiCascadeStatus } from './server/aiCascade.ts';
 import { registerLifeOsRoutes } from './server/lifeOsRoutes.ts';
@@ -106,11 +103,6 @@ app.get('/api/bot/status', (_req, res) => {
       cooldowns: aiStatus.cooldowns,
     },
     recentErrors: getRecentBotErrors(),
-    tokenStatus: client?.isReady()
-      ? 'connected'
-      : (getSetting('discord_bot_token_override') || process.env.DISCORD_BOT_TOKEN
-          ? 'invalid_token'
-          : 'missing_token'),
     system: {
       rssMb: Math.round(mem.rss / 1024 / 1024),
       heapUsedMb: Math.round(mem.heapUsed / 1024 / 1024),
@@ -120,48 +112,6 @@ app.get('/api/bot/status', (_req, res) => {
     },
     database: getDatabaseHealth(),
   });
-});
-
-// Update bot token dynamically and restart Discord connection
-app.post('/api/bot/token', async (req, res) => {
-  const { token } = req.body || {};
-  if (!token || typeof token !== 'string') {
-    res.status(400).json({ ok: false, error: 'Token is required' });
-    return;
-  }
-  const clean = token.trim();
-  try {
-    const testRes = await fetch('https://discord.com/api/v10/users/@me', {
-      headers: { Authorization: `Bot ${clean}` },
-    });
-    const testData = (await testRes.json()) as any;
-    if (!testRes.ok) {
-      res.status(400).json({
-        ok: false,
-        error: `Discord rejected this token (${testRes.status}): ${testData.message || 'Unauthorized'}`,
-      });
-      return;
-    }
-    setSetting('discord_bot_token_override', clean);
-    await restartDiscordBot();
-    res.json({
-      ok: true,
-      message: 'Token updated and bot successfully reconnected!',
-      bot: { id: testData.id, username: testData.username },
-    });
-  } catch (err: any) {
-    res.status(500).json({ ok: false, error: err?.message || 'Failed to verify token' });
-  }
-});
-
-// Trigger manual bot reconnection
-app.post('/api/bot/restart', async (_req, res) => {
-  try {
-    await restartDiscordBot();
-    res.json({ ok: true, message: 'Bot restart triggered' });
-  } catch (err: any) {
-    res.status(500).json({ ok: false, error: err?.message || 'Failed to restart bot' });
-  }
 });
 
 function formatUptime(seconds: number): string {
@@ -177,12 +127,8 @@ function formatUptime(seconds: number): string {
   return parts.join(' ');
 }
 
-import { registerCustomDomainRoutes } from './server/discordWebAndAppForge.ts';
-
 // Register AI Life & OS Dashboard API routes (3D Smart House, Discord/Instagram simulator & webhooks)
 registerLifeOsRoutes(app);
-// Register Custom Domain Host-header interceptor & API routes
-registerCustomDomainRoutes(app);
 // Register TIRO Forge live game play (/play/:id/), DB API (/api/app-db/:id/*) & file/ZIP download (/download/:id) routes
 registerForgeRoutes(app);
 // Register In-Website Universal Game Studio API routes (/api/game-studio/*)

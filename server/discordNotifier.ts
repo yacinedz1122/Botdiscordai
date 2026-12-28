@@ -32,7 +32,7 @@ export interface DiscordChannelOption {
 }
 
 function getBotToken(): string | null {
-  const token = (getSetting('discord_bot_token_override') || process.env.DISCORD_BOT_TOKEN)?.trim();
+  const token = process.env.DISCORD_BOT_TOKEN?.trim();
   if (!token) return null;
   return token;
 }

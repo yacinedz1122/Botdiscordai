@@ -84,8 +84,6 @@ export function AdminDashboard({
   const [testingDiscord, setTestingDiscord] = useState(false);
 
   const [actionBanner, setActionBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [newBotToken, setNewBotToken] = useState('');
-  const [updatingBotToken, setUpdatingBotToken] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterStatus, setFilterStatus] = useState<string>('all');
   const [focusTopic, setFocusTopic] = useState('');
@@ -573,33 +571,6 @@ export function AdminDashboard({
       headers: { Authorization: `Bearer ${token}` },
     });
     await loadOverview();
-  };
-
-  const handleUpdateBotToken = async () => {
-    if (!newBotToken.trim()) return;
-    setUpdatingBotToken(true);
-    try {
-      const res = await fetch('/api/bot/token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: newBotToken.trim() }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        setActionBanner({ type: 'err', text: data.error || 'فشل تحديث التوكن' });
-      } else {
-        setActionBanner({
-          type: 'ok',
-          text: isEn ? 'Discord bot token updated & Tiro reconnected successfully!' : 'تم تحديث التوكن وإعادة تشغيل تيرو وربطه بنجاح!',
-        });
-        setNewBotToken('');
-        await loadOverview();
-      }
-    } catch (e: any) {
-      setActionBanner({ type: 'err', text: e?.message || 'Network error' });
-    } finally {
-      setUpdatingBotToken(false);
-    }
   };
 
   if (authStatusLoading) {
@@ -1225,58 +1196,13 @@ export function AdminDashboard({
               </div>
             </div>
 
-            <div className="rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-4 space-y-3">
-              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2">
-                <div className="space-y-0.5">
-                  <div className="text-sm font-semibold text-white flex items-center gap-2">
-                    <span>{isEn ? 'Discord Bot Token & Connection' : 'توكن البوت وحالة اتصال تيرو (Discord Token)'}</span>
-                    <span
-                      className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
-                        discord?.tokenConfigured
-                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                          : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                      }`}
-                    >
-                      {discord?.tokenConfigured ? (isEn ? 'Token Stored' : 'التوكن مسجل') : isEn ? 'Token Missing or Expired' : 'التوكن غير مسجل أو منتهي'}
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-400">
-                    {isEn
-                      ? 'If the token was reset or invalidated on Discord (Error 401: Unauthorized), paste the fresh token below to reconnect Tiro instantly.'
-                      : 'إذا تم عمل Reset Token في ديسكورد أو ظهر خطأ 401: Unauthorized، الصق التوكن الجديد هنا وسيتم ربط تيرو فوراً بدون توقف.'}
-                  </p>
-                </div>
+            {!discord?.tokenConfigured && (
+              <div className="rounded-xl border border-amber-500/35 bg-amber-950/20 px-4 py-3 text-xs text-amber-200 leading-relaxed">
+                {isEn
+                  ? 'Add DISCORD_BOT_TOKEN in Settings → Secrets (and reset any token pasted in chat first for security). The token stays strictly on the server.'
+                  : 'أضف متغير DISCORD_BOT_TOKEN في Settings → Secrets (مع إعادة توليد التوكن في بوابة ديسكورد لحمايته). يبقى التوكن محفوظاً على الخادم فقط ولا يظهر في المتصفح.'}
               </div>
-
-              <div className="flex flex-col sm:flex-row items-center gap-2 pt-1">
-                <input
-                  type="password"
-                  placeholder={isEn ? 'Paste fresh Discord Bot Token...' : 'الصق توكن ديسكورد الجديد هنا...'}
-                  value={newBotToken}
-                  onChange={(e) => setNewBotToken(e.target.value)}
-                  className="w-full flex-1 rounded-lg border border-white/15 bg-[#07070B] px-3.5 py-2 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500"
-                />
-                <button
-                  type="button"
-                  onClick={() => void handleUpdateBotToken()}
-                  disabled={updatingBotToken || !newBotToken.trim()}
-                  className="w-full sm:w-auto px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer shrink-0"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${updatingBotToken ? 'animate-spin' : ''}`} />
-                  <span>{updatingBotToken ? (isEn ? 'Connecting...' : 'جاري الربط...') : isEn ? 'Update & Connect Tiro' : 'تحديث وربط تيرو فوراً'}</span>
-                </button>
-              </div>
-
-              <div className="text-[11px] text-slate-400 bg-white/5 p-2.5 rounded-lg space-y-1">
-                <div className="font-semibold text-slate-300">{isEn ? 'How to get a fresh token in 10 seconds:' : 'طريقة الحصول على التوكن الجديد في 10 ثوانٍ:'}</div>
-                <div>
-                  1. {isEn ? 'Open' : 'افتح'} <a href="https://discord.com/developers/applications" target="_blank" rel="noreferrer" className="text-indigo-400 underline">Discord Developer Portal</a>
-                </div>
-                <div>2. {isEn ? 'Select your app → click "Bot" in the left menu' : 'اختر تطبيقك ثم اضغط على قسم "Bot" من القائمة الجانبية'}</div>
-                <div>3. {isEn ? 'Click "Reset Token" → copy the token' : 'اضغط على "Reset Token" ثم انسخ التوكن'}</div>
-                <div>4. {isEn ? 'Paste it above or put it in Settings → Secrets as DISCORD_BOT_TOKEN' : 'الصقه في الحقل أعلاه أو ضعه في Secrets باسم DISCORD_BOT_TOKEN'}</div>
-              </div>
-            </div>
+            )}
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
               <div className="lg:col-span-7 space-y-4">

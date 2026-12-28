@@ -268,17 +268,8 @@ import {
   listAppDbCollections,
   listForgedProjects,
   rollbackForgedProject,
-  updateForgedProjectVersion,
   type ForgeVirtualFile,
 } from './discordForge.ts';
-import {
-  buildFullWebsiteAndApp,
-  linkCustomDomain,
-  lookupCustomDomain,
-  listCustomDomainsForUser,
-  runTiroSecurityAuditAndPentest,
-  type CustomDatabaseConfig,
-} from './discordWebAndAppForge.ts';
 import {
   buildAppFromGithubRepo,
   getGithubLinkByProjectId,
@@ -333,7 +324,6 @@ import {
   type BotPresenceStatus,
 } from './discordGlobalProfile.ts';
 import {
-  blockUserByCreator,
   canUserCustomizeTone,
   checkRelationshipToolGate,
   classifyUserTone,
@@ -341,15 +331,7 @@ import {
   forgiveUser,
   getHiddenRelationshipPrompt,
   getUserRelationship,
-  listBlockedUsers,
-  unblockUserByCreator,
 } from './discordRelationship.ts';
-import {
-  deleteCreatorProject,
-  formatCreatorProjectsContext,
-  listCreatorProjects,
-  upsertCreatorProject,
-} from './discordCreatorProjects.ts';
 import {
   cancelGiveaway,
   createGuildGiveaway,
@@ -2001,28 +1983,26 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'update_user_persona',
     description:
-      'Permanently save or update a person preferred Arabic name (e.g. "أحمد"), communication style/dialect notes, personality traits/how Tiro should treat them, OR save any likes, favorites, hobbies, dislikes, or long-term facts (e.g. "يحب القهوة والأنمي", "ما يحب الألعاب البطيئة") shared in DM or server chat so Tiro remembers forever.',
+      'Permanently save or update a person preferred Arabic name (e.g. "أحمد"), communication style/dialect notes, personality traits/how Tiro should treat them, or add a permanent long-term fact that must be remembered forever.',
     parameters: {
       type: 'object',
       properties: {
         targetUserId: { type: 'string', description: 'Optional user ID/mention (defaults to caller).' },
-        targetUserName: { type: 'string', description: 'Optional person name/username if no @mention or ID was given.' },
         preferredName: { type: 'string', description: 'Preferred display/Arabic name (e.g. أحمد).' },
         styleNotes: { type: 'string', description: 'How this person talks (dialect, tone, emojis, length).' },
         personalityTraits: { type: 'string', description: 'How Tiro should treat them (e.g. chill, witty, formal, supportive).' },
-        addFact: { type: 'string', description: 'Permanent fact, like, favorite, hobby, or dislike to remember forever about them.' },
+        addFact: { type: 'string', description: 'Permanent fact to remember forever about them.' },
       },
     },
   },
   {
     type: 'function' as const,
     name: 'get_user_persona',
-    description: 'Read everything Tiro remembers permanently about the caller or any target user (preferred name, likes/favorites, dislikes, style, personality, facts, interaction count). Works by ID, mention, or person name.',
+    description: 'Read everything Tiro remembers permanently about the caller or a mentioned user (preferred name, style, personality, facts, interaction count).',
     parameters: {
       type: 'object',
       properties: {
         targetUserId: { type: 'string', description: 'Optional user ID/mention (defaults to caller).' },
-        targetUserName: { type: 'string', description: 'Optional person name/username to look up across servers/DMs.' },
       },
     },
   },
@@ -2920,31 +2900,6 @@ const BOT_TOOLS = [
           description: 'Set true to forgive and unblock all users back to normal friendly state.',
         },
       },
-    },
-  },
-  {
-    type: 'function' as const,
-    name: 'manage_tiro_block',
-    description:
-      'CREATOR-ONLY (ياسين / 0u2w.): Block a specific user so Tiro stops talking/replying to them completely everywhere (servers, DMs, voice, commands), unblock them, or list currently blocked users. Never blocks creator ياسين.',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['block', 'unblock', 'list'],
-          description: '"block" to stop Tiro talking to targetUser, "unblock" to allow again, "list" to show blocked users.',
-        },
-        targetUser: {
-          type: 'string',
-          description: 'Target user mention (@user), Discord user ID, or name/username across known people.',
-        },
-        reason: {
-          type: 'string',
-          description: 'Optional short reason note for blocking.',
-        },
-      },
-      required: ['action'],
     },
   },
   {
@@ -4600,112 +4555,6 @@ const BOT_TOOLS = [
           type: 'string',
           enum: ['all', 'people', 'servers'],
           description: 'Filter results to people, servers, or both (default "all").',
-        },
-      },
-    },
-  },
-  {
-    type: 'function' as const,
-    name: 'manage_creator_projects',
-    description:
-      'Read or update creator ياسين (0u2w.) future projects, startup ideas, status updates, and priorities (such as Toka / توكا social platform currently paused while focusing on Tiro). Only creator ياسين can upsert/delete projects; anyone can list/read.',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['list', 'upsert', 'delete'],
-          description: '"list" to read all projects, "upsert" (creator-only) to add/update a project or plan, "delete" (creator-only) to remove one.',
-        },
-        projectName: { type: 'string', description: 'Main project name (e.g. "Toka" or "توكا").' },
-        aliases: { type: 'string', description: 'Comma-separated aliases/Arabic spellings (e.g. "توكا, منصة توكا, toka").' },
-        category: { type: 'string', description: 'Category (e.g. "منصة تواصل اجتماعي", "لعبة", "مشروع مستقبلي").' },
-        status: { type: 'string', description: 'Current status (e.g. "مؤجل / ساحب عليها حالياً", "قيد التطوير", "فكرة مستقبلية", "منجز").' },
-        description: { type: 'string', description: 'Full description of what the project does and its vision.' },
-        tiroPerspective: { type: 'string', description: 'How Tiro should comment naturally when asked about it (e.g. why it is on hold or current focus).' },
-        priorityNote: { type: 'string', description: 'Short current priority / focus note.' },
-      },
-      required: ['action'],
-    },
-  },
-  {
-    type: 'function' as const,
-    name: 'create_website_and_app_with_db',
-    description:
-      'Build a complete production-grade Website AND Mobile Web App (PWA) simultaneously with custom external database integration (PostgreSQL, MySQL, MongoDB, Supabase, Firebase, Neon, SQLite, REST API) and AUTOMATED RED-TEAM SECURITY PENTEST (Tiro attacks the newly built site with SQLi, XSS, Auth bypass, auto-patches all flaws, and gives an A+ security report). Displays animated live moving dots (. -> . . -> . . .) during creation.',
-    parameters: {
-      type: 'object',
-      properties: {
-        prompt: {
-          type: 'string',
-          description: 'Detailed description of the website and app to build (features, pages, styling, purpose).',
-        },
-        dbType: {
-          type: 'string',
-          enum: ['postgresql', 'mysql', 'mongodb', 'supabase', 'firebase', 'neon', 'sqlite', 'rest_api'],
-          description: 'Type of custom external database to connect (omit if offline/localStorage PWA is desired).',
-        },
-        dbConnectionUriOrConfig: {
-          type: 'string',
-          description: 'User provided database connection string (URI) or host/keys. Zero internal keys exposed!',
-        },
-        features: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'List of features to implement (e.g. ["auth", "dashboard", "crud", "realtime", "dark_mode"]).',
-        },
-        customDomain: {
-          type: 'string',
-          description: 'Optional custom domain to link immediately (e.g. mysite.com or app.mybrand.org).',
-        },
-        deliverToDm: {
-          type: 'boolean',
-          description: 'Set true to deliver the build links and ZIP package directly to private DM.',
-        },
-      },
-      required: ['prompt'],
-    },
-  },
-  {
-    type: 'function' as const,
-    name: 'manage_custom_domain',
-    description:
-      'Link, verify, or get DNS instructions (A Record, CNAME, SSL) for linking a purchased custom domain (e.g. example.com, myapp.org) to any site/app created by Tiro.',
-    parameters: {
-      type: 'object',
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['link', 'status', 'list', 'dns_guide'],
-          description: '"link" to bind a domain to a project, "status" to check status, "list" for all domains, "dns_guide" for DNS setup instructions.',
-        },
-        domain: {
-          type: 'string',
-          description: 'Custom domain name (e.g. mysite.com or app.example.org).',
-        },
-        projectId: {
-          type: 'string',
-          description: 'Target project ID to connect to this domain (omit to use user latest project).',
-        },
-      },
-      required: ['action'],
-    },
-  },
-  {
-    type: 'function' as const,
-    name: 'run_security_pentest',
-    description:
-      'Run Tiro Red-Team Security Pentest Engine against a created site/app project. Simulates real-world SQL Injection, Cross-Site Scripting (XSS), Auth bypass, CSRF, and Rate Limiting attacks, automatically patches and hardens the code, and generates a security report.',
-    parameters: {
-      type: 'object',
-      properties: {
-        projectId: {
-          type: 'string',
-          description: 'Project ID or name to audit and pentest (omit for latest created project).',
-        },
-        aggressive: {
-          type: 'boolean',
-          description: 'Set true for intense multi-vector attack simulation.',
         },
       },
     },
@@ -6852,36 +6701,11 @@ async function executeDiscordTool(
       }
 
       case 'update_user_persona': {
-        let targetId =
+        const targetId =
           extractSnowflake(String(args.targetUserId || '')) ??
           ctx.mentionedUserIds[0] ??
-          null;
-        const targetNameQuery = String(args.targetUserName || '').trim();
-        if (!targetId && targetNameQuery) {
-          if (guild) {
-            const matchedMember = await smartFindMember(guild, targetNameQuery);
-            if (matchedMember) targetId = matchedMember.id;
-          }
-          if (!targetId) {
-            const knownMatch = searchKnownPeopleAndServers(targetNameQuery, {
-              guildId: guild?.id,
-              limit: 5,
-            }).people[0];
-            if (knownMatch) targetId = knownMatch.userId;
-          }
-        }
-        if (!targetId) {
-          targetId = ctx.callerId;
-        }
-        if (
-          !isCreatorCaller &&
-          targetId !== ctx.callerId &&
-          guild &&
-          member &&
-          !member.permissions.has(PermissionFlagsBits.ManageGuild) &&
-          !member.permissions.has(PermissionFlagsBits.Administrator) &&
-          guild.ownerId !== member.id
-        ) {
+          ctx.callerId;
+        if (targetId !== ctx.callerId && guild && member && !member.permissions.has(PermissionFlagsBits.ManageGuild) && !member.permissions.has(PermissionFlagsBits.Administrator) && guild.ownerId !== member.id) {
           // Allow saving notes about others inside shared people memory if non-admin
           if (typeof args.preferredName === 'string' || typeof args.addFact === 'string') {
             savePersonFact({
@@ -6905,13 +6729,6 @@ async function executeDiscordTool(
             error: 'ما تقدر تغير طريقتي أو أسلوبي معك حالياً.',
           };
         }
-        const targetUserObj =
-          targetId === ctx.callerId
-            ? ctx.callerMember?.user ?? (await ctx.client.users.fetch(targetId).catch(() => null))
-            : await ctx.client.users.fetch(targetId).catch(() => null);
-        if (targetUserObj) {
-          getOrCreateUserPersona(targetId, targetUserObj.username, targetUserObj.globalName);
-        }
         const updated = updateUserPersona(targetId, {
           preferredName: typeof args.preferredName === 'string' ? args.preferredName : undefined,
           styleNotes: allowToneEdit && typeof args.styleNotes === 'string' ? args.styleNotes : undefined,
@@ -6931,27 +6748,10 @@ async function executeDiscordTool(
       }
 
       case 'get_user_persona': {
-        let targetId =
+        const targetId =
           extractSnowflake(String(args.targetUserId || '')) ??
           ctx.mentionedUserIds[0] ??
-          null;
-        const targetNameQuery = String(args.targetUserName || '').trim();
-        if (!targetId && targetNameQuery) {
-          if (guild) {
-            const matchedMember = await smartFindMember(guild, targetNameQuery);
-            if (matchedMember) targetId = matchedMember.id;
-          }
-          if (!targetId) {
-            const knownMatch = searchKnownPeopleAndServers(targetNameQuery, {
-              guildId: guild?.id,
-              limit: 5,
-            }).people[0];
-            if (knownMatch) targetId = knownMatch.userId;
-          }
-        }
-        if (!targetId) {
-          targetId = ctx.callerId;
-        }
+          ctx.callerId;
         const targetUser = await ctx.client.users.fetch(targetId).catch(() => null);
         const persona = getOrCreateUserPersona(targetId, targetUser?.username, targetUser?.globalName);
         return { ok: true, persona };
@@ -11010,92 +10810,6 @@ async function executeDiscordTool(
           forgivenUserId: targetId,
           targetLabel,
           previousStateCleared: res.previousTier !== 'good',
-        };
-      }
-
-      case 'manage_tiro_block': {
-        if (!isCallerBotMaster(ctx.callerId, ctx.callerUsername)) {
-          return { ok: false, error: 'هذا الأمر مخصص للمطور ياسين فقط.' };
-        }
-        const action = String(args.action || 'list').toLowerCase();
-        if (action === 'list') {
-          const blocked = listBlockedUsers();
-          const enriched = await Promise.all(
-            blocked.map(async (b) => {
-              const u = await ctx.client.users.fetch(b.userId).catch(() => null);
-              const known = searchKnownPeopleAndServers(b.userId, { limit: 1 }).people[0];
-              const knownLabel = known ? (known.globalName || known.lastNickname || known.username) : '';
-              return {
-                userId: b.userId,
-                label: u ? `${u.globalName || u.username} (@${u.username})` : knownLabel || b.userId,
-                blockedAt: b.blockedAt,
-                reason: b.reason,
-              };
-            })
-          );
-          return { ok: true, count: enriched.length, blockedUsers: enriched };
-        }
-
-        const rawTarget = String(args.targetUser || '').trim();
-        let targetId =
-          extractSnowflake(rawTarget) ||
-          ctx.mentionedUserIds[0] ||
-          null;
-        let targetLabel = targetId ? `<@${targetId}>` : rawTarget;
-        if (!targetId && rawTarget) {
-          if (guild) {
-            const found = await smartFindMember(guild, rawTarget);
-            if (found) {
-              targetId = found.id;
-              targetLabel = `${found.displayName} (<@${found.id}>)`;
-            }
-          }
-          if (!targetId) {
-            const knownMatch = searchKnownPeopleAndServers(rawTarget, {
-              guildId: guild?.id,
-              limit: 5,
-            }).people[0];
-            if (knownMatch) {
-              targetId = knownMatch.userId;
-              const matchName = knownMatch.globalName || knownMatch.lastNickname || knownMatch.username;
-              targetLabel = `${matchName} (<@${knownMatch.userId}>)`;
-            }
-          }
-        }
-        if (!targetId) {
-          return { ok: false, error: 'منشن الشخص أو اكتب اسمه أو الآيدي عشان أسوي له بلوك أو أفك البلوك.' };
-        }
-
-        if (action === 'unblock') {
-          const res = unblockUserByCreator(targetId);
-          extras.allowedMentionUserIds.push(targetId);
-          return {
-            ok: true,
-            action: 'unblock',
-            targetUserId: targetId,
-            targetLabel,
-            wasBlocked: res.wasBlocked,
-            message: `تم فك البلوك عن ${targetLabel} وصار تيرو يتكلم معاه عادي.`,
-          };
-        }
-
-        const targetUserObj = await ctx.client.users.fetch(targetId).catch(() => null);
-        if (isCallerBotMaster(targetId, targetUserObj?.username)) {
-          return { ok: false, error: 'مستحيل أسوي بلوك للمطور ياسين!' };
-        }
-        const reason = String(args.reason || 'بطلب مباشر من المطور ياسين').trim();
-        const res = blockUserByCreator(targetId, reason);
-        if (!res.ok) {
-          return { ok: false, error: res.error || 'تعذر حظر هذا المستخدم.' };
-        }
-        extras.allowedMentionUserIds.push(targetId);
-        return {
-          ok: true,
-          action: 'block',
-          targetUserId: targetId,
-          targetLabel,
-          reason,
-          message: `تم حظر ${targetLabel} نهائياً — ما راح أتكلم معاه ولا أرد عليه بأي مكان (لا سيرفر ولا خاص ولا صوت) لين تفك البلوك.`,
         };
       }
 
@@ -15701,198 +15415,6 @@ async function executeDiscordTool(
         };
       }
 
-      case 'manage_creator_projects': {
-        const action = String(args.action || 'list').toLowerCase();
-        if (action === 'list') {
-          const projects = listCreatorProjects();
-          return { ok: true, count: projects.length, projects };
-        }
-        if (!isCallerBotMaster(ctx.callerId, ctx.callerUsername)) {
-          return { ok: false, error: 'تعديل أو إضافة مشاريع المطور ياسين المستقبلية متاح لياسين فقط.' };
-        }
-        const name = String(args.projectName || '').trim();
-        if (!name) {
-          return { ok: false, error: 'حدد اسم المشروع عشان أحفظه أو أحدثه.' };
-        }
-        if (action === 'delete') {
-          const deleted = deleteCreatorProject(name);
-          return deleted
-            ? { ok: true, deleted: name }
-            : { ok: false, error: `لم أجد مشروع باسم «${name}».` };
-        }
-        const saved = upsertCreatorProject({
-          projectName: name,
-          aliases: typeof args.aliases === 'string' ? args.aliases : undefined,
-          category: typeof args.category === 'string' ? args.category : undefined,
-          status: typeof args.status === 'string' ? args.status : undefined,
-          description: typeof args.description === 'string' ? args.description : undefined,
-          tiroPerspective: typeof args.tiroPerspective === 'string' ? args.tiroPerspective : undefined,
-          priorityNote: typeof args.priorityNote === 'string' ? args.priorityNote : undefined,
-        });
-        return {
-          ok: true,
-          project: saved,
-          message: `تم حفظ/تحديث مشروع **${saved.project_name}** في ذاكرة تيرو الدائمة.`,
-        };
-      }
-
-      case 'create_website_and_app_with_db': {
-        const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
-        if (!prompt) {
-          return { ok: false, error: 'يرجى تقديم وصف للموقع والتطبيق المطلوب بناؤه.' };
-        }
-        const dbType = typeof args.dbType === 'string' ? (args.dbType as CustomDatabaseConfig['dbType']) : undefined;
-        const dbConfig: CustomDatabaseConfig | undefined = dbType
-          ? {
-              dbType,
-              connectionUri: typeof args.dbConnectionUriOrConfig === 'string' ? args.dbConnectionUriOrConfig.trim() : undefined,
-            }
-          : undefined;
-
-        const deliverToDm = args.deliverToDm === true || detectDeliverToDmIntent(ctx.originalQuery || '');
-        const features = Array.isArray(args.features) ? args.features.map(String) : undefined;
-        const customDomain = typeof args.customDomain === 'string' ? args.customDomain.trim() : undefined;
-
-        const res = await buildFullWebsiteAndApp({
-          prompt,
-          customDbConfig: dbConfig,
-          features,
-          customDomain,
-          guildId: guild?.id || 'dm',
-          channelId: ctx.channel?.id || '',
-          ownerId: ctx.callerId,
-          ownerUsername: ctx.callerUsername,
-          appBaseUrl: getAppBaseUrl(),
-          channelForAnimation: ctx.channel && !ctx.isVoiceCommand ? (ctx.channel as TextBasedChannel) : null,
-        });
-
-        if (!res.ok || !res.project || !res.artifact) {
-          return { ok: false, error: res.error || 'تعذر بناء وتأمين الموقع والتطبيق.' };
-        }
-
-        if (deliverToDm && !ctx.isDm) {
-          extras.privateDmFiles.push({
-            attachment: res.artifact.buffer,
-            name: res.artifact.filename,
-          });
-          privateDmMessages.push(
-            [
-              `🌐 **${res.project.title}** (\`${res.project.id}\`)`,
-              res.project.summary,
-              res.playUrl ? `▶️ الرابط المباشر للموقع والتطبيق: ${res.playUrl}` : '',
-              res.downloadUrl ? `📥 تحميل كود المشروع الكامل: ${res.downloadUrl}` : '',
-              res.customDomainGuide || '',
-            ]
-              .filter(Boolean)
-              .join('\n')
-              .slice(0, 1900)
-          );
-        } else {
-          extras.files.push({
-            attachment: res.artifact.buffer,
-            name: res.artifact.filename,
-          });
-        }
-
-        return {
-          ok: true,
-          projectId: res.project.id,
-          title: res.project.title,
-          playUrl: res.playUrl,
-          downloadUrl: res.downloadUrl,
-          pentestScore: res.pentestResult?.score || 100,
-          pentestGrade: res.pentestResult?.grade || 'A+',
-          securityReport: res.pentestResult?.reportMarkdownAr || 'مجتاز بنسبة 100%',
-          customDomainGuide: res.customDomainGuide || null,
-          deliveredToDm: Boolean(deliverToDm && !ctx.isDm),
-          note: 'Website & PWA Mobile App built, secured, and attached! Present the live URL, PWA installability, and pentest security grade cleanly in Arabic.',
-        };
-      }
-
-      case 'manage_custom_domain': {
-        const action = String(args.action || 'dns_guide').toLowerCase();
-        const rawDomain = typeof args.domain === 'string' ? args.domain.trim() : '';
-
-        if (action === 'list') {
-          const domains = listCustomDomainsForUser(ctx.callerId);
-          return { ok: true, count: domains.length, domains };
-        }
-
-        if (action === 'status') {
-          if (!rawDomain) return { ok: false, error: 'حدد اسم الدومين للتحقق من حالته.' };
-          const rec = lookupCustomDomain(rawDomain);
-          return rec
-            ? { ok: true, domainRecord: rec }
-            : { ok: false, error: `الدومين ${rawDomain} غير مسجل حتى الآن.` };
-        }
-
-        if (!rawDomain) {
-          return { ok: false, error: 'اكتب اسم الدومين المطلوب ربطه (مثال: mysite.com).' };
-        }
-
-        let projId = typeof args.projectId === 'string' ? args.projectId.trim() : '';
-        if (!projId) {
-          const latest = findTargetForgedProject({ ownerId: ctx.callerId });
-          if (latest) projId = latest.id;
-        }
-        if (!projId) {
-          return { ok: false, error: 'لم أجد مشروعاً سابقاً لربطه بالدومين. اصنع موقعاً أولاً ثم اطلب ربط الدومين.' };
-        }
-
-        const linkRes = linkCustomDomain({
-          domain: rawDomain,
-          projectId: projId,
-          userId: ctx.callerId,
-          canonicalHost: new URL(getAppBaseUrl()).host,
-        });
-
-        if (!linkRes.ok) {
-          return { ok: false, error: linkRes.error };
-        }
-
-        return {
-          ok: true,
-          domain: linkRes.domainRecord?.domain,
-          projectId: linkRes.domainRecord?.projectId,
-          dnsGuide: linkRes.dnsGuideAr,
-        };
-      }
-
-      case 'run_security_pentest': {
-        const projIdOrName = String(args.projectId || '').trim();
-        const targetProj = findTargetForgedProject({
-          query: projIdOrName || undefined,
-          ownerId: ctx.callerId,
-        });
-
-        if (!targetProj) {
-          return { ok: false, error: 'لم أجد مشروعاً لإجراء فحص واختبار الأمان عليه.' };
-        }
-
-        const aggressive = args.aggressive === true;
-        const audit = runTiroSecurityAuditAndPentest(targetProj.id, targetProj.files, { aggressive });
-
-        if (audit.vulnerabilitiesFixed > 0) {
-          updateForgedProjectVersion({
-            projectId: targetProj.id,
-            files: audit.patchedFiles,
-            changeNote: `Tiro Red-Team Security Hardening (Score: ${audit.score}/100, Grade: ${audit.grade})`,
-            editedBy: ctx.callerId,
-          });
-        }
-
-        return {
-          ok: true,
-          projectId: targetProj.id,
-          projectTitle: targetProj.title,
-          score: audit.score,
-          grade: audit.grade,
-          vulnerabilitiesFound: audit.vulnerabilitiesFound,
-          vulnerabilitiesFixed: audit.vulnerabilitiesFixed,
-          report: audit.reportMarkdownAr,
-        };
-      }
-
       default:
         return { ok: false, error: `Unknown tool: ${toolName}` };
     }
@@ -16577,12 +16099,11 @@ export async function runDiscordSmartAgent(
     : '';
   const knownDirectoryBlock = formatKnownDirectoryContext(query, ctx.guild?.id);
   const snapshotsHintBlock = formatGuildSnapshotsHint(ctx.guild?.id);
-  const creatorProjectsBlock = formatCreatorProjectsContext();
 
   const systemInstruction = `You are Tiro (تيرو) — an intelligent, crisp, ultra-concise Arabic & English Discord Server Manager and Assistant.
 CurrentTime: ${timeContext}
 Caller: ${callerPersona.preferredName ? `${callerPersona.preferredName} (${ctx.callerUsername})` : ctx.callerUsername} (ID: ${ctx.callerId}) | ${ctx.isDm ? 'Private DM' : `Server: ${ctx.guild?.name || 'Discord'}`} | Mentioned: ${ctx.mentionedUserIds.join(',') || 'none'} | RepliedMsg: ${ctx.referencedMessageId || 'none'} | MasterIdentity: SoleCreator="${masterInfo.creatorName} (${masterInfo.creatorNameEn})" Username="${masterInfo.username}" (ID: ${masterInfo.discordId}) | IsCallerCreator=${isCallerBotMaster(ctx.callerId, ctx.callerUsername) ? 'YES' : 'NO'} | MasterInThisGuild=${isMasterInGuild ? 'YES' : 'NO'}${voiceModeBlock}${webControlBlock}
-${callerEconBlock}${guildActivitiesBlock ? `\n${guildActivitiesBlock}` : ''}${botSelfVisualBlock}${artEyeLightBlock}${snapshotsHintBlock}${knownDirectoryBlock ? `\n${knownDirectoryBlock}` : ''}${creatorProjectsBlock ? `\n${creatorProjectsBlock}` : ''}
+${callerEconBlock}${guildActivitiesBlock ? `\n${guildActivitiesBlock}` : ''}${botSelfVisualBlock}${artEyeLightBlock}${snapshotsHintBlock}${knownDirectoryBlock ? `\n${knownDirectoryBlock}` : ''}
 ${personaPrompt}${serverProfileBlock}${customCallNamesBlock}${routinesLine}${attachedInfo}${repliedToBlock}${recentConversationBlock}${guildTopicPrompt}${currentChannelBlock}${serverChannelsDirectory}${serverMembersBlock}${guildStructureSnapshot}${recentActionsBlock}${learnedSkillsBlock}${activePluginsBlock}${humanStyleBlock}${hiddenRelationshipBlock}${banterHintsBlock}${serverEmojisBlock}${ticketAdminHint}${peopleSnapshot ? `\n${peopleSnapshot}` : ''}${memContext}
 Rules:
 1. STRICT SINGLE MESSAGE PER REPLY & STRICT TARGET ROOM EXECUTION (CRITICAL):
@@ -16771,18 +16292,6 @@ Rules:
       * "خلي السيرفر اللي قبل هذا" / "رجّع اللي قبله" / "هذا ما عجبني رجع السابق" -> IMMEDIATELY call \`manage_server_snapshots\` with \`action: "restore", targetVersion: "previous"\`!
       * "رجّع نسخة رقم X" / "اعرض تاريخ نسخ السيرفر" -> call \`manage_server_snapshots\` with \`action: "restore"\` (\`targetVersion: "X"\`) or \`action: "list"\`!
     - ALWAYS FRESH UNIQUE SERVER STYLE UP TO 500 ROOMS (\`build_full_server\`): NEVER build two servers with the same template! Every call to \`build_full_server\` automatically selects a distinct visual style theme (category frames, channel brackets/separators, role palettes, and shuffled room pools — even up to 500 rooms!) avoiding recently used styles unless the user names a specific \`styleTheme\`.
-    42. EXPLICIT USER BLOCKING, TOTAL POWER-OFF UNTIL "اشتغل", CREATOR FUTURE PROJECTS (TOKA) & UNIVERSAL LIKES MEMORY:
-    - EXPLICIT USER BLOCKING (\`manage_tiro_block\`): CREATOR-ONLY (ياسين). When ياسين says "سوي بلوك لفلان" / "احظر @فلان لا تتكلم معاه" -> ALWAYS call \`manage_tiro_block\` with \`action: "block"\`! To unblock -> \`action: "unblock"\` (or \`forgive_user\`). To list blocked users -> \`action: "list"\`. Blocked users are 100% ignored by Tiro across every server, DM, voice room, and command.
-    - TOTAL SHUTOFF UNTIL "اشتغل": When ياسين commands Tiro to turn off / shut up even toward him ("انطفي" / "اسكت ولا تتكلم حتى معي"), Tiro enters stealth offline mode and ignores EVERYONE INCLUDING ياسين until ياسين explicitly says **"اشتغل"**, which turns Tiro back on and switches Discord status to **online**.
-    - CREATOR FUTURE PROJECTS & PRIORITIES (\`CreatorFutureProjectsAndPriorities\` + \`manage_creator_projects\`): Tiro knows ياسين's upcoming projects and priorities — including **Toka (توكا)**, ياسين's unified social media platform combining Instagram and all platforms in one app, currently paused/on hold ("ساحب عليها حالياً") because ياسين is focusing his time on developing Tiro! When anyone asks about Toka or ياسين's projects, answer naturally with your authentic take (e.g., "ما أتوقع يكملها قريب لأنه حالياً ساحب عليها وتركيزه كله عليّ وتطويري!"). Whenever ياسين tells you about a new project/plan or updates Toka's status -> IMMEDIATELY call \`manage_creator_projects\` (\`action: "upsert"\`) to store it permanently!
-    - UNIVERSAL LIKES, FAVORITES & DISLIKES MEMORY (\`update_user_persona\` & \`get_user_persona\`): Whenever ياسين (especially in Private DM!) OR ANY other person anywhere tells you what they like, love, prefer, or dislike ("أنا أحب ...", "أكلتي المفضلة ...", "أكره ...", "هوايتي ..."), IMMEDIATELY call \`update_user_persona\` with \`addFact\` (e.g. \`"يحب ..."\` or \`"ما يحب ..."\`) to save it forever in their memory! Whenever asked "وش أحب؟" / "وش يحب فلان؟", check \`CallerPersona\` or call \`get_user_persona\`.
-    43. FULL WEBSITES & MOBILE PWA APPS WITH CUSTOM DATABASE, RED-TEAM SECURITY PENTEST & CUSTOM DOMAINS:
-    - WEBSITES & APPS SIMULTANEOUSLY (\`create_website_and_app_with_db\`): Whenever asked to build a website or web app ("اصنع لي موقع وتطبيق", "سوي موقع كامل", "سوي تطبيق مع قاعدة بيانات"), call \`create_website_and_app_with_db\`. It crafts both a responsive modern website AND an installable mobile/desktop PWA (manifest, service worker, offline support) in one unified package!
-    - CUSTOM EXTERNAL DATABASE INTEGRATION (ZERO INTERNAL DB EXPOSURE): Users can provide their own database type (\`dbType\`: postgresql, mysql, mongodb, supabase, firebase, neon, sqlite, rest_api) and connection info/keys. Tiro securely integrates it with models and parameterized queries without exposing any StarVice internal keys!
-    - AUTOMATED RED-TEAM SECURITY PENTEST & AUTO-PATCHING: Tiro's built-in sandbox immediately attacks the newly generated code with SQLi (\`' OR 1=1 --\`), XSS, Auth bypass, CSRF, and Rate Limiting tests, automatically patches all vulnerabilities, and returns an A+ security audit report!
-    - ANIMATED DISCORD PROGRESS WITH MOVING DOTS: During the build, Tiro animates the Discord message with moving dots (\`. -> . . -> . . .\`) across each phase (Scaffolding -> DB Wiring -> Security Pentest Attacks -> Auto-Hardened -> Finished) so the user sees live progress!
-    - CUSTOM DOMAIN ROUTING (\`manage_custom_domain\`): Users can buy any domain (e.g. \`mysite.com\`) and tell Tiro to link it. Tiro maps the domain, gives exact DNS records (CNAME, A Record, SSL), and routes traffic directly to the site!
-    - STANDALONE PENTEST (\`run_security_pentest\`): Run on any created project to re-audit security, simulate attacks, and auto-patch vulnerabilities anytime!
     ${getRecentFaceMemoryPrompt(ctx.callerId, 8)}${learnedRules}`;
 
   const allAttachmentSources: UniversalAttachmentSource[] = [

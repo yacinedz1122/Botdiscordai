@@ -155,7 +155,6 @@ import {
   formatUserPersonaPrompt,
   getOrCreateUserPersona,
   getRecentGlobalConversationFromDb,
-  observeUserMessageForPersona,
   saveConversationTurnToDb,
 } from './discordPersona.ts';
 import { getLiveVisualFrame, getRecentFaceMemoryPrompt } from './tiroSharedMemory.ts';
@@ -496,19 +495,7 @@ function createBotClient(
       // Strip optional leading OR trailing wake word/alias prefix/suffix for instant matching
       const strippedCmd = stripMatchedBotAlias(normalized, voiceAliasMatch.aliases);
 
-      // ── TOTAL POWER-OFF MODE IN VOICE: 100% silent even for creator until creator says "اشتغل" ──
-      if (isBotSleeping()) {
-        const voiceSleepCmd = matchSleepCommand(strippedCmd) || matchSleepCommand(normalized);
-        if (voiceSleepCmd === 'wake' && isCallerBotMaster(userId, speakerTag || undefined)) {
-          setBotSleepMode(false, discordClient);
-          setVoiceSilenced(guild.id, false);
-          setVoiceSessionMuted(guild.id, false, guild);
-          return '⚡ اشتغلت ورجعت لوضع الأونلاين، آمرني!';
-        }
-        return null;
-      }
-
-      // ── SILENCE MODE IN VOICE: 100% quiet even when called or asked, until told "تكلم" or "اشتغل" ──
+      // ── SILENCE MODE IN VOICE: 100% quiet even when called or asked, until told "تكلم" ──
       if (isVoiceSilenced(guild.id)) {
         if (matchUnsilenceCommand(strippedCmd) || matchUnsilenceCommand(normalized)) {
           const mutedBy = getVoiceSilencedBy(guild.id);
@@ -1107,60 +1094,27 @@ function createBotClient(
 
       const isOwnerEarly = isCallerBotMaster(message.author.id, message.author.username);
 
-      // Owner-only power state control ("تيرو انطفي" / "اسكت ولا تتكلم حتى معي" / "اشتغل")
-      const sleepCmd =
-        !message.author.bot && message.content ? matchSleepCommand(message.content) : null;
-
-      // While powered off / sleeping, ignore EVERYONE INCLUDING the creator ياسين until he says "اشتغل"
-      if (isBotSleeping()) {
-        if (isOwnerEarly && sleepCmd === 'wake') {
-          setBotSleepMode(false, discordClient);
-          unsilenceChannelAndVoice(message.guild?.id, message.channel.id, message.author.id);
+      // Owner-only power state control ("تيرو اطفا" / "اشتغل")
+      if (!message.author.bot && message.content) {
+        const sleepCmd = matchSleepCommand(message.content);
+        if (sleepCmd && isOwnerEarly) {
+          setBotSleepMode(sleepCmd === 'sleep', discordClient);
           await message
             .reply({
-              content: '⚡ اشتغلت ورجعت لوضع الأونلاين! آمرني.',
+              content:
+                sleepCmd === 'sleep'
+                  ? '😴 تم إطفاء تيرو ووضعه على وضع التخفي. لن أرد على أي مستخدم غيرك حتى تقول **"اشتغل"**.'
+                  : '⚡ عدت للعمل! تيرو متصل وجاهز لخدمة الجميع من جديد.',
               allowedMentions: { parse: [] },
             })
             .catch(() => {});
+          return;
         }
-        return;
       }
 
-      if (sleepCmd === 'sleep' && isOwnerEarly) {
-        setBotSleepMode(true, discordClient);
-        await message
-          .reply({
-            content: '😴 تم، انطفيت وما راح أتكلم مع أي أحد (ولا حتى معك) لين تقولي **"اشتغل"**.',
-            allowedMentions: { parse: [] },
-          })
-          .catch(() => {});
+      // While sleeping, ignore ALL users & commands except the owner
+      if (isBotSleeping() && !isOwnerEarly) {
         return;
-      }
-
-      // Immediately ignore users blocked by Tiro / creator ياسين across ALL zero-token commands, DMs, and servers
-      if (!message.author.bot && !isOwnerEarly && isUserBlockedByTiro(message.author.id, message.author.username)) {
-        return;
-      }
-
-      // Passively capture explicit likes/favorites/dislikes shared anywhere (DM or server) into persistent persona memory
-      if (
-        !message.author.bot &&
-        message.content &&
-        /(?:أحب|احب|بحب|أعشق|اعشق|أفضل|افضل|مفضل|ما\s*أحب|ما\s*احب|أكره|اكره|هوايت|i\s+love|i\s+like|my\s+favorite|i\s+hate|i\s+dislike)/i.test(
-          message.content
-        )
-      ) {
-        try {
-          observeUserMessageForPersona(
-            message.author.id,
-            message.content,
-            message.author.username,
-            message.member?.displayName || message.author.globalName || null,
-            { skipInteractionIncrement: true }
-          );
-        } catch {
-          // non-fatal persona save
-        }
       }
 
       // Auto-Ban Trap Channel (instant ban on any message from non-owner/non-admin)
@@ -1594,15 +1548,9 @@ function createBotClient(
         }
         if (matchUnsilenceCommand(cleanedQuery)) {
           unsilenceChannelAndVoice(message.guild?.id, message.channel.id, message.author.id);
-          if (isOwnerEarly && matchSleepCommand(cleanedQuery) === 'wake') {
-            setBotSleepMode(false, discordClient);
-          }
           await message
             .reply({
-              content:
-                isOwnerEarly && matchSleepCommand(cleanedQuery) === 'wake'
-                  ? '⚡ اشتغلت ورجعت لوضع الأونلاين! آمرني.'
-                  : '🔊 رجعت أتكلم، آمرني!',
+              content: '🔊 رجعت أتكلم، آمرني!',
               allowedMentions: { parse: [] },
             })
             .catch(() => {});
@@ -2050,7 +1998,7 @@ export async function startDiscordBot(): Promise<void> {
     return;
   }
 
-  const token = (getSetting('discord_bot_token_override') || process.env.DISCORD_BOT_TOKEN)?.trim();
+  const token = process.env.DISCORD_BOT_TOKEN?.trim();
   if (!token) {
     console.log('[STAR VICE Discord Bot] DISCORD_BOT_TOKEN not set; bot listener waiting for secret.');
     return;
