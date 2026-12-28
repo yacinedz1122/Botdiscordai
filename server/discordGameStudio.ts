@@ -18,6 +18,8 @@ import {
 import { sendAssetToDiscordTarget } from './discordDelivery.ts';
 import { buildProceduralOpenWorldGame } from './proceduralGameFallback.ts';
 import { forgeNativeExeGame } from './tiroEngine/nativeGameForge.ts';
+import { sourceWebAssetsForGame, type WebAssetsBundle } from './tiroEngine/webAssetSourcer.ts';
+import { buildStandalonePlayableHtml } from './tiroEngine/standaloneBundler.ts';
 import {
   buildUniversalGameEngineTrainingBlock,
   buildWorldScaleDirective,
@@ -68,6 +70,20 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_discord_forge_job_logs_job
     ON discord_forge_job_logs (job_id, id ASC);
 `);
+
+// Safe migration for live 3D stage viewer & web-sourced textures/models/animations
+for (const ddl of [
+  `ALTER TABLE discord_forge_jobs ADD COLUMN stage_index INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE discord_forge_jobs ADD COLUMN web_assets_json TEXT NOT NULL DEFAULT '{}'`,
+]) {
+  try {
+    db.exec(ddl);
+  } catch {
+    // column already exists
+  }
+}
+
+const delayForgeMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export interface ForgeJobLogRow {
   id: number;
@@ -122,6 +138,8 @@ export interface ForgeJobRow {
   status: ForgeJobStatus;
   phase_note: string;
   file_count: number;
+  stage_index?: number;
+  web_assets_json?: string;
   error: string;
   created_at: string;
   updated_at: string;
@@ -459,10 +477,12 @@ function buildStarterSupportFiles(
       content: [
         '@echo off',
         `title ${blueprint.title}`,
-        'echo Launching local game server at http://localhost:4173 ...',
-        'start "" http://localhost:4173',
-        'where python >nul 2>nul && (python -m http.server 4173 & goto :eof)',
-        'npx --yes serve -l 4173 .',
+        'if exist "%~dp0PLAY_DIRECTLY.html" (',
+        '  echo Launching standalone game directly (no localhost needed)...',
+        '  start "" "%~dp0PLAY_DIRECTLY.html"',
+        '  goto :eof',
+        ')',
+        'start "" "%~dp0index.html"',
         '',
       ].join('\r\n'),
     });
@@ -474,13 +494,11 @@ function buildStarterSupportFiles(
       content: [
         '#!/usr/bin/env bash',
         'set -e',
-        'PORT=4173',
-        'echo "Starting game on http://localhost:$PORT ..."',
-        '(sleep 1 && (xdg-open "http://localhost:$PORT" 2>/dev/null || open "http://localhost:$PORT" 2>/dev/null || true)) &',
-        'if command -v python3 >/dev/null 2>&1; then',
-        '  python3 -m http.server "$PORT"',
+        'DIR="$(cd "$(dirname "$0")" && pwd)"',
+        'if [ -f "$DIR/PLAY_DIRECTLY.html" ]; then',
+        '  (xdg-open "$DIR/PLAY_DIRECTLY.html" 2>/dev/null || open "$DIR/PLAY_DIRECTLY.html" 2>/dev/null || true)',
         'else',
-        '  npx --yes serve -l "$PORT" .',
+        '  (xdg-open "$DIR/index.html" 2>/dev/null || open "$DIR/index.html" 2>/dev/null || true)',
         'fi',
         '',
       ].join('\n'),
@@ -506,7 +524,7 @@ function buildStarterSupportFiles(
       .map((p) => `- \`${p}\``)
       .join('\n');
     const runSteps = isWeb
-      ? `1. Unzip the archive.\n2. Double-click \`start_game.bat\` (Windows) or run \`./start_game.sh\` (Linux/Mac) — or run \`python3 -m http.server 4173\` inside the folder (ES modules require HTTP rather than \`file://\`).\n3. Or play instantly online via the live link sent in Discord!`
+      ? `1. Unzip the archive.\n2. Double-click \`PLAY_DIRECTLY.html\` (or \`start_game.bat\` on Windows) — runs directly with **ZERO localhost** and no server setup!\n3. The full modular source code is also included under \`src/\` and real fetched textures/models live under \`assets/\`.`
       : engineStyle === 'pygame_project'
         ? `1. Unzip the archive.\n2. Install dependencies: \`pip install -r requirements.txt\`\n3. Run \`python main.py\` (or double-click \`run_game.bat\`).`
         : `1. Unzip the archive and open \`${blueprint.entryFile}\` in your target engine/toolchain.`;
@@ -588,7 +606,11 @@ export async function synthesizeLargeMultiFileGame(params: {
   ownerId: string;
   ownerUsername: string;
   appBaseUrl: string;
-  onProgress?: (status: ForgeJobStatus, note: string, extra?: { title?: string; fileCount?: number }) => void;
+  onProgress?: (
+    status: ForgeJobStatus,
+    note: string,
+    extra?: { title?: string; fileCount?: number; stageIndex?: number; webAssetsJson?: string }
+  ) => void;
 }): Promise<{
   ok: boolean;
   project?: ForgedProject;
@@ -638,7 +660,23 @@ export async function synthesizeLargeMultiFileGame(params: {
   const scaleDirective = buildWorldScaleDirective(scaleTier);
   const baseUrl = params.appBaseUrl.replace(/\/+$/, '');
 
-  params.onProgress?.('planning', `تخطيط معمارية اللعبة (${engineStyle}) باستخدام Grok (ثم ChatGPT تلقائياً عند الحاجة)...`);
+  // ── STAGE 0→1: Bare Terrain / Ground Grid Created inside 3D Engine ──
+  params.onProgress?.(
+    'planning',
+    `🧱 المرحلة 1/5: إنشاء الأرضية والتضاريس الأساسية في محرك 3D (${engineStyle})...`,
+    { stageIndex: 1 }
+  );
+
+  // Source REAL textures (Poly Haven CC0 / Openverse / Wikimedia), 3D vehicles/models & animations from the web in parallel!
+  const webAssetsPromise: Promise<WebAssetsBundle | null> = sourceWebAssetsForGame({
+    prompt: params.prompt,
+    engineStyle,
+    onLog: (msg) => params.onProgress?.('planning', msg),
+  }).catch(() => null);
+
+  params.onProgress?.('planning', `تخطيط معمارية اللعبة (${engineStyle}) باستخدام Grok (ثم ChatGPT تلقائياً عند الحاجة)...`, {
+    stageIndex: 1,
+  });
 
   // ── STAGE 1: Architecture Blueprint (Grok -> ChatGPT -> Gemini -> Built-in Engine) ──
   let blueprint: GameBlueprint | null = null;
@@ -966,15 +1004,113 @@ CODE QUALITY RULES:
     console.warn('[TIRO Studio] Optional procedural extra asset generation skipped:', assetErr);
   }
 
-  const supportFiles = buildStarterSupportFiles(blueprint, engineStyle, existingPathSet);
-  const finalFiles = [...assembledFiles, ...extraAssets, ...supportFiles];
+  // Await web-sourced textures, 3D models/vehicles & skeletal animations
+  const webAssets = await webAssetsPromise;
+  if (webAssets) {
+    const compactWebAssets = JSON.stringify({
+      summaryAr: webAssets.summaryAr,
+      counts: webAssets.counts,
+      textures: webAssets.textures.map((t) => ({
+        slot: t.slot,
+        labelAr: t.labelAr,
+        source: t.source,
+        license: t.license,
+        dataUrl: t.dataUrl,
+      })),
+      models: webAssets.models.map((m) => ({
+        id: m.id,
+        category: m.category,
+        name: m.name,
+        labelAr: m.labelAr,
+        source: m.source,
+        url: m.url,
+        license: m.license,
+        animations: m.animations,
+      })),
+      animations: webAssets.animations.map((a) => ({
+        id: a.id,
+        name: a.name,
+        labelAr: a.labelAr,
+        source: a.source,
+        url: a.url,
+        license: a.license,
+        animations: a.animations,
+      })),
+    });
 
-  const entryExists = finalFiles.some(
+    // Live 3D viewport progression stages (so user literally watches textures -> buildings -> cars/anims -> ocean/lighting!)
+    params.onProgress?.(
+      'building',
+      `🎨 المرحلة 2/5: تطبيق التكستشرز التي جُلبت من الويب على الأرضية والطرق (${webAssets.textures.length} خامات)...`,
+      { stageIndex: 2, webAssetsJson: compactWebAssets }
+    );
+    await delayForgeMs(750);
+
+    params.onProgress?.(
+      'building',
+      '🏙️ المرحلة 3/5: رفع المباني وناطحات السحاب والطرق وتوزيع الأشجار على التضاريس...',
+      { stageIndex: 3, webAssetsJson: compactWebAssets }
+    );
+    await delayForgeMs(750);
+
+    params.onProgress?.(
+      'packaging',
+      `🚗 المرحلة 4/5: تركيب السيارات والمجسمات (${webAssets.models.length}) وحزم الأنيميشن (${webAssets.animations.length}) من الويب...`,
+      { stageIndex: 4, webAssetsJson: compactWebAssets }
+    );
+    await delayForgeMs(750);
+
+    // Save real downloaded web textures + web assets manifest directly into project ZIP!
+    for (const tex of webAssets.textures) {
+      if (!existingPathSet.has(tex.path)) {
+        extraAssets.push({ path: tex.path, content: tex.base64, encoding: 'base64' });
+        existingPathSet.add(tex.path);
+      }
+    }
+    if (!existingPathSet.has('assets/web_assets_manifest.json')) {
+      extraAssets.push({
+        path: 'assets/web_assets_manifest.json',
+        content: webAssets.manifestJson,
+        encoding: 'utf8',
+      });
+      existingPathSet.add('assets/web_assets_manifest.json');
+    }
+  }
+
+  const supportFiles = buildStarterSupportFiles(blueprint, engineStyle, existingPathSet);
+  const preBundleFiles = [...assembledFiles, ...extraAssets, ...supportFiles];
+
+  const entryExists = preBundleFiles.some(
     (f) => f.path.toLowerCase() === blueprint.entryFile.toLowerCase()
   );
   const resolvedEntry = entryExists
     ? blueprint.entryFile
-    : finalFiles.find((f) => /\.(html|py|cs|gd|cpp)$/i.test(f.path))?.path || finalFiles[0].path;
+    : preBundleFiles.find((f) => /\.(html|py|cs|gd|cpp)$/i.test(f.path))?.path || preBundleFiles[0].path;
+
+  // Build self-contained zero-localhost PLAY_DIRECTLY.html so user can double-click and play immediately!
+  let finalFiles = preBundleFiles;
+  if (/\.html?$/i.test(resolvedEntry)) {
+    const standalone = await buildStandalonePlayableHtml({
+      title: blueprint.title,
+      files: preBundleFiles,
+      entryFile: resolvedEntry,
+      webAssets: webAssets || undefined,
+    }).catch(() => null);
+    if (standalone && !preBundleFiles.some((f) => f.path === standalone.path)) {
+      finalFiles = [...preBundleFiles, standalone];
+      params.onProgress?.(
+        'packaging',
+        '⚡ تم تجميع PLAY_DIRECTLY.html المستقلة (تعمل بنقرة واحدة بدون localhost أو سيرفر محلي)!',
+        { stageIndex: 5 }
+      );
+    }
+  }
+
+  params.onProgress?.(
+    'packaging',
+    '🌊 المرحلة 5/5: تشغيل أمواج البحر والإضاءة والمهمات واللعبة الكاملة!',
+    { stageIndex: 5 }
+  );
 
   const project = createForgedProjectRecord({
     id: params.reservedProjectId,
@@ -989,7 +1125,7 @@ CODE QUALITY RULES:
     summary: blueprint.summary,
     controls: blueprint.controls,
     files: finalFiles,
-    changeNote: `بناء حزمة ملفات متكاملة في الخلفية (${finalFiles.length} ملفاً)`,
+    changeNote: `بناء حزمة لعبة كاملة (${finalFiles.length} ملفاً + أصول ويب + تشغيل بدون localhost)`,
   });
 
   const artifact = buildDownloadableArtifact(project, { forceZip: true });
@@ -1046,20 +1182,23 @@ async function deliverBackgroundGameResult(params: {
   const moreCount = Math.max(0, project.files.length - 14);
 
   const isNativeExe = project.entryFile.toLowerCase().endsWith('.exe');
+  const hasStandalone = project.files.some((f) => f.path.toLowerCase() === 'play_directly.html');
   const lines = [
     `<@${ownerId}> ✅ **جاهز! اكتمل بناء ملفات اللعبة في الخلفية (${project.files.length} ملفاً):**`,
     `🎮 **${project.title}** (\`${project.id}\` | v${project.currentVersion})`,
     isNativeExe
       ? `🖥️ **نسخة Windows حقيقية مستقلة (\`${project.entryFile}\`)** — فك الضغط وشغّل ملف \`${project.entryFile}\` مباشرة بدون localhost أو متصفح!`
-      : '',
+      : hasStandalone
+        ? `⚡ **تشغيل مباشر بدون localhost!** فك الضغط وافتح ملف **\`PLAY_DIRECTLY.html\`** مباشرة بنقرة مزدوجة (أو شغّل \`start_game.bat\`).`
+        : '',
     project.summary ? `📝 ${project.summary.slice(0, 350)}` : '',
     project.controls ? `🕹️ **التحكم:** ${project.controls.slice(0, 260)}` : '',
     '',
-    `📁 **هيكل ملفات المشروع والتكتشرز:**`,
+    `📁 **هيكل ملفات المشروع والتكستشرز والأصول:**`,
     fileTreePreview,
     moreCount > 0 ? `• ...و \`${moreCount}\` ملفات أخرى داخل الحزمة.` : '',
     '',
-    result.playUrl ? `▶️ **تشغيل مباشر في المتصفح:** ${result.playUrl}` : '',
+    result.playUrl ? `▶️ **معاينة داخل المتصفح:** ${result.playUrl}` : '',
     result.downloadUrl ? `📦 **رابط تحميل ملفات اللعبة الكامل (ZIP):** ${result.downloadUrl}` : '',
     `💡 إذا تبغى تعديل أو إضافة ميزة أو خريطة أو سلاح جديد بس قلّي: \`عدل اللعبة ...\``,
   ]
@@ -1097,8 +1236,12 @@ export async function sendExistingGameToDiscord(params: {
     .join('\n');
   const moreCount = Math.max(0, project.files.length - 12);
 
+  const hasStandalone = project.files.some((f) => f.path.toLowerCase() === 'play_directly.html');
   const lines = [
     `🎮 **لعبة جديدة من استوديو TIRO: ${project.title}** (\`${project.id}\` | v${project.currentVersion})`,
+    hasStandalone
+      ? `⚡ **تشغيل مباشر بدون localhost:** فك الضغط وافتح **\`PLAY_DIRECTLY.html\`** مباشرة بنقرة مزدوجة.`
+      : '',
     project.summary ? `📝 ${project.summary.slice(0, 320)}` : '',
     project.controls ? `🕹️ **التحكم:** ${project.controls.slice(0, 220)}` : '',
     '',
@@ -1106,7 +1249,7 @@ export async function sendExistingGameToDiscord(params: {
     fileTreePreview,
     moreCount > 0 ? `• ...و \`${moreCount}\` ملفات أخرى.` : '',
     '',
-    playUrl ? `▶️ **تشغيل مباشر:** ${playUrl}` : '',
+    playUrl ? `▶️ **معاينة مباشرة:** ${playUrl}` : '',
     `📦 **تحميل الحزمة (ZIP):** ${downloadUrl}`,
   ]
     .filter(Boolean)
@@ -1171,7 +1314,7 @@ export function launchWebStudioGameBuild(params: {
   const updateJob = (
     status: ForgeJobStatus,
     phaseNote: string,
-    extra?: { title?: string; fileCount?: number; error?: string }
+    extra?: { title?: string; fileCount?: number; stageIndex?: number; webAssetsJson?: string; error?: string }
   ) => {
     const ts = new Date().toISOString();
     const completedAt = status === 'completed' || status === 'failed' ? ts : null;
@@ -1181,6 +1324,8 @@ export function launchWebStudioGameBuild(params: {
            phase_note = ?,
            title = CASE WHEN ? != '' THEN ? ELSE title END,
            file_count = CASE WHEN ? > 0 THEN ? ELSE file_count END,
+           stage_index = CASE WHEN ? > stage_index THEN ? ELSE stage_index END,
+           web_assets_json = CASE WHEN ? != '' THEN ? ELSE web_assets_json END,
            error = CASE WHEN ? != '' THEN ? ELSE error END,
            updated_at = ?,
            completed_at = COALESCE(?, completed_at)
@@ -1192,6 +1337,10 @@ export function launchWebStudioGameBuild(params: {
       (extra?.title || '').slice(0, 140),
       extra?.fileCount || 0,
       extra?.fileCount || 0,
+      extra?.stageIndex ?? 0,
+      extra?.stageIndex ?? 0,
+      extra?.webAssetsJson || '',
+      extra?.webAssetsJson || '',
       extra?.error || '',
       (extra?.error || '').slice(0, 500),
       ts,
@@ -1297,7 +1446,7 @@ export function launchBackgroundGameBuild(params: {
   const updateJob = (
     status: ForgeJobStatus,
     phaseNote: string,
-    extra?: { title?: string; fileCount?: number; error?: string }
+    extra?: { title?: string; fileCount?: number; stageIndex?: number; webAssetsJson?: string; error?: string }
   ) => {
     const ts = new Date().toISOString();
     const completedAt = status === 'completed' || status === 'failed' ? ts : null;
@@ -1307,6 +1456,8 @@ export function launchBackgroundGameBuild(params: {
            phase_note = ?,
            title = CASE WHEN ? != '' THEN ? ELSE title END,
            file_count = CASE WHEN ? > 0 THEN ? ELSE file_count END,
+           stage_index = CASE WHEN ? > stage_index THEN ? ELSE stage_index END,
+           web_assets_json = CASE WHEN ? != '' THEN ? ELSE web_assets_json END,
            error = CASE WHEN ? != '' THEN ? ELSE error END,
            updated_at = ?,
            completed_at = COALESCE(?, completed_at)
@@ -1318,6 +1469,10 @@ export function launchBackgroundGameBuild(params: {
       (extra?.title || '').slice(0, 140),
       extra?.fileCount || 0,
       extra?.fileCount || 0,
+      extra?.stageIndex ?? 0,
+      extra?.stageIndex ?? 0,
+      extra?.webAssetsJson || '',
+      extra?.webAssetsJson || '',
       extra?.error || '',
       (extra?.error || '').slice(0, 500),
       ts,

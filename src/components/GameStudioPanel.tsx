@@ -24,6 +24,7 @@ import {
   Wand2,
 } from 'lucide-react';
 import EngineViewport3D from './EngineViewport3D';
+import LiveEngineBuilder3D from './LiveEngineBuilder3D';
 
 type StudioTab = 'build' | 'lab' | 'editor' | 'training';
 
@@ -71,6 +72,8 @@ interface ForgeJobItem {
   phase_note: string;
   file_count: number;
   error: string;
+  stage_index?: number;
+  web_assets_json?: string;
   created_at: string;
   updated_at: string;
   logs: ForgeJobLog[];
@@ -950,6 +953,24 @@ export default function GameStudioPanel() {
                           {activeJob.error}
                         </div>
                       )}
+
+                      {/* Live 3D Stage-by-Stage Builder Viewport (ground -> web textures -> buildings -> cars/anims -> ocean/lighting) */}
+                      <div className="mt-2.5">
+                        <LiveEngineBuilder3D
+                          stageIndex={
+                            activeJob.stage_index && activeJob.stage_index > 0
+                              ? activeJob.stage_index
+                              : activeJob.status === 'completed'
+                                ? 5
+                                : isRunning
+                                  ? 1
+                                  : 0
+                          }
+                          webAssetsJson={activeJob.web_assets_json}
+                          title={activeJob.title || activeJob.prompt.slice(0, 60)}
+                          isBuilding={isRunning}
+                        />
+                      </div>
 
                       {/* Full live step log feed */}
                       {activeJob.logs && activeJob.logs.length > 0 && (
