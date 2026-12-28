@@ -18,6 +18,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Send,
   Sparkles,
   Trash2,
   Wand2,
@@ -65,6 +66,7 @@ interface ForgeJobItem {
   title: string;
   prompt: string;
   engine_style: string;
+  channel_id?: string;
   status: string;
   phase_note: string;
   file_count: number;
@@ -72,6 +74,14 @@ interface ForgeJobItem {
   created_at: string;
   updated_at: string;
   logs: ForgeJobLog[];
+}
+
+interface DiscordTargetChannel {
+  id: string;
+  label: string;
+  guildId: string | null;
+  guildName: string;
+  kind: 'text' | 'announcement' | 'dm';
 }
 
 interface ProjectSummary {
@@ -199,6 +209,14 @@ export default function GameStudioPanel() {
   const [building, setBuilding] = useState(false);
   const [buildError, setBuildError] = useState('');
 
+  // Discord delivery + multi-request switcher state
+  const [discordConnected, setDiscordConnected] = useState(false);
+  const [discordTargets, setDiscordTargets] = useState<DiscordTargetChannel[]>([]);
+  const [discordChannelId, setDiscordChannelId] = useState('');
+  const [sendToDiscord, setSendToDiscord] = useState(true);
+  const [sendingProjectId, setSendingProjectId] = useState('');
+  const [activeJobId, setActiveJobId] = useState('');
+
   // Selected project / Editor state
   const [selectedProjectId, setSelectedProjectId] = useState<string>('');
   const [projectDetail, setProjectDetail] = useState<ProjectDetail | null>(null);
@@ -238,13 +256,33 @@ export default function GameStudioPanel() {
         setFormats(Array.isArray(data.formats) ? data.formats : []);
         setPresets(Array.isArray(data.presets) ? data.presets : []);
         setTrainingModules(Array.isArray(data.trainingModules) ? data.trainingModules : []);
-        setJobs(Array.isArray(data.jobs) ? data.jobs : []);
+        const nextJobs: ForgeJobItem[] = Array.isArray(data.jobs) ? data.jobs : [];
+        setJobs(nextJobs);
+        setActiveJobId((prev) => {
+          if (prev && nextJobs.some((j) => j.id === prev)) return prev;
+          return nextJobs[0]?.id || '';
+        });
         const nextProjects: ProjectSummary[] = Array.isArray(data.projects) ? data.projects : [];
         setProjects(nextProjects);
         setSelectedProjectId((prev) => {
           if (prev && nextProjects.some((p) => p.id === prev)) return prev;
           return nextProjects[0]?.id || '';
         });
+      }
+      try {
+        const dRes = await fetch('/api/discord-delivery/targets');
+        const dData = await dRes.json();
+        if (dData?.ok) {
+          const targets: DiscordTargetChannel[] = Array.isArray(dData.targets) ? dData.targets : [];
+          setDiscordConnected(Boolean(dData.connected));
+          setDiscordTargets(targets);
+          setDiscordChannelId((prev) => {
+            if (prev && targets.some((t) => t.id === prev)) return prev;
+            return targets[0]?.id || '';
+          });
+        }
+      } catch {
+        // Discord targets optional when offline
       }
     } catch {
       // keep UI usable
@@ -265,6 +303,10 @@ export default function GameStudioPanel() {
           ['queued', 'planning', 'building', 'packaging'].includes(j.status)
         );
         setJobs(data.jobs);
+        setActiveJobId((prev) => {
+          if (prev && data.jobs.some((j: ForgeJobItem) => j.id === prev)) return prev;
+          return data.jobs[0]?.id || '';
+        });
         if (hadActive && !stillActive) {
           void fetchOverview();
         }
@@ -353,13 +395,20 @@ export default function GameStudioPanel() {
           kind: 'game',
           explicitEngineStyle: engineStyle,
           worldScaleTier,
+          discordChannelId: discordChannelId || undefined,
+          sendToDiscord: Boolean(sendToDiscord && discordChannelId),
         }),
       });
       const data = await res.json();
       if (!data?.ok) {
         setBuildError(data?.error || 'تعذر بدء عملية البناء.');
       } else {
-        flashNotice('بدأت عملية البناء في الخلفية! يمكنك متابعة كل خطوة بالأسفل.');
+        if (data.jobId) setActiveJobId(data.jobId);
+        flashNotice(
+          sendToDiscord && discordChannelId
+            ? 'بدأت عملية البناء وسيتم إرسال اللعبة تلقائياً إلى ديسكورد عند الاكتمال.'
+            : 'بدأت عملية البناء في الخلفية! يمكنك متابعة كل خطوة من اللائحة.'
+        );
         void fetchJobs();
       }
     } catch {
@@ -368,6 +417,44 @@ export default function GameStudioPanel() {
       setBuilding(false);
     }
   };
+
+  const handleSendGameToDiscord = async (projectId: string) => {
+    if (!projectId || sendingProjectId) return;
+    if (!discordChannelId) {
+      flashNotice('اختر قناة أو محادثة ديسكورد أولاً.');
+      return;
+    }
+    setSendingProjectId(projectId);
+    try {
+      const res = await fetch(
+        `/api/game-studio/projects/${encodeURIComponent(projectId)}/send-discord`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ channelId: discordChannelId }),
+        }
+      );
+      const data = await res.json();
+      if (data?.ok) {
+        flashNotice(
+          data.attachedZip
+            ? 'تم إرسال اللعبة وملف ZIP مباشرة إلى ديسكورد!'
+            : 'تم إرسال رابط اللعبة وتفاصيلها إلى ديسكورد!'
+        );
+      } else {
+        flashNotice(data?.error || 'تعذر الإرسال إلى ديسكورد.');
+      }
+    } catch {
+      flashNotice('تعذر الاتصال بالخادم لإرسال اللعبة.');
+    } finally {
+      setSendingProjectId('');
+    }
+  };
+
+  const activeJob = useMemo(
+    () => jobs.find((j) => j.id === activeJobId) || jobs[0] || null,
+    [jobs, activeJobId]
+  );
 
   const handleSaveFile = useCallback(async () => {
     if (!projectDetail || !selectedFilePath || saving) return;
@@ -696,6 +783,38 @@ export default function GameStudioPanel() {
               </label>
             </div>
 
+            {/* Discord Delivery Controls */}
+            <div className="rounded-xl border border-slate-800/90 bg-[#090b10] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={sendToDiscord && discordConnected && discordTargets.length > 0}
+                    disabled={!discordConnected || discordTargets.length === 0}
+                    onChange={(e) => setSendToDiscord(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 accent-indigo-500"
+                  />
+                  <span>إرسال تلقائي إلى ديسكورد عند الاكتمال</span>
+                </label>
+                <span className={`text-[11px] ${discordConnected ? 'text-emerald-400' : 'text-slate-500'}`}>
+                  {discordConnected ? `متصل (${discordTargets.length} قناة)` : 'بوت ديسكورد غير متصل'}
+                </span>
+              </div>
+              {discordTargets.length > 0 && (
+                <select
+                  value={discordChannelId}
+                  onChange={(e) => setDiscordChannelId(e.target.value)}
+                  className="mt-2 h-9 w-full rounded-lg border border-slate-800 bg-[#0f121a] px-2.5 text-xs text-slate-100 focus:border-indigo-500/60 focus:outline-none"
+                >
+                  {discordTargets.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+
             {buildError && (
               <div className="flex items-center gap-2 rounded-lg border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs text-rose-300">
                 <AlertTriangle className="h-4 w-4 shrink-0" />
@@ -740,26 +859,72 @@ export default function GameStudioPanel() {
                 لا توجد مهام بناء مسجلة بعد. ابدأ بصناعة لعبتك من النموذج المقابل لمتابعة كل خطوة هنا.
               </div>
             ) : (
-              <div className="flex flex-col gap-3">
-                {jobs.slice(0, 8).map((job) => {
-                  const meta = statusMeta(job.status);
-                  const matchedProj = projects.find((p) => p.id === job.project_id);
+              <div className="flex min-h-0 flex-1 flex-col gap-3">
+                {/* Multi-Request Switcher List */}
+                <div className="flex flex-col gap-1">
+                  <div className="text-[11px] font-medium text-slate-400">
+                    لائحة الطلبات ({jobs.length}) — اضغط للتبديل بين أي لعبة:
+                  </div>
+                  <div className="max-h-40 space-y-1 overflow-y-auto rounded-xl border border-slate-800/80 bg-[#090b10] p-1.5">
+                    {jobs.map((job) => {
+                      const meta = statusMeta(job.status);
+                      const isSelected = activeJob?.id === job.id;
+                      const isRunning = ['queued', 'planning', 'building', 'packaging'].includes(job.status);
+                      return (
+                        <button
+                          key={job.id}
+                          onClick={() => setActiveJobId(job.id)}
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-right transition-colors ${
+                            isSelected
+                              ? 'bg-indigo-600/20 text-white ring-1 ring-inset ring-indigo-500/50'
+                              : 'text-slate-300 hover:bg-slate-800/60'
+                          }`}
+                        >
+                          <div className="flex min-w-0 items-center gap-2">
+                            {isRunning ? (
+                              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-amber-400" />
+                            ) : (
+                              <span
+                                className={`h-2 w-2 shrink-0 rounded-full ${
+                                  job.status === 'completed'
+                                    ? 'bg-emerald-400'
+                                    : job.status === 'failed'
+                                      ? 'bg-rose-400'
+                                      : 'bg-slate-500'
+                                }`}
+                              />
+                            )}
+                            <span className="truncate text-xs font-semibold">
+                              {job.title || job.prompt.slice(0, 48)}
+                            </span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2 text-[10px] tabular-nums">
+                            <span className={meta.color}>{meta.pct}%</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Active Job Live Inspector */}
+                {activeJob && (() => {
+                  const meta = statusMeta(activeJob.status);
+                  const matchedProj = projects.find((p) => p.id === activeJob.project_id);
+                  const isRunning = ['queued', 'planning', 'building', 'packaging'].includes(activeJob.status);
                   return (
-                    <article
-                      key={job.id}
-                      className="rounded-xl border border-slate-800/90 bg-[#0b0e15] p-3"
-                    >
+                    <article className="flex min-h-0 flex-1 flex-col rounded-xl border border-slate-800/90 bg-[#0b0e15] p-3">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <div className="truncate text-xs font-bold text-white">
-                            {job.title || job.prompt.slice(0, 64)}
+                            {activeJob.title || activeJob.prompt.slice(0, 68)}
                           </div>
                           <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
-                            {job.engine_style} · {job.file_count} ملف ·{' '}
+                            {activeJob.engine_style} · {activeJob.file_count} ملف ·{' '}
                             <span className={meta.color}>{meta.label}</span>
                           </div>
                         </div>
-                        {['queued', 'planning', 'building', 'packaging'].includes(job.status) && (
+                        {isRunning && (
                           <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-400" />
                         )}
                       </div>
@@ -768,9 +933,9 @@ export default function GameStudioPanel() {
                       <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
                         <div
                           className={`h-full transition-all duration-500 ${
-                            job.status === 'failed'
+                            activeJob.status === 'failed'
                               ? 'bg-rose-500'
-                              : job.status === 'completed'
+                              : activeJob.status === 'completed'
                                 ? 'bg-emerald-500'
                                 : 'bg-indigo-500'
                           }`}
@@ -778,28 +943,30 @@ export default function GameStudioPanel() {
                         />
                       </div>
 
-                      <div className="mt-1.5 text-[11px] text-slate-400">{job.phase_note}</div>
+                      <div className="mt-1.5 text-[11px] text-slate-300">{activeJob.phase_note}</div>
 
-                      {job.error && (
-                        <div className="mt-1.5 text-[11px] text-rose-400">{job.error}</div>
+                      {activeJob.error && (
+                        <div className="mt-1.5 rounded-lg border border-rose-500/30 bg-rose-950/30 p-2 text-[11px] text-rose-300">
+                          {activeJob.error}
+                        </div>
                       )}
 
-                      {/* Live step log feed */}
-                      {job.logs && job.logs.length > 0 && (
-                        <div className="mt-2 max-h-28 space-y-1 overflow-y-auto rounded-lg border border-slate-800/80 bg-[#07090d] p-2 font-mono text-[10px] text-slate-400">
-                          {job.logs.slice(-6).map((lg) => (
+                      {/* Full live step log feed */}
+                      {activeJob.logs && activeJob.logs.length > 0 && (
+                        <div className="mt-2 max-h-52 flex-1 space-y-1 overflow-y-auto rounded-lg border border-slate-800/80 bg-[#07090d] p-2 font-mono text-[10px] text-slate-400">
+                          {activeJob.logs.map((lg) => (
                             <div key={lg.id} className="flex gap-2">
                               <span className="shrink-0 text-slate-600 tabular-nums">
                                 {new Date(lg.created_at).toLocaleTimeString('en-GB', { hour12: false })}
                               </span>
                               <span className="shrink-0 text-indigo-400">[{lg.phase}]</span>
-                              <span className="truncate text-slate-300">{lg.message}</span>
+                              <span className="break-words text-slate-300">{lg.message}</span>
                             </div>
                           ))}
                         </div>
                       )}
 
-                      {job.status === 'completed' && matchedProj && (
+                      {activeJob.status === 'completed' && matchedProj && (
                         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
                           {matchedProj.isWebPlayable && (
                             <button
@@ -808,7 +975,7 @@ export default function GameStudioPanel() {
                                 setLabMode('play');
                                 setTab('lab');
                               }}
-                              className="inline-flex h-7 items-center gap-1 rounded-md bg-emerald-600 px-2.5 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                              className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md bg-emerald-600 px-2.5 text-[11px] font-semibold text-white hover:bg-emerald-500"
                             >
                               <Play className="h-3 w-3" />
                               تشغيل ومعاينة
@@ -819,23 +986,35 @@ export default function GameStudioPanel() {
                               setSelectedProjectId(matchedProj.id);
                               setTab('editor');
                             }}
-                            className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium text-slate-200 hover:border-indigo-500/60"
+                            className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium text-slate-200 hover:border-indigo-500/60"
                           >
                             <Code2 className="h-3 w-3" />
                             تعديل الكود
                           </button>
                           <a
                             href={`/api/game-studio/projects/${encodeURIComponent(matchedProj.id)}/zip`}
-                            className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium text-slate-200 hover:border-amber-500/60"
+                            className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium text-slate-200 hover:border-amber-500/60"
                           >
                             <Download className="h-3 w-3" />
                             تحميل ZIP
                           </a>
+                          <button
+                            onClick={() => void handleSendGameToDiscord(matchedProj.id)}
+                            disabled={sendingProjectId === matchedProj.id || !discordChannelId}
+                            className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md bg-sky-600 px-2.5 text-[11px] font-semibold text-white hover:bg-sky-500 disabled:opacity-45"
+                          >
+                            {sendingProjectId === matchedProj.id ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Send className="h-3 w-3" />
+                            )}
+                            إرسال لديسكورد
+                          </button>
                         </div>
                       )}
                     </article>
                   );
-                })}
+                })()}
               </div>
             )}
           </section>
@@ -893,11 +1072,24 @@ export default function GameStudioPanel() {
                       </button>
                       <a
                         href={`/api/game-studio/projects/${encodeURIComponent(p.id)}/zip`}
-                        className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium text-slate-200 hover:border-amber-500/60"
+                        className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium text-slate-200 hover:border-amber-500/60"
                       >
                         <Download className="h-3 w-3" />
                         ZIP
                       </a>
+                      <button
+                        onClick={() => void handleSendGameToDiscord(p.id)}
+                        disabled={sendingProjectId === p.id || !discordChannelId}
+                        title={discordChannelId ? 'إرسال اللعبة إلى ديسكورد' : 'بوت ديسكورد غير متصل'}
+                        className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md bg-sky-600/90 px-2.5 text-[11px] font-medium text-white hover:bg-sky-500 disabled:opacity-45"
+                      >
+                        {sendingProjectId === p.id ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Send className="h-3 w-3" />
+                        )}
+                        إرسال لديسكورد
+                      </button>
                     </div>
                   </div>
                 ))}

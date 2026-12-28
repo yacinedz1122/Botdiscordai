@@ -14,6 +14,7 @@ import {
   FolderOpen,
   ImagePlus,
   Layers,
+  ListChecks,
   Loader2,
   Lock,
   MousePointer2,
@@ -22,6 +23,7 @@ import {
   Save,
   Scissors,
   Search,
+  Send,
   Shapes,
   Sliders,
   Sparkles,
@@ -53,7 +55,39 @@ import {
   type PsTool,
 } from './photoshopTypes';
 
-type RightTab = 'layers' | 'props' | 'web' | 'thumbs' | 'fonts';
+type RightTab = 'layers' | 'props' | 'web' | 'thumbs' | 'jobs' | 'fonts';
+
+interface DiscordTargetChannel {
+  id: string;
+  label: string;
+  guildId: string | null;
+  guildName: string;
+  kind: 'text' | 'announcement' | 'dm';
+}
+
+interface ThumbJobLog {
+  id: number;
+  phase: string;
+  message: string;
+  created_at: string;
+}
+
+interface ThumbJobItem {
+  id: string;
+  title: string;
+  prompt: string;
+  status: string;
+  phase_note: string;
+  progress: number;
+  channel_id: string;
+  discord_status: string;
+  preview_data_url: string;
+  project_json: string;
+  error: string;
+  created_at: string;
+  updated_at: string;
+  logs: ThumbJobLog[];
+}
 
 interface WebImgItem {
   id: string;
@@ -439,6 +473,19 @@ export default function PhotoshopStudio() {
   const [thumbPrompt, setThumbPrompt] = useState('');
   const [generatingThumb, setGeneratingThumb] = useState(false);
 
+  // Discord delivery & live multi-request thumbnail queue
+  const [discordConnected, setDiscordConnected] = useState(false);
+  const [discordTargets, setDiscordTargets] = useState<DiscordTargetChannel[]>([]);
+  const [discordChannelId, setDiscordChannelId] = useState('');
+  const [sendThumbToDiscord, setSendThumbToDiscord] = useState(true);
+  const [sendingCanvasDiscord, setSendingCanvasDiscord] = useState(false);
+  const [sendingThumbJobId, setSendingThumbJobId] = useState('');
+  const [thumbJobs, setThumbJobs] = useState<ThumbJobItem[]>([]);
+  const [activeThumbJobId, setActiveThumbJobId] = useState('');
+  const [thumbJobPrompt, setThumbJobPrompt] = useState('');
+  const [thumbJobUseAi, setThumbJobUseAi] = useState(false);
+  const [launchingThumbJob, setLaunchingThumbJob] = useState(false);
+
   // Tiro AI command bar
   const [aiCmd, setAiCmd] = useState('');
   const [aiBusy, setAiBusy] = useState(false);
@@ -525,7 +572,23 @@ export default function PhotoshopStudio() {
     return () => window.removeEventListener('keydown', onKey);
   }, [undo, redo]);
 
-  // Load initial fonts & saved projects
+  const fetchThumbJobs = useCallback(async () => {
+    try {
+      const res = await fetch('/api/photoshop/thumbnail-jobs');
+      const data = await res.json();
+      if (data?.ok && Array.isArray(data.jobs)) {
+        setThumbJobs(data.jobs);
+        setActiveThumbJobId((prev) => {
+          if (prev && data.jobs.some((j: ThumbJobItem) => j.id === prev)) return prev;
+          return data.jobs[0]?.id || '';
+        });
+      }
+    } catch {
+      // ignore poll errors
+    }
+  }, []);
+
+  // Load initial fonts, Discord targets & thumbnail jobs
   useEffect(() => {
     injectGoogleFontLink('Lalezar', '400');
     injectGoogleFontLink('Anton', '400');
@@ -541,7 +604,40 @@ export default function PhotoshopStudio() {
         }
       })
       .catch(() => {});
-  }, []);
+    fetch('/api/discord-delivery/targets')
+      .then((r) => r.json())
+      .then((data) => {
+        if (data?.ok) {
+          const targets: DiscordTargetChannel[] = Array.isArray(data.targets) ? data.targets : [];
+          setDiscordConnected(Boolean(data.connected));
+          setDiscordTargets(targets);
+          setDiscordChannelId((prev) => {
+            if (prev && targets.some((t) => t.id === prev)) return prev;
+            return targets[0]?.id || '';
+          });
+        }
+      })
+      .catch(() => {});
+    void fetchThumbJobs();
+  }, [fetchThumbJobs]);
+
+  const hasActiveThumbJobs = useMemo(
+    () => thumbJobs.some((j) => ['queued', 'planning', 'assets', 'composing'].includes(j.status)),
+    [thumbJobs]
+  );
+
+  useEffect(() => {
+    if (!hasActiveThumbJobs) return;
+    const id = window.setInterval(() => {
+      void fetchThumbJobs();
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [hasActiveThumbJobs, fetchThumbJobs]);
+
+  const activeThumbJob = useMemo(
+    () => thumbJobs.find((j) => j.id === activeThumbJobId) || thumbJobs[0] || null,
+    [thumbJobs, activeThumbJobId]
+  );
 
   const ensureImageLoaded = useCallback((src: string) => {
     if (!src || imgCacheRef.current.has(src)) return;
@@ -958,6 +1054,144 @@ export default function PhotoshopStudio() {
       } catch {
         flash('تعذر قراءة بيانات المشروع.');
       }
+    }
+  };
+
+  // Discord delivery & live thumbnail queue actions
+  const handleSendCanvasToDiscord = async () => {
+    if (sendingCanvasDiscord) return;
+    if (!discordChannelId) {
+      setRightTab('jobs');
+      flash('اختر قناة ديسكورد أولاً من تبويب الطلبات.');
+      return;
+    }
+    setSendingCanvasDiscord(true);
+    try {
+      const off = document.createElement('canvas');
+      drawDocumentToCanvas(off, doc, imgCacheRef.current, null, false);
+      const imageDataUrl = off.toDataURL('image/png');
+      const res = await fetch('/api/photoshop/send-canvas-discord', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          channelId: discordChannelId,
+          imageDataUrl,
+          title: doc.title,
+        }),
+      });
+      const data = await res.json();
+      if (data?.ok) {
+        flash('تم إرسال التصميم الحالي مباشرة إلى ديسكورد!');
+      } else {
+        flash(data?.error || 'تعذر الإرسال إلى ديسكورد.');
+      }
+    } catch {
+      flash('تعذر الاتصال بالخادم للإرسال إلى ديسكورد.');
+    } finally {
+      setSendingCanvasDiscord(false);
+    }
+  };
+
+  const handleLaunchThumbJob = async () => {
+    const cleanPrompt = thumbJobPrompt.trim();
+    if (cleanPrompt.length < 3 || launchingThumbJob) return;
+    setLaunchingThumbJob(true);
+    try {
+      const res = await fetch('/api/photoshop/thumbnail-jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          prompt: cleanPrompt,
+          useAiBackground: thumbJobUseAi,
+          discordChannelId: discordChannelId || undefined,
+          sendToDiscord: Boolean(sendThumbToDiscord && discordChannelId),
+        }),
+      });
+      const data = await res.json();
+      if (data?.ok && data.jobId) {
+        setActiveThumbJobId(data.jobId);
+        setThumbJobPrompt('');
+        setRightTab('jobs');
+        flash('بدأ بناء الصورة المصغرة — شاهد الخطوات المباشرة بالأسفل.');
+        void fetchThumbJobs();
+      } else {
+        flash(data?.error || 'تعذر إطلاق طلب الصورة المصغرة.');
+      }
+    } catch {
+      flash('تعذر الاتصال بالخادم.');
+    } finally {
+      setLaunchingThumbJob(false);
+    }
+  };
+
+  const handleSendThumbJobToDiscord = async (jobId: string) => {
+    if (!jobId || sendingThumbJobId) return;
+    if (!discordChannelId) {
+      flash('اختر قناة ديسكورد أولاً.');
+      return;
+    }
+    setSendingThumbJobId(jobId);
+    try {
+      const res = await fetch(
+        `/api/photoshop/thumbnail-jobs/${encodeURIComponent(jobId)}/send-discord`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ channelId: discordChannelId }),
+        }
+      );
+      const data = await res.json();
+      if (data?.ok) {
+        flash('تم إرسال الصورة المصغرة إلى ديسكورد!');
+        void fetchThumbJobs();
+      } else {
+        flash(data?.error || 'تعذر إرسال الصورة المصغرة لديسكورد.');
+      }
+    } catch {
+      flash('تعذر الاتصال بالخادم.');
+    } finally {
+      setSendingThumbJobId('');
+    }
+  };
+
+  const handleLoadThumbJobToCanvas = (job: ThumbJobItem) => {
+    if (job.project_json) {
+      try {
+        const parsed = JSON.parse(job.project_json) as PsDocument;
+        commitDoc({ ...parsed, isThumbnail: true });
+        setSelectedId(parsed.layers?.[0]?.id || null);
+        flash(`تم فتح طبقات "${job.title || 'الصورة المصغرة'}" داخل المحرر!`);
+        return;
+      } catch {
+        // fallback to PNG image layer
+      }
+    }
+    if (job.preview_data_url) {
+      commitDoc((prev) => ({
+        ...prev,
+        title: job.title || prev.title,
+        isThumbnail: true,
+        layers: [
+          ...prev.layers,
+          {
+            id: makeLayerId('img'),
+            name: job.title || 'صورة مصغرة',
+            type: 'image',
+            visible: true,
+            locked: false,
+            opacity: 1,
+            blendMode: 'source-over',
+            x: prev.width / 2,
+            y: prev.height / 2,
+            width: prev.width,
+            height: prev.height,
+            rotation: 0,
+            filters: { ...DEFAULT_FILTERS },
+            src: job.preview_data_url,
+          },
+        ],
+      }));
+      flash('تمت إضافة الصورة المصغرة كطبقة على اللوحة.');
     }
   };
 
@@ -1442,6 +1676,16 @@ export default function PhotoshopStudio() {
             حفظ
           </button>
 
+          <button
+            onClick={() => void handleSendCanvasToDiscord()}
+            disabled={sendingCanvasDiscord}
+            title={discordChannelId ? 'إرسال اللوحة الحالية إلى ديسكورد' : 'اختر قناة ديسكورد من تبويب الطلبات'}
+            className="inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg bg-sky-600 px-2.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+          >
+            {sendingCanvasDiscord ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+            إرسال لديسكورد
+          </button>
+
           <div className="relative">
             <button
               onClick={() => void openProjectsMenu()}
@@ -1660,25 +1904,29 @@ export default function PhotoshopStudio() {
 
         {/* Right Docked Studio Panels */}
         <aside className="flex max-h-80 w-full shrink-0 flex-col border-t border-slate-800/80 bg-[#0d1017] md:max-h-none md:w-80 md:border-t-0 md:border-r">
-          <div className="grid shrink-0 grid-cols-5 border-b border-slate-800/80 text-[10px] font-semibold">
+          <div className="grid shrink-0 grid-cols-6 border-b border-slate-800/80 text-[10px] font-semibold">
             {[
-              { id: 'layers' as RightTab, label: 'الطبقات', icon: Layers },
-              { id: 'props' as RightTab, label: 'الخصائص', icon: Sliders },
-              { id: 'web' as RightTab, label: 'الويب', icon: Search },
+              { id: 'layers' as RightTab, label: 'طبقات', icon: Layers },
+              { id: 'props' as RightTab, label: 'خصائص', icon: Sliders },
+              { id: 'web' as RightTab, label: 'ويب', icon: Search },
               { id: 'thumbs' as RightTab, label: 'ثامبنيل', icon: Sparkles },
-              { id: 'fonts' as RightTab, label: 'الخطوط', icon: Type },
+              { id: 'jobs' as RightTab, label: 'طلبات', icon: ListChecks, dot: hasActiveThumbJobs },
+              { id: 'fonts' as RightTab, label: 'خطوط', icon: Type },
             ].map((item) => {
               const Icon = item.icon;
               return (
                 <button
                   key={item.id}
                   onClick={() => setRightTab(item.id)}
-                  className={`flex flex-col items-center gap-1 py-2 transition-colors ${
+                  className={`relative flex flex-col items-center gap-1 py-2 transition-colors ${
                     rightTab === item.id
                       ? 'border-b-2 border-indigo-500 bg-indigo-500/10 text-indigo-300'
                       : 'text-slate-400 hover:bg-slate-800/50 hover:text-slate-200'
                   }`}
                 >
+                  {item.dot && (
+                    <span className="absolute top-1.5 right-2 h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
+                  )}
                   <Icon className="h-3.5 w-3.5" />
                   <span>{item.label}</span>
                 </button>
@@ -2264,6 +2512,218 @@ export default function PhotoshopStudio() {
                     </button>
                   ))}
                 </div>
+              </div>
+            )}
+
+            {/* ── PANEL 6: LIVE THUMBNAIL BUILD QUEUE & DISCORD DELIVERY ── */}
+            {rightTab === 'jobs' && (
+              <div className="space-y-3">
+                {/* New live thumbnail request form */}
+                <div className="space-y-2 rounded-xl border border-slate-800 bg-[#090b10] p-2.5">
+                  <div className="text-[11px] font-bold text-white">طلب صورة مصغرة جديدة (بث مباشر)</div>
+                  <textarea
+                    value={thumbJobPrompt}
+                    onChange={(e) => setThumbJobPrompt(e.target.value)}
+                    rows={3}
+                    placeholder="مثال: صورة مصغرة GTA VI سيارة رياضية نيون ليلاً مع عنوان حماسي..."
+                    className="w-full resize-none rounded-lg border border-slate-700 bg-[#0f121a] p-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500/60 focus:outline-none"
+                  />
+
+                  <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={thumbJobUseAi}
+                      onChange={(e) => setThumbJobUseAi(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-amber-500"
+                    />
+                    <span>استخدام توليد خلفية AI (مسموح للصور المصغرة فقط)</span>
+                  </label>
+
+                  <div className="space-y-1.5 border-t border-slate-800/80 pt-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="flex cursor-pointer items-center gap-2 text-[11px] text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={sendThumbToDiscord && discordConnected && discordTargets.length > 0}
+                          disabled={!discordConnected || discordTargets.length === 0}
+                          onChange={(e) => setSendThumbToDiscord(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-sky-500"
+                        />
+                        <span>إرسال تلقائي لديسكورد</span>
+                      </label>
+                      <span className={`text-[10px] ${discordConnected ? 'text-emerald-400' : 'text-slate-500'}`}>
+                        {discordConnected ? 'متصل' : 'غير متصل'}
+                      </span>
+                    </div>
+                    {discordTargets.length > 0 && (
+                      <select
+                        value={discordChannelId}
+                        onChange={(e) => setDiscordChannelId(e.target.value)}
+                        className="h-8 w-full rounded-lg border border-slate-700 bg-[#0f121a] px-2 text-[11px] text-slate-100 focus:border-indigo-500/60 focus:outline-none"
+                      >
+                        {discordTargets.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+
+                  <button
+                    onClick={() => void handleLaunchThumbJob()}
+                    disabled={launchingThumbJob || thumbJobPrompt.trim().length < 3}
+                    className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-lg bg-indigo-600 px-3 text-xs font-bold text-white hover:bg-indigo-500 disabled:opacity-45"
+                  >
+                    {launchingThumbJob ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Sparkles className="h-3.5 w-3.5" />}
+                    ابدأ بناء الصورة المصغرة
+                  </button>
+                </div>
+
+                {/* Multi-request switcher list */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                    <span>لائحة الطلبات ({thumbJobs.length})</span>
+                    {hasActiveThumbJobs && <span className="text-amber-400">يعمل الآن</span>}
+                  </div>
+                  {thumbJobs.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-slate-800 p-4 text-center text-[11px] text-slate-500">
+                      لا توجد طلبات صور مصغرة بعد. أطلق طلباً بالأعلى لتشاهد بناءه خطوة بخطوة.
+                    </div>
+                  ) : (
+                    <div className="max-h-40 space-y-1 overflow-y-auto rounded-xl border border-slate-800 bg-[#090b10] p-1">
+                      {thumbJobs.map((job) => {
+                        const isSelected = activeThumbJob?.id === job.id;
+                        const isRunning = ['queued', 'planning', 'assets', 'composing'].includes(job.status);
+                        return (
+                          <button
+                            key={job.id}
+                            onClick={() => setActiveThumbJobId(job.id)}
+                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-right transition-colors ${
+                              isSelected
+                                ? 'bg-indigo-600/20 text-white ring-1 ring-inset ring-indigo-500/50'
+                                : 'text-slate-300 hover:bg-slate-800/60'
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              {isRunning ? (
+                                <Loader2 className="h-3 w-3 shrink-0 animate-spin text-amber-400" />
+                              ) : (
+                                <span
+                                  className={`h-2 w-2 shrink-0 rounded-full ${
+                                    job.status === 'completed'
+                                      ? 'bg-emerald-400'
+                                      : job.status === 'failed'
+                                        ? 'bg-rose-400'
+                                        : 'bg-slate-500'
+                                  }`}
+                                />
+                              )}
+                              <span className="truncate text-[11px] font-semibold">
+                                {job.title || job.prompt.slice(0, 32)}
+                              </span>
+                            </div>
+                            <span className="shrink-0 font-mono text-[10px] text-slate-400 tabular-nums">
+                              {job.progress}%
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Live Viewer for Active Thumbnail Job */}
+                {activeThumbJob && (
+                  <div className="space-y-2 rounded-xl border border-slate-800 bg-[#090b10] p-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-bold text-white">
+                          {activeThumbJob.title || activeThumbJob.prompt.slice(0, 40)}
+                        </div>
+                        <div className="text-[10px] text-slate-400">{activeThumbJob.phase_note}</div>
+                      </div>
+                      <span className="shrink-0 font-mono text-[11px] font-bold text-indigo-300 tabular-nums">
+                        {activeThumbJob.progress}%
+                      </span>
+                    </div>
+
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className={`h-full transition-all duration-500 ${
+                          activeThumbJob.status === 'failed'
+                            ? 'bg-rose-500'
+                            : activeThumbJob.status === 'completed'
+                              ? 'bg-emerald-500'
+                              : 'bg-indigo-500'
+                        }`}
+                        style={{ width: `${activeThumbJob.progress}%` }}
+                      />
+                    </div>
+
+                    {activeThumbJob.preview_data_url && (
+                      <div className="overflow-hidden rounded-lg border border-slate-800 bg-black">
+                        <img
+                          src={activeThumbJob.preview_data_url}
+                          alt={activeThumbJob.title || 'معاينة الصورة المصغرة'}
+                          className="aspect-video w-full object-cover"
+                        />
+                      </div>
+                    )}
+
+                    {activeThumbJob.error && (
+                      <div className="rounded-lg border border-rose-500/30 bg-rose-950/30 p-2 text-[10px] text-rose-300">
+                        {activeThumbJob.error}
+                      </div>
+                    )}
+
+                    {activeThumbJob.logs && activeThumbJob.logs.length > 0 && (
+                      <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-slate-800/80 bg-[#05070b] p-2 font-mono text-[10px] text-slate-400">
+                        {activeThumbJob.logs.map((lg) => (
+                          <div key={lg.id} className="flex gap-1.5">
+                            <span className="shrink-0 text-slate-600 tabular-nums">
+                              {new Date(lg.created_at).toLocaleTimeString('en-GB', { hour12: false })}
+                            </span>
+                            <span className="shrink-0 text-indigo-400">[{lg.phase}]</span>
+                            <span className="break-words text-slate-300">{lg.message}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {activeThumbJob.status === 'completed' && activeThumbJob.preview_data_url && (
+                      <div className="flex flex-wrap gap-1.5 pt-1">
+                        <button
+                          onClick={() => handleLoadThumbJobToCanvas(activeThumbJob)}
+                          className="inline-flex h-7 flex-1 items-center justify-center gap-1 whitespace-nowrap rounded-md bg-indigo-600 px-2 text-[11px] font-semibold text-white hover:bg-indigo-500"
+                        >
+                          <Layers className="h-3 w-3" />
+                          فتح في المحرر
+                        </button>
+                        <a
+                          href={activeThumbJob.preview_data_url}
+                          download={`${(activeThumbJob.title || 'thumbnail').replace(/[^\w\u0600-\u06FF-]+/g, '_')}.png`}
+                          className="inline-flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-md border border-slate-700 bg-slate-900 px-2 text-[11px] font-medium text-slate-200 hover:border-amber-500/60"
+                        >
+                          <Download className="h-3 w-3" />
+                          PNG
+                        </a>
+                        <button
+                          onClick={() => void handleSendThumbJobToDiscord(activeThumbJob.id)}
+                          disabled={sendingThumbJobId === activeThumbJob.id || !discordChannelId}
+                          className="inline-flex h-7 w-full items-center justify-center gap-1 whitespace-nowrap rounded-md bg-sky-600 px-2 text-[11px] font-semibold text-white hover:bg-sky-500 disabled:opacity-45"
+                        >
+                          {sendingThumbJobId === activeThumbJob.id ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Send className="h-3 w-3" />
+                          )}
+                          {activeThumbJob.discord_status === 'sent' ? 'إعادة الإرسال لديسكورد' : 'إرسال لديسكورد'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>

@@ -20,6 +20,7 @@ import { registerLifeOsRoutes } from './server/lifeOsRoutes.ts';
 import { registerForgeRoutes } from './server/discordForge.ts';
 import { registerGameStudioRoutes } from './server/gameStudioRoutes.ts';
 import { registerPhotoshopRoutes } from './server/photoshopRoutes.ts';
+import { registerDiscordDeliveryRoutes } from './server/discordDelivery.ts';
 import { registerGithubForgeWebhookRoute } from './server/discordForgeGithub.ts';
 import {
   purgeExpiredEphemeralVideos,
@@ -132,6 +133,8 @@ registerForgeRoutes(app);
 registerGameStudioRoutes(app);
 // Register TIRO Photoshop & Thumbnail Studio API routes (/api/photoshop/*)
 registerPhotoshopRoutes(app);
+// Register shared Discord delivery channel picker route (/api/discord-delivery/targets)
+registerDiscordDeliveryRoutes(app);
 registerGithubForgeWebhookRoute(app, () => {
   const raw = process.env['APP_URL'];
   return raw && raw !== 'MY_APP_URL'

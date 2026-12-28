@@ -20,6 +20,7 @@ import {
   launchWebStudioGameBuild,
   listForgeJobLogs,
   listForgeJobs,
+  sendExistingGameToDiscord,
 } from './discordGameStudio.ts';
 import {
   ENGINE_GENRE_PRESETS,
@@ -279,6 +280,8 @@ export function registerGameStudioRoutes(app: Express): void {
         explicitEngineStyle?: string;
         worldScaleTier?: string;
         preferredExtension?: string;
+        discordChannelId?: string;
+        sendToDiscord?: boolean;
       };
       const prompt = String(body.prompt || '').trim();
       if (prompt.length < 4) {
@@ -300,11 +303,38 @@ export function registerGameStudioRoutes(app: Express): void {
         ownerId: 'web_studio_owner',
         ownerUsername: 'Web Studio',
         appBaseUrl: deriveAppBaseUrl(req),
+        discordChannelId: body.discordChannelId ? String(body.discordChannelId).trim() : undefined,
+        sendToDiscord: Boolean(body.sendToDiscord),
       });
 
       res.json({ ok: true, ...launched });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to launch build';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // ── Send Existing Game Project Directly to Discord ─────────────────────────
+  app.post('/api/game-studio/projects/:id/send-discord', async (req: Request, res: Response) => {
+    try {
+      const projectId = String(req.params.id || '').trim();
+      const channelId = String((req.body || {}).channelId || '').trim();
+      if (!channelId) {
+        res.status(400).json({ ok: false, error: 'اختر قناة ديسكورد للإرسال.' });
+        return;
+      }
+      const sent = await sendExistingGameToDiscord({
+        projectId,
+        channelId,
+        appBaseUrl: deriveAppBaseUrl(req),
+      });
+      if (!sent.ok) {
+        res.status(422).json({ ok: false, error: sent.error || 'تعذر الإرسال إلى ديسكورد.' });
+        return;
+      }
+      res.json({ ok: true, messageId: sent.messageId });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Discord send failed';
       res.status(500).json({ ok: false, error: msg });
     }
   });

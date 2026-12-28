@@ -7,6 +7,7 @@ import sharp from 'sharp';
 import { db } from './db.ts';
 import { runUnifiedAi } from './aiCascade.ts';
 import { buildZipBuffer } from './discordForge.ts';
+import { sendAssetToDiscordTarget } from './discordDelivery.ts';
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS tiro_photoshop_projects (
@@ -31,7 +32,69 @@ db.exec(`
     source TEXT NOT NULL DEFAULT 'google_fonts',
     added_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS tiro_thumbnail_jobs (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    prompt TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    phase_note TEXT NOT NULL DEFAULT '',
+    progress INTEGER NOT NULL DEFAULT 0,
+    channel_id TEXT NOT NULL DEFAULT '',
+    discord_status TEXT NOT NULL DEFAULT '',
+    preview_data_url TEXT NOT NULL DEFAULT '',
+    project_json TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_tiro_thumb_jobs_time
+    ON tiro_thumbnail_jobs (created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS tiro_thumbnail_job_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    phase TEXT NOT NULL DEFAULT 'info',
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_tiro_thumb_job_logs_job
+    ON tiro_thumbnail_job_logs (job_id, id ASC);
 `);
+
+function appendThumbJobLog(jobId: string, phase: string, message: string): void {
+  try {
+    db.prepare(
+      `INSERT INTO tiro_thumbnail_job_logs (job_id, phase, message, created_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(jobId, phase.slice(0, 32), message.slice(0, 400), new Date().toISOString());
+  } catch {
+    // non-fatal
+  }
+}
+
+function listThumbJobLogs(jobId: string, limit = 60) {
+  return db
+    .prepare(
+      `SELECT id, job_id, phase, message, created_at
+       FROM tiro_thumbnail_job_logs
+       WHERE job_id = ?
+       ORDER BY id ASC
+       LIMIT ?`
+    )
+    .all(jobId, Math.max(1, Math.min(120, limit)));
+}
+
+function escapeXml(str: string): string {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
 
 export interface WebImageResult {
   id: string;
@@ -1129,5 +1192,508 @@ Return ONLY valid JSON: {"replyAr":"...","actions":[...]}`;
     const id = String(req.params.id || '').trim();
     db.prepare('DELETE FROM tiro_photoshop_projects WHERE id = ?').run(id);
     res.json({ ok: true });
+  });
+
+  // ── 9. Send Current Canvas Directly to Discord ─────────────────────────────
+  app.post('/api/photoshop/send-canvas-discord', async (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        channelId?: string;
+        imageDataUrl?: string;
+        title?: string;
+        caption?: string;
+      };
+      const channelId = String(body.channelId || '').trim();
+      const parsed = body.imageDataUrl ? parseDataUrl(body.imageDataUrl) : null;
+      if (!channelId || !parsed) {
+        res.status(400).json({ ok: false, error: 'اختر قناة ديسكورد وتأكد من صحة الصورة.' });
+        return;
+      }
+      const pngBuf = await sharp(parsed.buffer).png().toBuffer();
+      const safeName = `${sanitizeDownloadName(body.title || 'tiro_thumbnail')}.png`;
+      const content =
+        body.caption?.trim() ||
+        `🖼️ **تصميم جديد من استوديو الفوتوشوب — ${String(body.title || 'TIRO Design').slice(0, 80)}**`;
+      const sent = await sendAssetToDiscordTarget({
+        channelId,
+        content,
+        file: { buffer: pngBuf, filename: safeName },
+      });
+      if (!sent.ok) {
+        res.status(422).json({ ok: false, error: sent.error || 'تعذر الإرسال إلى ديسكورد.' });
+        return;
+      }
+      res.json({ ok: true, messageId: sent.messageId });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Discord canvas send failed';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // ── 10. Live Thumbnail Build Queue & Discord Delivery ──────────────────────
+  app.get('/api/photoshop/thumbnail-jobs', (_req: Request, res: Response) => {
+    try {
+      const rows = db
+        .prepare(
+          `SELECT id, title, prompt, status, phase_note, progress, channel_id, discord_status, preview_data_url, project_json, error, created_at, updated_at
+           FROM tiro_thumbnail_jobs
+           ORDER BY created_at DESC
+           LIMIT 25`
+        )
+        .all() as Array<Record<string, unknown>>;
+      const jobs = rows.map((r) => ({
+        ...r,
+        logs: listThumbJobLogs(String(r.id), 60),
+      }));
+      res.json({ ok: true, jobs });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to list thumbnail jobs';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/photoshop/thumbnail-jobs', (req: Request, res: Response) => {
+    const body = (req.body || {}) as {
+      prompt?: string;
+      useAiBackground?: boolean;
+      discordChannelId?: string;
+      sendToDiscord?: boolean;
+    };
+    const prompt = String(body.prompt || '').trim();
+    if (prompt.length < 3) {
+      res.status(400).json({ ok: false, error: 'اكتب وصف الصورة المصغرة المطلوبة.' });
+      return;
+    }
+
+    const jobId = `thm_${crypto.randomBytes(4).toString('hex')}`;
+    const now = new Date().toISOString();
+    const targetChannelId =
+      body.sendToDiscord && body.discordChannelId ? String(body.discordChannelId).trim() : '';
+
+    db.prepare(
+      `INSERT INTO tiro_thumbnail_jobs
+        (id, title, prompt, status, phase_note, progress, channel_id, discord_status, preview_data_url, project_json, error, created_at, updated_at)
+       VALUES (?, '', ?, 'queued', 'تمت جدولة بناء الصورة المصغرة...', 10, ?, '', '', '', '', ?, ?)`
+    ).run(jobId, prompt.slice(0, 1200), targetChannelId, now, now);
+    appendThumbJobLog(
+      jobId,
+      'queued',
+      `تم استلام طلب الصورة المصغرة${targetChannelId ? ' · إرسال تلقائي لديسكورد عند الاكتمال' : ''}`
+    );
+
+    const updateThumb = (patch: {
+      status?: string;
+      phaseNote?: string;
+      progress?: number;
+      title?: string;
+      previewDataUrl?: string;
+      projectJson?: string;
+      discordStatus?: string;
+      error?: string;
+    }) => {
+      const ts = new Date().toISOString();
+      db.prepare(
+        `UPDATE tiro_thumbnail_jobs
+         SET status = COALESCE(?, status),
+             phase_note = COALESCE(?, phase_note),
+             progress = COALESCE(?, progress),
+             title = CASE WHEN ? != '' THEN ? ELSE title END,
+             preview_data_url = CASE WHEN ? != '' THEN ? ELSE preview_data_url END,
+             project_json = CASE WHEN ? != '' THEN ? ELSE project_json END,
+             discord_status = CASE WHEN ? != '' THEN ? ELSE discord_status END,
+             error = CASE WHEN ? != '' THEN ? ELSE error END,
+             updated_at = ?
+         WHERE id = ?`
+      ).run(
+        patch.status ?? null,
+        patch.phaseNote ?? null,
+        patch.progress ?? null,
+        patch.title || '',
+        (patch.title || '').slice(0, 100),
+        patch.previewDataUrl || '',
+        patch.previewDataUrl || '',
+        patch.projectJson || '',
+        patch.projectJson || '',
+        patch.discordStatus || '',
+        patch.discordStatus || '',
+        patch.error || '',
+        (patch.error || '').slice(0, 350),
+        ts,
+        jobId
+      );
+      if (patch.phaseNote) {
+        appendThumbJobLog(jobId, patch.status || 'info', patch.phaseNote);
+      }
+    };
+
+    void (async () => {
+      try {
+        // STEP 1: Plan thumbnail concept (Grok -> ChatGPT -> Gemini, with clean fallback)
+        updateThumb({ status: 'planning', phaseNote: 'تخطيط العنوان والألوان وتكوين الصورة المصغرة...', progress: 25 });
+        let plan = {
+          title: prompt.slice(0, 42),
+          badge: 'جديد!',
+          subtitle: '',
+          searchQuery: 'neon city night gaming',
+          primaryColor: '#fde047',
+          accentColor: '#ec4899',
+          bgStart: '#0d0924',
+          bgEnd: '#831843',
+          fontFamily: 'Lalezar',
+        };
+        try {
+          const aiPlan = await runUnifiedAi({
+            providerOrder: ['grok', 'openai', 'gemini'],
+            startGeminiModel: 'gemini-3.5-flash-lite',
+            system_instruction: `You are a YouTube Thumbnail Art Director. Given a user request, output strict JSON:
+{"title":"punchy 2-5 words matching user language","badge":"short 1-2 word badge","subtitle":"short 3-6 words","searchQuery":"3-5 english keywords for dramatic web photo","primaryColor":"#fde047","accentColor":"#f97316","bgStart":"#0c0f1e","bgEnd":"#9d174d","fontFamily":"Lalezar or Cairo or Anton"}`,
+            input: prompt,
+            response_format: { type: 'text', mime_type: 'application/json' },
+            timeoutMs: 18_000,
+          });
+          const pJson = JSON.parse(aiPlan.output_text || '{}') as Partial<typeof plan>;
+          plan = {
+            title: String(pJson.title || plan.title).slice(0, 48),
+            badge: String(pJson.badge || plan.badge).slice(0, 18),
+            subtitle: String(pJson.subtitle || '').slice(0, 60),
+            searchQuery: String(pJson.searchQuery || plan.searchQuery).slice(0, 60),
+            primaryColor: /^#[0-9a-f]{6}$/i.test(String(pJson.primaryColor)) ? String(pJson.primaryColor) : plan.primaryColor,
+            accentColor: /^#[0-9a-f]{6}$/i.test(String(pJson.accentColor)) ? String(pJson.accentColor) : plan.accentColor,
+            bgStart: /^#[0-9a-f]{6}$/i.test(String(pJson.bgStart)) ? String(pJson.bgStart) : plan.bgStart,
+            bgEnd: /^#[0-9a-f]{6}$/i.test(String(pJson.bgEnd)) ? String(pJson.bgEnd) : plan.bgEnd,
+            fontFamily: String(pJson.fontFamily || 'Cairo').slice(0, 32),
+          };
+          appendThumbJobLog(jobId, 'planning', `تم التخطيط عبر ${aiPlan.provider.toUpperCase()} (${aiPlan.modelUsed}): "${plan.title}"`);
+        } catch {
+          appendThumbJobLog(jobId, 'planning', 'تم استخدام التخطيط الذكي الاحتياطي لبناء الصورة المصغرة.');
+        }
+
+        // STEP 2: Fetch background image (AI thumbnail-only if opted-in & available, otherwise real web search)
+        updateThumb({
+          status: 'assets',
+          title: plan.title,
+          phaseNote: body.useAiBackground
+            ? 'محاولة توليد خلفية ثامبنيل بالذكاء الاصطناعي...'
+            : `البحث عن خلفية عالية الدقة من الويب: "${plan.searchQuery}"`,
+          progress: 52,
+        });
+
+        let bgBuffer: Buffer | null = null;
+        let bgDataUrl = '';
+        if (body.useAiBackground && process.env.GEMINI_API_KEY) {
+          try {
+            const ai = new GoogleGenAI({
+              apiKey: process.env.GEMINI_API_KEY.trim(),
+              httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+            });
+            const interaction = await ai.interactions.create({
+              model: 'gemini-3.1-flash-lite-image',
+              input: `High-CTR dramatic YouTube thumbnail background scene, no text or watermarks, cinematic lighting: ${prompt}`,
+              response_format: { type: 'image', aspect_ratio: '16:9' },
+              store: false,
+            } as Parameters<typeof ai.interactions.create>[0]);
+            const img = (interaction as { output_image?: { data?: string; mime_type?: string } }).output_image;
+            if (img?.data) {
+              bgBuffer = Buffer.from(img.data, 'base64');
+              bgDataUrl = `data:${img.mime_type || 'image/png'};base64,${img.data}`;
+              appendThumbJobLog(jobId, 'assets', 'تم توليد خلفية الثامبنيل بالذكاء الاصطناعي بنجاح.');
+            }
+          } catch {
+            appendThumbJobLog(jobId, 'assets', 'توليد AI غير متاح بالمفتاح الحالي — جاري الجلب من صور الويب تلقائياً...');
+          }
+        }
+
+        if (!bgBuffer) {
+          const [ov, wm] = await Promise.allSettled([
+            searchOpenverseImages(plan.searchQuery, 6),
+            searchWikimediaImages(plan.searchQuery, 6),
+          ]);
+          const candidates = [
+            ...(ov.status === 'fulfilled' ? ov.value : []),
+            ...(wm.status === 'fulfilled' ? wm.value : []),
+          ];
+          for (const cand of candidates.slice(0, 5)) {
+            try {
+              const safeUrl = await validateExternalHttpUrl(cand.url);
+              if (!safeUrl) continue;
+              const imgRes = await fetch(safeUrl.toString(), {
+                headers: { 'User-Agent': 'TIRO-Photoshop-Studio/1.0' },
+                signal: AbortSignal.timeout(7000),
+              });
+              if (!imgRes.ok) continue;
+              const ct = (imgRes.headers.get('content-type') || '').toLowerCase();
+              if (!ct.startsWith('image/')) continue;
+              const arr = await imgRes.arrayBuffer();
+              if (arr.byteLength > 20_000 && arr.byteLength < 8_000_000) {
+                bgBuffer = Buffer.from(arr);
+                const resizedBg = await sharp(bgBuffer).resize(1280, 720, { fit: 'cover' }).jpeg({ quality: 82 }).toBuffer();
+                bgDataUrl = `data:image/jpeg;base64,${resizedBg.toString('base64')}`;
+                appendThumbJobLog(jobId, 'assets', `تم جلب خلفية من الويب (${cand.source}).`);
+                break;
+              }
+            } catch {
+              // try next candidate
+            }
+          }
+        }
+
+        // STEP 3: Compose final 1280x720 thumbnail PNG with sharp + SVG overlay
+        updateThumb({ status: 'composing', phaseNote: 'تجميع الطبقات والنصوص والحدود والتدرج اللوني...', progress: 78 });
+        const width = 1280;
+        const height = 720;
+        const overlaySvg = Buffer.from(
+          `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
+            <defs>
+              <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="${plan.bgStart}" stop-opacity="${bgBuffer ? '0.52' : '1'}" />
+                <stop offset="100%" stop-color="${plan.bgEnd}" stop-opacity="${bgBuffer ? '0.68' : '1'}" />
+              </linearGradient>
+              <radialGradient id="vig" cx="50%" cy="50%" r="65%">
+                <stop offset="40%" stop-color="#000000" stop-opacity="0" />
+                <stop offset="100%" stop-color="#000000" stop-opacity="0.72" />
+              </radialGradient>
+            </defs>
+            <rect width="${width}" height="${height}" fill="url(#bgGrad)" />
+            <rect width="${width}" height="${height}" fill="url(#vig)" />
+            <rect x="860" y="64" width="320" height="72" rx="18" fill="${plan.accentColor}" stroke="#ffffff" stroke-width="5" transform="rotate(-3 1020 100)" />
+            <text x="1020" y="114" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="38" font-weight="900" fill="#ffffff" transform="rotate(-3 1020 100)">${escapeXml(plan.badge)}</text>
+            <text x="640" y="365" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="88" font-weight="900" fill="${plan.primaryColor}" stroke="#000000" stroke-width="14" paint-order="stroke fill">${escapeXml(plan.title)}</text>
+            ${plan.subtitle ? `<text x="640" y="480" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="44" font-weight="800" fill="#ffffff" stroke="#000000" stroke-width="8" paint-order="stroke fill">${escapeXml(plan.subtitle)}</text>` : ''}
+          </svg>`,
+          'utf8'
+        );
+
+        let finalPng: Buffer;
+        if (bgBuffer) {
+          finalPng = await sharp(bgBuffer)
+            .resize(width, height, { fit: 'cover' })
+            .composite([{ input: overlaySvg, top: 0, left: 0 }])
+            .png({ compressionLevel: 8 })
+            .toBuffer();
+        } else {
+          finalPng = await sharp(overlaySvg).png({ compressionLevel: 8 }).toBuffer();
+        }
+        const previewDataUrl = `data:image/png;base64,${finalPng.toString('base64')}`;
+
+        // Build editable PsDocument JSON so user can open & edit every layer on the Photoshop canvas!
+        const editableDoc = {
+          title: plan.title,
+          width,
+          height,
+          isThumbnail: true,
+          bgType: 'gradient',
+          bgColor: plan.bgStart,
+          bgGradientEnd: plan.bgEnd,
+          bgGradientAngle: 135,
+          vignette: 0.45,
+          layers: [
+            ...(bgDataUrl
+              ? [
+                  {
+                    id: `lyr_bg_${jobId}`,
+                    name: 'خلفية الصورة المصغرة',
+                    type: 'image',
+                    visible: true,
+                    locked: false,
+                    opacity: 0.85,
+                    blendMode: 'source-over',
+                    x: 640,
+                    y: 360,
+                    width: 1280,
+                    height: 720,
+                    rotation: 0,
+                    filters: { brightness: 100, contrast: 112, saturate: 120, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+                    src: bgDataUrl,
+                  },
+                ]
+              : []),
+            {
+              id: `lyr_badge_${jobId}`,
+              name: 'شارة',
+              type: 'shape',
+              visible: true,
+              locked: false,
+              opacity: 1,
+              blendMode: 'source-over',
+              x: 1020,
+              y: 100,
+              width: 280,
+              height: 68,
+              rotation: -3,
+              filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+              shape: 'badge',
+              fillColor: plan.accentColor,
+              borderColor: '#ffffff',
+              borderWidth: 4,
+              borderRadius: 16,
+            },
+            {
+              id: `lyr_btxt_${jobId}`,
+              name: 'نص الشارة',
+              type: 'text',
+              visible: true,
+              locked: false,
+              opacity: 1,
+              blendMode: 'source-over',
+              x: 1020,
+              y: 100,
+              width: 260,
+              height: 54,
+              rotation: -3,
+              filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+              text: plan.badge,
+              fontFamily: 'Cairo',
+              fontSize: 38,
+              fontWeight: '900',
+              color: '#ffffff',
+              strokeColor: '#000000',
+              strokeWidth: 4,
+              shadowColor: '#000000',
+              shadowBlur: 10,
+              shadowOffsetX: 0,
+              shadowOffsetY: 3,
+              align: 'center',
+              dir: /[\u0600-\u06FF]/.test(plan.badge) ? 'rtl' : 'ltr',
+              lineHeight: 1.1,
+              letterSpacing: 0,
+            },
+            {
+              id: `lyr_title_${jobId}`,
+              name: 'العنوان الرئيسي',
+              type: 'text',
+              visible: true,
+              locked: false,
+              opacity: 1,
+              blendMode: 'source-over',
+              x: 640,
+              y: 350,
+              width: 1040,
+              height: 170,
+              rotation: -2,
+              filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+              text: plan.title,
+              fontFamily: plan.fontFamily || 'Cairo',
+              fontSize: 98,
+              fontWeight: '900',
+              color: plan.primaryColor,
+              strokeColor: '#000000',
+              strokeWidth: 15,
+              shadowColor: plan.accentColor,
+              shadowBlur: 32,
+              shadowOffsetX: 0,
+              shadowOffsetY: 8,
+              align: 'center',
+              dir: /[\u0600-\u06FF]/.test(plan.title) ? 'rtl' : 'ltr',
+              lineHeight: 1.08,
+              letterSpacing: 0,
+            },
+            ...(plan.subtitle
+              ? [
+                  {
+                    id: `lyr_sub_${jobId}`,
+                    name: 'عنوان فرعي',
+                    type: 'text',
+                    visible: true,
+                    locked: false,
+                    opacity: 1,
+                    blendMode: 'source-over',
+                    x: 640,
+                    y: 490,
+                    width: 900,
+                    height: 90,
+                    rotation: 0,
+                    filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+                    text: plan.subtitle,
+                    fontFamily: 'Tajawal',
+                    fontSize: 48,
+                    fontWeight: '900',
+                    color: '#ffffff',
+                    strokeColor: '#000000',
+                    strokeWidth: 9,
+                    shadowColor: '#000000',
+                    shadowBlur: 18,
+                    shadowOffsetX: 0,
+                    shadowOffsetY: 5,
+                    align: 'center',
+                    dir: /[\u0600-\u06FF]/.test(plan.subtitle) ? 'rtl' : 'ltr',
+                    lineHeight: 1.15,
+                    letterSpacing: 0,
+                  },
+                ]
+              : []),
+          ],
+        };
+
+        updateThumb({
+          status: 'completed',
+          phaseNote: 'اكتملت الصورة المصغرة وجاهزة للمعاينة والتعديل والإرسال!',
+          progress: 100,
+          title: plan.title,
+          previewDataUrl,
+          projectJson: JSON.stringify(editableDoc),
+        });
+
+        // STEP 4: Automatic Discord Delivery if requested
+        if (targetChannelId) {
+          appendThumbJobLog(jobId, 'discord', 'جاري إرسال الصورة المصغرة إلى ديسكورد...');
+          const sent = await sendAssetToDiscordTarget({
+            channelId: targetChannelId,
+            content: `🖼️ **صورة مصغرة جاهزة من استوديو TIRO:** ${plan.title}`,
+            file: { buffer: finalPng, filename: `${sanitizeDownloadName(plan.title)}.png` },
+          });
+          if (sent.ok) {
+            updateThumb({ discordStatus: 'sent' });
+            appendThumbJobLog(jobId, 'discord', '✅ تم إرسال الصورة المصغرة إلى ديسكورد بنجاح!');
+          } else {
+            updateThumb({ discordStatus: 'failed' });
+            appendThumbJobLog(jobId, 'discord', `⚠️ تعذر الإرسال لديسكورد: ${sent.error || 'خطأ غير معروف'}`);
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+        updateThumb({ status: 'failed', phaseNote: 'تعذر بناء الصورة المصغرة', progress: 100, error: msg });
+      }
+    })();
+
+    res.json({ ok: true, jobId });
+  });
+
+  app.post('/api/photoshop/thumbnail-jobs/:id/send-discord', async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const channelId = String((req.body || {}).channelId || '').trim();
+      const row = db
+        .prepare('SELECT id, title, preview_data_url FROM tiro_thumbnail_jobs WHERE id = ?')
+        .get(id) as { id: string; title: string; preview_data_url: string } | undefined;
+      if (!row || !row.preview_data_url) {
+        res.status(404).json({ ok: false, error: 'الصورة المصغرة غير جاهزة أو غير موجودة.' });
+        return;
+      }
+      const parsed = parseDataUrl(row.preview_data_url);
+      if (!parsed) {
+        res.status(400).json({ ok: false, error: 'بيانات الصورة غير صالحة.' });
+        return;
+      }
+      const sent = await sendAssetToDiscordTarget({
+        channelId,
+        content: `🖼️ **صورة مصغرة من استوديو TIRO:** ${row.title || 'Thumbnail'}`,
+        file: { buffer: parsed.buffer, filename: `${sanitizeDownloadName(row.title || 'thumbnail')}.png` },
+      });
+      if (!sent.ok) {
+        appendThumbJobLog(id, 'discord', `⚠️ فشل الإرسال لديسكورد: ${sent.error || 'خطأ'}`);
+        res.status(422).json({ ok: false, error: sent.error || 'تعذر الإرسال إلى ديسكورد.' });
+        return;
+      }
+      db.prepare('UPDATE tiro_thumbnail_jobs SET discord_status = ?, updated_at = ? WHERE id = ?').run(
+        'sent',
+        new Date().toISOString(),
+        id
+      );
+      appendThumbJobLog(id, 'discord', '✅ تم إرسال الصورة المصغرة إلى ديسكورد!');
+      res.json({ ok: true, messageId: sent.messageId });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Discord send failed';
+      res.status(500).json({ ok: false, error: msg });
+    }
   });
 }

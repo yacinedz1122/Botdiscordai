@@ -7,6 +7,7 @@ import {
   buildDownloadableArtifact,
   createForgedProjectRecord,
   generateForgeId,
+  getForgedProjectById,
   isWebPlayableProject,
   sanitizeArchiveEntryPath,
   sanitizeFilenameSlug,
@@ -14,6 +15,7 @@ import {
   type ForgedProject,
   type ForgeVirtualFile,
 } from './discordForge.ts';
+import { sendAssetToDiscordTarget } from './discordDelivery.ts';
 import { forgeNativeExeGame } from './tiroEngine/nativeGameForge.ts';
 import {
   buildUniversalGameEngineTrainingBlock,
@@ -1021,6 +1023,47 @@ async function deliverBackgroundGameResult(params: {
   });
 }
 
+export async function sendExistingGameToDiscord(params: {
+  projectId: string;
+  channelId: string;
+  appBaseUrl: string;
+}): Promise<{ ok: boolean; error?: string; messageId?: string }> {
+  const project = getForgedProjectById(params.projectId);
+  if (!project) {
+    return { ok: false, error: 'المشروع غير موجود.' };
+  }
+  const artifact = buildDownloadableArtifact(project, { forceZip: true });
+  const baseUrl = params.appBaseUrl.replace(/\/+$/, '');
+  const playUrl = isWebPlayableProject(project) ? `${baseUrl}/play/${project.id}/` : '';
+  const downloadUrl = `${baseUrl}/download/${project.id}.zip`;
+  const fileTreePreview = project.files
+    .slice(0, 12)
+    .map((f) => `• \`${f.path}\``)
+    .join('\n');
+  const moreCount = Math.max(0, project.files.length - 12);
+
+  const lines = [
+    `🎮 **لعبة جديدة من استوديو TIRO: ${project.title}** (\`${project.id}\` | v${project.currentVersion})`,
+    project.summary ? `📝 ${project.summary.slice(0, 320)}` : '',
+    project.controls ? `🕹️ **التحكم:** ${project.controls.slice(0, 220)}` : '',
+    '',
+    `📁 **الملفات (${project.files.length} ملف):**`,
+    fileTreePreview,
+    moreCount > 0 ? `• ...و \`${moreCount}\` ملفات أخرى.` : '',
+    '',
+    playUrl ? `▶️ **تشغيل مباشر:** ${playUrl}` : '',
+    `📦 **تحميل الحزمة (ZIP):** ${downloadUrl}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  return sendAssetToDiscordTarget({
+    channelId: params.channelId,
+    content: lines,
+    file: { buffer: artifact.buffer, filename: artifact.filename },
+  });
+}
+
 export function launchWebStudioGameBuild(params: {
   prompt: string;
   kind?: ForgeKind;
@@ -1030,6 +1073,8 @@ export function launchWebStudioGameBuild(params: {
   ownerId?: string;
   ownerUsername?: string;
   appBaseUrl: string;
+  discordChannelId?: string;
+  sendToDiscord?: boolean;
 }): {
   jobId: string;
   projectId: string;
@@ -1044,14 +1089,16 @@ export function launchWebStudioGameBuild(params: {
     params.explicitEngineStyle
   );
   const now = new Date().toISOString();
+  const targetChannelId = params.sendToDiscord && params.discordChannelId ? String(params.discordChannelId).trim() : '';
 
   db.prepare(
     `INSERT INTO discord_forge_jobs
       (id, project_id, guild_id, channel_id, owner_id, owner_username, title, prompt, kind, engine_style, status, phase_note, file_count, error, created_at, updated_at)
-     VALUES (?, ?, 'studio_web', '', ?, ?, '', ?, ?, ?, 'queued', 'تمت جدولة البناء في استوديو الموقع...', 0, '', ?, ?)`
+     VALUES (?, ?, 'studio_web', ?, ?, ?, '', ?, ?, ?, 'queued', 'تمت جدولة البناء في استوديو الموقع...', 0, '', ?, ?)`
   ).run(
     jobId,
     projectId,
+    targetChannelId,
     params.ownerId || 'web_studio_owner',
     params.ownerUsername || 'Web Studio',
     params.prompt.slice(0, 4000),
@@ -1060,7 +1107,11 @@ export function launchWebStudioGameBuild(params: {
     now,
     now
   );
-  appendForgeJobLog(jobId, 'queued', `بدء بناء لعبة جديدة بمحرك ${engineStyle} (حجم العالم: ${params.worldScaleTier || 'gta_sa'})`);
+  appendForgeJobLog(
+    jobId,
+    'queued',
+    `بدء بناء لعبة جديدة بمحرك ${engineStyle} (حجم العالم: ${params.worldScaleTier || 'gta_sa'})${targetChannelId ? ' · إرسال تلقائي لديسكورد عند الاكتمال' : ''}`
+  );
 
   const updateJob = (
     status: ForgeJobStatus,
@@ -1105,7 +1156,7 @@ export function launchWebStudioGameBuild(params: {
         worldScaleTier: params.worldScaleTier,
         reservedProjectId: projectId,
         guildId: 'studio_web',
-        channelId: '',
+        channelId: targetChannelId,
         ownerId: params.ownerId || 'web_studio_owner',
         ownerUsername: params.ownerUsername || 'Web Studio',
         appBaseUrl: params.appBaseUrl,
@@ -1121,6 +1172,20 @@ export function launchWebStudioGameBuild(params: {
             fileCount: result.project.files.length,
           }
         );
+
+        if (targetChannelId) {
+          appendForgeJobLog(jobId, 'discord', 'جاري إرسال ملفات اللعبة ورابط التشغيل إلى ديسكورد...');
+          const sent = await sendExistingGameToDiscord({
+            projectId: result.project.id,
+            channelId: targetChannelId,
+            appBaseUrl: params.appBaseUrl,
+          });
+          if (sent.ok) {
+            appendForgeJobLog(jobId, 'discord', '✅ تم إرسال اللعبة إلى قناة ديسكورد بنجاح!');
+          } else {
+            appendForgeJobLog(jobId, 'discord', `⚠️ تعذر الإرسال التلقائي لديسكورد: ${sent.error || 'خطأ غير معروف'}`);
+          }
+        }
       } else {
         updateJob('failed', 'فشل بناء ملفات اللعبة', {
           error: result.error || 'Unknown build failure',
