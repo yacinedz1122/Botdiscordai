@@ -167,6 +167,14 @@ async function bootstrap(): Promise<void> {
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`[STAR VICE] AI Life OS & Discord Bot listening on http://0.0.0.0:${PORT}`);
     void startDiscordBot();
+
+    // Render 24/7 Keep-Alive Self-Ping (prevents free-tier spin-down)
+    const selfUrl = process.env.RENDER_EXTERNAL_URL || process.env.APP_URL || '';
+    if (selfUrl) {
+      setInterval(() => {
+        fetch(`${selfUrl.replace(/\/+$/, '')}/api/health`).catch(() => {});
+      }, 14 * 60 * 1000);
+    }
   });
 }
 

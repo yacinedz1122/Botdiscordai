@@ -545,9 +545,9 @@ export async function synthesizeLargeMultiFileGame(params: {
   downloadUrl?: string;
   error?: string;
 }> {
-  const engineStyle = detectEngineStyleHint(params.prompt, params.preferredExtension);
+  let engineStyle = detectEngineStyleHint(params.prompt, params.preferredExtension);
   if (engineStyle === 'tiro_native_exe') {
-    return forgeNativeExeGame({
+    const nativeRes = (await forgeNativeExeGame({
       prompt: params.prompt,
       kind: params.kind,
       reservedProjectId: params.reservedProjectId,
@@ -557,7 +557,20 @@ export async function synthesizeLargeMultiFileGame(params: {
       ownerUsername: params.ownerUsername,
       appBaseUrl: params.appBaseUrl,
       onProgress: (status, note, extra) => params.onProgress?.(status, note, extra),
-    });
+    }).catch(() => ({ ok: false, error: 'native forge error' }))) as Awaited<
+      ReturnType<typeof forgeNativeExeGame>
+    >;
+
+    if (nativeRes.ok && nativeRes.project) {
+      return nativeRes;
+    }
+    // Seamless fallback to web 3D open-world / FPS engine if native compiler download/build encounters environment constraints
+    console.warn('[TIRO Forge] Native .exe build fell back to multi-file web 3D open-world engine.');
+    if (/(?:عالم\s*مفتوح|open[\s-]*world|gta|san\s*andreas|جراند|قراند|سيارات|قيادة|تضاريس|شوارع|مدينة|مدن|قصة)/i.test(params.prompt)) {
+      engineStyle = 'threejs_modular_openworld';
+    } else {
+      engineStyle = 'threejs_modular_fps';
+    }
   }
 
   const archGuide = buildEngineArchitectureGuide(engineStyle);
