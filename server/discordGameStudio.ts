@@ -815,8 +815,11 @@ CODE QUALITY RULES:
       }
     }
 
-    // If AI batches failed to produce a playable entry file, fall back cleanly to built-in 3D engine
-    if (generatedFilesMap.size === 0 || (!generatedFilesMap.has('index.html') && batchFailures > 0)) {
+    // If AI batches failed to produce a playable project, fall back cleanly to built-in 3D engine
+    if (
+      generatedFilesMap.size === 0 ||
+      (batchFailures > 0 && (!generatedFilesMap.has('index.html') || generatedFilesMap.size < 3))
+    ) {
       usedBuiltInFallback = true;
     }
   } catch (aiErr) {

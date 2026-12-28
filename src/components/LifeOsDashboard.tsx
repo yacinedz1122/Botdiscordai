@@ -15,6 +15,7 @@ import {
   Sparkles,
   User,
   X,
+  Youtube,
   Zap,
 } from 'lucide-react';
 import SmartHouse3D, {
@@ -23,8 +24,9 @@ import SmartHouse3D, {
 } from './SmartHouse3D';
 import GameStudioPanel from './GameStudioPanel';
 import PhotoshopStudio from './PhotoshopStudio';
+import YouTubeBotPanel from './YouTubeBotPanel';
 
-type OsMode = 'house' | 'studio' | 'photoshop' | 'discord' | 'instagram' | 'config';
+type OsMode = 'house' | 'studio' | 'photoshop' | 'discord' | 'instagram' | 'youtube' | 'config';
 
 interface GuildChannel {
   id: string;
@@ -147,7 +149,17 @@ interface LifeOsDashboardProps {
 }
 
 export default function LifeOsDashboard({ onOpenClassic }: LifeOsDashboardProps) {
-  const [mode, setMode] = useState<OsMode>('house');
+  const [mode, setMode] = useState<OsMode>(() => {
+    try {
+      const m = new URLSearchParams(window.location.search).get('mode');
+      if (m === 'studio' || m === 'photoshop' || m === 'discord' || m === 'instagram' || m === 'youtube' || m === 'config') {
+        return m;
+      }
+    } catch {
+      // ignore
+    }
+    return 'house';
+  });
   const [autoSwitch, setAutoSwitch] = useState(true);
 
   const [discordConnected, setDiscordConnected] = useState(false);
@@ -676,6 +688,19 @@ export default function LifeOsDashboard({ onOpenClassic }: LifeOsDashboardProps)
           <UnreadBadge count={badges.instagram} />
         </button>
 
+        {/* YouTube AI Comment Auto-Reply Bot */}
+        <button
+          onClick={() => setMode('youtube')}
+          title="بوت يوتيوب AI — الرد التلقائي على التعليقات"
+          className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl transition-colors ${
+            mode === 'youtube'
+              ? 'bg-red-600 text-white shadow-lg shadow-red-600/30'
+              : 'bg-[#141720] text-slate-400 hover:rounded-xl hover:bg-red-500/20 hover:text-red-300'
+          }`}
+        >
+          <Youtube className="h-5 w-5" />
+        </button>
+
         <div className="hidden h-px w-8 bg-slate-800 md:my-1 md:block" />
 
         {/* Real Discord Guild Icons quick strip on Desktop */}
@@ -749,6 +774,7 @@ export default function LifeOsDashboard({ onOpenClassic }: LifeOsDashboardProps)
               {mode === 'photoshop' && 'فوتوشوب وصانع الصور المصغرة — TIRO'}
               {mode === 'discord' && 'ديسكورد'}
               {mode === 'instagram' && 'إنستغرام DM'}
+              {mode === 'youtube' && 'بوت يوتيوب AI'}
               {mode === 'config' && 'الربط والمفاتيح'}
             </h1>
             <span className="hidden text-slate-600 sm:inline">·</span>
@@ -820,6 +846,9 @@ export default function LifeOsDashboard({ onOpenClassic }: LifeOsDashboardProps)
 
         {/* ── VIEW 0B: PHOTOSHOP & THUMBNAIL STUDIO ── */}
         {mode === 'photoshop' && <PhotoshopStudio />}
+
+        {/* ── VIEW 0C: YOUTUBE AI COMMENT BOT ── */}
+        {mode === 'youtube' && <YouTubeBotPanel />}
 
         {/* ── VIEW 1: INTERACTIVE 3D SMART HOUSE + AI RESIDENT CHAT ── */}
         {mode === 'house' && (

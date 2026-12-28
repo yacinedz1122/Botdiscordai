@@ -27,6 +27,8 @@ import {
   registerTempVideoDownloadRoute,
 } from './server/discordVideoDownloader.ts';
 import { markStaleForgeJobsOnBoot } from './server/discordGameStudio.ts';
+import { registerYouTubeRoutes } from './server/youtubeRoutes.ts';
+import { startYouTubeBotLoop } from './server/youtubeBot.ts';
 
 const app = express();
 app.use(express.json({ limit: '25mb' }));
@@ -135,6 +137,8 @@ registerGameStudioRoutes(app);
 registerPhotoshopRoutes(app);
 // Register shared Discord delivery channel picker route (/api/discord-delivery/targets)
 registerDiscordDeliveryRoutes(app);
+// Register YouTube AI Comment Auto-Reply Bot routes (/api/youtube-bot/*)
+registerYouTubeRoutes(app);
 registerGithubForgeWebhookRoute(app, () => {
   const raw = process.env['APP_URL'];
   return raw && raw !== 'MY_APP_URL'
@@ -145,6 +149,7 @@ registerGithubForgeWebhookRoute(app, () => {
 registerTempVideoDownloadRoute(app);
 purgeExpiredEphemeralVideos();
 markStaleForgeJobsOnBoot();
+startYouTubeBotLoop();
 
 // Plain text heartbeat for uptime monitors
 app.get('/status', (_req, res) => {

@@ -62,6 +62,20 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_tiro_thumb_job_logs_job
     ON tiro_thumbnail_job_logs (job_id, id ASC);
+
+  CREATE TABLE IF NOT EXISTS tiro_thumbnail_snapshots (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    step_index INTEGER NOT NULL,
+    phase TEXT NOT NULL DEFAULT 'build',
+    label TEXT NOT NULL,
+    project_json TEXT NOT NULL,
+    preview_data_url TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_tiro_thumb_snapshots_job
+    ON tiro_thumbnail_snapshots (job_id, step_index ASC);
 `);
 
 // Safe migration for YouTube reference comparison & self-critique columns
@@ -77,6 +91,8 @@ for (const ddl of [
   }
 }
 
+const delayMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
 function appendThumbJobLog(jobId: string, phase: string, message: string): void {
   try {
     db.prepare(
@@ -86,6 +102,36 @@ function appendThumbJobLog(jobId: string, phase: string, message: string): void 
   } catch {
     // non-fatal
   }
+}
+
+function saveThumbSnapshot(
+  jobId: string,
+  stepIndex: number,
+  phase: string,
+  label: string,
+  projectJson: string,
+  previewDataUrl: string
+): void {
+  try {
+    db.prepare(
+      `INSERT INTO tiro_thumbnail_snapshots (job_id, step_index, phase, label, project_json, preview_data_url, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(jobId, stepIndex, phase.slice(0, 32), label.slice(0, 180), projectJson, previewDataUrl, new Date().toISOString());
+  } catch {
+    // non-fatal
+  }
+}
+
+function listThumbSnapshots(jobId: string, limit = 24) {
+  return db
+    .prepare(
+      `SELECT id, job_id, step_index, phase, label, project_json, preview_data_url, created_at
+       FROM tiro_thumbnail_snapshots
+       WHERE job_id = ?
+       ORDER BY step_index ASC, id ASC
+       LIMIT ?`
+    )
+    .all(jobId, Math.max(1, Math.min(40, limit)));
 }
 
 function listThumbJobLogs(jobId: string, limit = 60) {
@@ -626,6 +672,8 @@ interface YouTubeRefThumb {
 interface CharacterAsset {
   name: string;
   query: string;
+  rawBuffer: Buffer;
+  rawDataUrl: string;
   cutoutPng: Buffer;
   glowPng: Buffer;
   cutoutDataUrl: string;
@@ -921,10 +969,19 @@ async function fetchCharacterCutout(
       const cut = await createCutoutAndGlow(buf, glowColor, 540);
       if (!cut) continue;
       usedUrls.add(cand.url);
-      const compactCut = await sharp(cut.cutoutPng).resize({ height: 520, fit: 'inside' }).png({ compressionLevel: 8 }).toBuffer();
+      const compactRaw = await sharp(buf)
+        .resize({ height: 520, fit: 'inside', withoutEnlargement: true })
+        .jpeg({ quality: 80 })
+        .toBuffer();
+      const compactCut = await sharp(cut.cutoutPng)
+        .resize({ height: 520, fit: 'inside' })
+        .png({ compressionLevel: 8 })
+        .toBuffer();
       return {
         name,
         query: searchQuery,
+        rawBuffer: compactRaw,
+        rawDataUrl: `data:image/jpeg;base64,${compactRaw.toString('base64')}`,
         cutoutPng: cut.cutoutPng,
         glowPng: cut.glowPng,
         cutoutDataUrl: `data:image/png;base64,${compactCut.toString('base64')}`,
@@ -943,8 +1000,16 @@ async function renderThumbnailComposition(opts: {
   bgBuffer: Buffer | null;
   bgDataUrl: string;
   characters: CharacterAsset[];
+  stage?: {
+    showFx?: boolean;
+    showText?: boolean;
+    characterModes?: Array<'raw' | 'cutout'>;
+  };
 }): Promise<{ pngBuffer: Buffer; previewDataUrl: string; editableDoc: Record<string, unknown> }> {
   const { jobId, plan, bgBuffer, bgDataUrl, characters } = opts;
+  const showFx = opts.stage?.showFx !== false;
+  const showText = opts.stage?.showText !== false;
+  const charModes = opts.stage?.characterModes || [];
   const W = 1280;
   const H = 720;
 
@@ -954,10 +1019,10 @@ async function renderThumbnailComposition(opts: {
     basePng = await sharp(bgBuffer)
       .resize(W, H, { fit: 'cover' })
       .modulate({
-        saturation: Math.max(0.8, Math.min(2.0, plan.extras.satBoost)),
+        saturation: Math.max(0.8, Math.min(2.0, showFx ? plan.extras.satBoost : 1.05)),
         brightness: 0.96,
       })
-      .linear(Math.max(1.0, Math.min(1.45, plan.extras.contrastBoost)), -10)
+      .linear(Math.max(1.0, Math.min(1.45, showFx ? plan.extras.contrastBoost : 1.02)), showFx ? -10 : 0)
       .png()
       .toBuffer();
   } else {
@@ -969,7 +1034,7 @@ async function renderThumbnailComposition(opts: {
   }
 
   // Atmospheric gradient + extra effects behind characters
-  const speedlinesSvg = plan.extras.speedlines
+  const speedlinesSvg = showFx && plan.extras.speedlines
     ? Array.from({ length: 22 })
         .map((_, idx) => {
           const angle = (idx / 22) * Math.PI * 2;
@@ -982,12 +1047,12 @@ async function renderThumbnailComposition(opts: {
         .join('')
     : '';
 
-  const starburstSvg = plan.extras.starburst
+  const starburstSvg = showFx && plan.extras.starburst
     ? `<circle cx="640" cy="360" r="380" fill="${plan.accentColor}" fill-opacity="0.28" />
        <circle cx="640" cy="360" r="210" fill="${plan.primaryColor}" fill-opacity="0.22" />`
     : '';
 
-  const lightningSvg = plan.extras.lightning
+  const lightningSvg = showFx && plan.extras.lightning
     ? `<path d="M645 0 L610 190 L665 215 L600 410 L655 435 L590 720" fill="none" stroke="${plan.primaryColor}" stroke-width="14" stroke-opacity="0.45" stroke-linejoin="round" />
        <path d="M645 0 L610 190 L665 215 L600 410 L655 435 L590 720" fill="none" stroke="#ffffff" stroke-width="5" stroke-opacity="0.9" stroke-linejoin="round" />`
     : '';
@@ -996,15 +1061,15 @@ async function renderThumbnailComposition(opts: {
     `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
       <defs>
         <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stop-color="${plan.bgStart}" stop-opacity="${bgBuffer ? '0.46' : '1'}" />
-          <stop offset="100%" stop-color="${plan.bgEnd}" stop-opacity="${bgBuffer ? '0.62' : '1'}" />
+          <stop offset="0%" stop-color="${plan.bgStart}" stop-opacity="${bgBuffer ? (showFx ? '0.46' : '0.18') : '1'}" />
+          <stop offset="100%" stop-color="${plan.bgEnd}" stop-opacity="${bgBuffer ? (showFx ? '0.62' : '0.24') : '1'}" />
         </linearGradient>
         <radialGradient id="glowLeft" cx="20%" cy="55%" r="42%">
-          <stop offset="0%" stop-color="${plan.accentColor}" stop-opacity="0.52" />
+          <stop offset="0%" stop-color="${plan.accentColor}" stop-opacity="${showFx ? '0.52' : '0.12'}" />
           <stop offset="100%" stop-color="${plan.accentColor}" stop-opacity="0" />
         </radialGradient>
         <radialGradient id="glowRight" cx="80%" cy="55%" r="42%">
-          <stop offset="0%" stop-color="${plan.primaryColor}" stop-opacity="0.45" />
+          <stop offset="0%" stop-color="${plan.primaryColor}" stop-opacity="${showFx ? '0.45' : '0.12'}" />
           <stop offset="100%" stop-color="${plan.primaryColor}" stop-opacity="0" />
         </radialGradient>
       </defs>
@@ -1068,26 +1133,42 @@ async function renderThumbnailComposition(opts: {
   for (let i = 0; i < Math.min(charCount, slots.length); i++) {
     const ch = characters[i];
     const slot = slots[i];
-    const drawH = Math.round(Math.min(620, ch.height * slot.scale));
+    const mode = charModes[i] || 'cutout';
+    const isRaw = mode === 'raw';
+    const drawH = Math.round(Math.min(isRaw ? 460 : 620, ch.height * slot.scale));
     const drawW = Math.round((ch.width / Math.max(1, ch.height)) * drawH);
     const left = Math.round(slot.cx - drawW / 2);
-    const top = Math.round(slot.bottomY - drawH + 10);
+    const top = Math.round(isRaw ? 360 - drawH / 2 : slot.bottomY - drawH + 10);
 
-    const glowBuf = await sharp(ch.glowPng)
-      .resize(drawW + 38, drawH + 38, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
-      .png()
-      .toBuffer();
-    const charBuf = await sharp(ch.cutoutPng)
-      .resize(drawW, drawH, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
-      .png()
-      .toBuffer();
-
-    composites.push({ input: glowBuf, left: Math.max(-80, left - 19), top: Math.max(-60, top - 19) });
-    composites.push({ input: charBuf, left: Math.max(-80, left), top: Math.max(-60, top) });
+    if (isRaw) {
+      const rawBuf = await sharp(ch.rawBuffer)
+        .resize(drawW, drawH, { fit: 'cover' })
+        .png()
+        .toBuffer();
+      const frameSvg = Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${drawW + 12}" height="${drawH + 12}">
+          <rect x="3" y="3" width="${drawW + 6}" height="${drawH + 6}" rx="12" fill="none" stroke="#f59e0b" stroke-width="5" stroke-dasharray="14 8" />
+        </svg>`,
+        'utf8'
+      );
+      composites.push({ input: rawBuf, left: Math.max(-80, left), top: Math.max(-60, top) });
+      composites.push({ input: frameSvg, left: Math.max(-80, left - 6), top: Math.max(-60, top - 6) });
+    } else {
+      const glowBuf = await sharp(ch.glowPng)
+        .resize(drawW + 38, drawH + 38, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
+        .png()
+        .toBuffer();
+      const charBuf = await sharp(ch.cutoutPng)
+        .resize(drawW, drawH, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
+        .png()
+        .toBuffer();
+      composites.push({ input: glowBuf, left: Math.max(-80, left - 19), top: Math.max(-60, top - 19) });
+      composites.push({ input: charBuf, left: Math.max(-80, left), top: Math.max(-60, top) });
+    }
 
     editableLayers.push({
       id: `lyr_char_${i}_${jobId}`,
-      name: `شخصية: ${ch.name}`,
+      name: isRaw ? `شخصية (قبل القص): ${ch.name}` : `شخصية (مقصوصة): ${ch.name}`,
       type: 'image',
       visible: true,
       locked: false,
@@ -1098,8 +1179,10 @@ async function renderThumbnailComposition(opts: {
       width: drawW,
       height: drawH,
       rotation: 0,
-      filters: { brightness: 105, contrast: 112, saturate: 116, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
-      src: ch.cutoutDataUrl,
+      filters: isRaw
+        ? { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 }
+        : { brightness: 105, contrast: 112, saturate: 116, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+      src: isRaw ? ch.rawDataUrl : ch.cutoutDataUrl,
     });
   }
 
@@ -1147,22 +1230,26 @@ async function renderThumbnailComposition(opts: {
       <defs>
         <radialGradient id="vig" cx="50%" cy="50%" r="68%">
           <stop offset="48%" stop-color="#000000" stop-opacity="0" />
-          <stop offset="100%" stop-color="#000000" stop-opacity="0.72" />
+          <stop offset="100%" stop-color="#000000" stop-opacity="${showFx ? '0.72' : '0.2'}" />
         </radialGradient>
         <linearGradient id="bottomShade" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="#000000" stop-opacity="0" />
-          <stop offset="100%" stop-color="#000000" stop-opacity="0.78" />
+          <stop offset="100%" stop-color="#000000" stop-opacity="${showText ? '0.78' : '0.18'}" />
         </linearGradient>
       </defs>
       <rect width="${W}" height="${H}" fill="url(#vig)" />
       <rect x="0" y="420" width="${W}" height="300" fill="url(#bottomShade)" />
-      ${sparksSvg}
-      ${arrowSvg}
-      ${vsSvg}
-      <rect x="64" y="46" width="290" height="68" rx="16" fill="${plan.accentColor}" stroke="#ffffff" stroke-width="5" transform="rotate(-3 209 80)" />
-      <text x="209" y="93" text-anchor="middle" direction="${badgeIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="32" font-weight="900" fill="#ffffff" transform="rotate(-3 209 80)">${escapeXml(plan.badge)}</text>
-      <text x="${titleCenterX}" y="${titleY}" text-anchor="middle" direction="${titleIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="${titleFontSize}" font-weight="900" fill="${plan.primaryColor}" stroke="#000000" stroke-width="16" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(plan.title)}</text>
-      ${plan.subtitle ? `<text x="${titleCenterX}" y="${Math.min(682, titleY + 84)}" text-anchor="middle" direction="${subIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="${subFontSize}" font-weight="800" fill="#ffffff" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(plan.subtitle)}</text>` : ''}
+      ${showFx ? sparksSvg : ''}
+      ${showFx ? arrowSvg : ''}
+      ${showFx ? vsSvg : ''}
+      ${
+        showText
+          ? `<rect x="64" y="46" width="290" height="68" rx="16" fill="${plan.accentColor}" stroke="#ffffff" stroke-width="5" transform="rotate(-3 209 80)" />
+             <text x="209" y="93" text-anchor="middle" direction="${badgeIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="32" font-weight="900" fill="#ffffff" transform="rotate(-3 209 80)">${escapeXml(plan.badge)}</text>
+             <text x="${titleCenterX}" y="${titleY}" text-anchor="middle" direction="${titleIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="${titleFontSize}" font-weight="900" fill="${plan.primaryColor}" stroke="#000000" stroke-width="16" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(plan.title)}</text>
+             ${plan.subtitle ? `<text x="${titleCenterX}" y="${Math.min(682, titleY + 84)}" text-anchor="middle" direction="${subIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="${subFontSize}" font-weight="800" fill="#ffffff" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(plan.subtitle)}</text>` : ''}`
+          : ''
+      }
     </svg>`,
     'utf8'
   );
@@ -1174,7 +1261,7 @@ async function renderThumbnailComposition(opts: {
     .toBuffer();
 
   // Add editable badge, VS, arrow, title & subtitle layers
-  if (plan.extras.arrow) {
+  if (showFx && plan.extras.arrow) {
     editableLayers.push({
       id: `lyr_arrow_${jobId}`,
       name: 'سهم تركيز',
@@ -1195,119 +1282,121 @@ async function renderThumbnailComposition(opts: {
       borderWidth: 6,
     });
   }
-  editableLayers.push(
-    {
-      id: `lyr_badge_${jobId}`,
-      name: 'شارة',
-      type: 'shape',
-      visible: true,
-      locked: false,
-      opacity: 1,
-      blendMode: 'source-over',
-      x: 209,
-      y: 80,
-      width: 290,
-      height: 68,
-      rotation: -3,
-      filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
-      shape: 'badge',
-      fillColor: plan.accentColor,
-      borderColor: '#ffffff',
-      borderWidth: 4,
-      borderRadius: 16,
-    },
-    {
-      id: `lyr_btxt_${jobId}`,
-      name: 'نص الشارة',
-      type: 'text',
-      visible: true,
-      locked: false,
-      opacity: 1,
-      blendMode: 'source-over',
-      x: 209,
-      y: 80,
-      width: 260,
-      height: 52,
-      rotation: -3,
-      filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
-      text: plan.badge,
-      fontFamily: 'Cairo',
-      fontSize: 34,
-      fontWeight: '900',
-      color: '#ffffff',
-      strokeColor: '#000000',
-      strokeWidth: 4,
-      shadowColor: '#000000',
-      shadowBlur: 10,
-      shadowOffsetX: 0,
-      shadowOffsetY: 3,
-      align: 'center',
-      dir: /[\u0600-\u06FF]/.test(plan.badge) ? 'rtl' : 'ltr',
-      lineHeight: 1.1,
-      letterSpacing: 0,
-    },
-    {
-      id: `lyr_title_${jobId}`,
-      name: 'العنوان الرئيسي',
-      type: 'text',
-      visible: true,
-      locked: false,
-      opacity: 1,
-      blendMode: 'source-over',
-      x: titleCenterX,
-      y: titleY - 12,
-      width: 960,
-      height: 150,
-      rotation: -1.5,
-      filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
-      text: plan.title,
-      fontFamily: plan.fontFamily || 'Lalezar',
-      fontSize: titleFontSize,
-      fontWeight: '900',
-      color: plan.primaryColor,
-      strokeColor: '#000000',
-      strokeWidth: 16,
-      shadowColor: plan.accentColor,
-      shadowBlur: 32,
-      shadowOffsetX: 0,
-      shadowOffsetY: 8,
-      align: 'center',
-      dir: /[\u0600-\u06FF]/.test(plan.title) ? 'rtl' : 'ltr',
-      lineHeight: 1.08,
-      letterSpacing: 0,
+  if (showText) {
+    editableLayers.push(
+      {
+        id: `lyr_badge_${jobId}`,
+        name: 'شارة',
+        type: 'shape',
+        visible: true,
+        locked: false,
+        opacity: 1,
+        blendMode: 'source-over',
+        x: 209,
+        y: 80,
+        width: 290,
+        height: 68,
+        rotation: -3,
+        filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+        shape: 'badge',
+        fillColor: plan.accentColor,
+        borderColor: '#ffffff',
+        borderWidth: 4,
+        borderRadius: 16,
+      },
+      {
+        id: `lyr_btxt_${jobId}`,
+        name: 'نص الشارة',
+        type: 'text',
+        visible: true,
+        locked: false,
+        opacity: 1,
+        blendMode: 'source-over',
+        x: 209,
+        y: 80,
+        width: 260,
+        height: 52,
+        rotation: -3,
+        filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+        text: plan.badge,
+        fontFamily: 'Cairo',
+        fontSize: 34,
+        fontWeight: '900',
+        color: '#ffffff',
+        strokeColor: '#000000',
+        strokeWidth: 4,
+        shadowColor: '#000000',
+        shadowBlur: 10,
+        shadowOffsetX: 0,
+        shadowOffsetY: 3,
+        align: 'center',
+        dir: /[\u0600-\u06FF]/.test(plan.badge) ? 'rtl' : 'ltr',
+        lineHeight: 1.1,
+        letterSpacing: 0,
+      },
+      {
+        id: `lyr_title_${jobId}`,
+        name: 'العنوان الرئيسي',
+        type: 'text',
+        visible: true,
+        locked: false,
+        opacity: 1,
+        blendMode: 'source-over',
+        x: titleCenterX,
+        y: titleY - 12,
+        width: 960,
+        height: 150,
+        rotation: -1.5,
+        filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+        text: plan.title,
+        fontFamily: plan.fontFamily || 'Lalezar',
+        fontSize: titleFontSize,
+        fontWeight: '900',
+        color: plan.primaryColor,
+        strokeColor: '#000000',
+        strokeWidth: 16,
+        shadowColor: plan.accentColor,
+        shadowBlur: 32,
+        shadowOffsetX: 0,
+        shadowOffsetY: 8,
+        align: 'center',
+        dir: /[\u0600-\u06FF]/.test(plan.title) ? 'rtl' : 'ltr',
+        lineHeight: 1.08,
+        letterSpacing: 0,
+      }
+    );
+    if (plan.subtitle) {
+      editableLayers.push({
+        id: `lyr_sub_${jobId}`,
+        name: 'عنوان فرعي',
+        type: 'text',
+        visible: true,
+        locked: false,
+        opacity: 1,
+        blendMode: 'source-over',
+        x: titleCenterX,
+        y: Math.min(668, titleY + 72),
+        width: 840,
+        height: 80,
+        rotation: 0,
+        filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+        text: plan.subtitle,
+        fontFamily: 'Tajawal',
+        fontSize: 42,
+        fontWeight: '900',
+        color: '#ffffff',
+        strokeColor: '#000000',
+        strokeWidth: 9,
+        shadowColor: '#000000',
+        shadowBlur: 18,
+        shadowOffsetX: 0,
+        shadowOffsetY: 5,
+        align: 'center',
+        dir: /[\u0600-\u06FF]/.test(plan.subtitle) ? 'rtl' : 'ltr',
+        lineHeight: 1.15,
+        letterSpacing: 0,
+      });
     }
-  );
-  if (plan.subtitle) {
-    editableLayers.push({
-      id: `lyr_sub_${jobId}`,
-      name: 'عنوان فرعي',
-      type: 'text',
-      visible: true,
-      locked: false,
-      opacity: 1,
-      blendMode: 'source-over',
-      x: titleCenterX,
-      y: Math.min(668, titleY + 72),
-      width: 840,
-      height: 80,
-      rotation: 0,
-      filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
-      text: plan.subtitle,
-      fontFamily: 'Tajawal',
-      fontSize: 42,
-      fontWeight: '900',
-      color: '#ffffff',
-      strokeColor: '#000000',
-      strokeWidth: 9,
-      shadowColor: '#000000',
-      shadowBlur: 18,
-      shadowOffsetX: 0,
-      shadowOffsetY: 5,
-      align: 'center',
-      dir: /[\u0600-\u06FF]/.test(plan.subtitle) ? 'rtl' : 'ltr',
-      lineHeight: 1.15,
-      letterSpacing: 0,
-    });
   }
 
   return {
@@ -2048,17 +2137,31 @@ export function registerPhotoshopRoutes(app: Express): void {
       return;
     }
 
+    // Always route full thumbnail creation requests to the live layered Photoshop builder!
+    const wantsFullThumbnailBuild =
+      /(اصنع|صمم|صمّم|سوي|سوّي|اعمل|انشئ|أنشئ|build|create|make|design)/i.test(command) &&
+      /(ثامبنيل|ثمنيل|صورة\s*مصغرة|مصغرة|thumbnail)/i.test(command);
+    if (wantsFullThumbnailBuild) {
+      res.json({
+        ok: true,
+        replyAr:
+          'تمام! راح أصنع الصورة المصغرة داخل الفوتوشوب طبقة بطبقة مباشرة: أجلب الصور من الويب، أزيل الخلفية قدامك، أحط المؤثرات والخط والنص، وأقارنها بصور يوتيوب.',
+        actions: [{ type: 'launch_photoshop_thumbnail_job', prompt: command }],
+      });
+      return;
+    }
+
     const systemPrompt = `You are TIRO Photoshop Studio Director.
 Translate the user's Arabic or English design instruction into a strict JSON object with "replyAr" (short Arabic summary) and "actions" array.
 CRITICAL POLICY:
-- NEVER propose generating an image via AI unless the user is explicitly creating a thumbnail (isThumbnailMode=${isThumbnailMode} or command explicitly says ثامبنيل / صورة مصغرة / thumbnail).
+- NEVER propose generating an image via AI directly for thumbnails! If the user asks to create/design a thumbnail, return {"type":"launch_photoshop_thumbnail_job","prompt":"the user's request"} so it is built layer-by-layer inside Photoshop (web images -> visible background removal -> FX -> font & text -> YouTube compare).
 - For all normal photos/objects/backgrounds, use "search_web_image" instead!
 Allowed action types:
 1. {"type":"resize","width":1280,"height":720}
 2. {"type":"set_background","color":"#0c0f18","gradientEnd":"#1e1b4b","gradientAngle":135}
 3. {"type":"load_font","family":"Lalezar"} (any Google Font name)
 4. {"type":"search_web_image","query":"english keywords for best web photos","autoRemoveBg":false}
-5. {"type":"generate_thumbnail_bg","prompt":"detailed english scene prompt without text"} (ONLY allowed for thumbnails!)
+5. {"type":"launch_photoshop_thumbnail_job","prompt":"full thumbnail request"}
 6. {"type":"add_text","text":"...","fontFamily":"Cairo","fontSize":84,"color":"#ffffff","strokeColor":"#000000","strokeWidth":8,"x":640,"y":360,"shadowBlur":20}
 7. {"type":"add_shape","shape":"rect"|"circle"|"arrow"|"badge","color":"#f59e0b","x":640,"y":360,"width":280,"height":90}
 8. {"type":"remove_bg_selected","tolerance":36,"feather":18}
@@ -2080,18 +2183,19 @@ Return ONLY valid JSON: {"replyAr":"...","actions":[...]}`;
         actions?: Array<Record<string, unknown>>;
       };
 
-      // Server-side guard: strip any generate_thumbnail_bg if not thumbnail mode or explicit thumbnail request
-      const explicitThumb = isThumbnailMode || /(ثامبنيل|ثمنيل|صورة\s*مصغرة|مصغرة|thumbnail)/i.test(command);
+      // Server-side guard: always convert any direct AI thumbnail bg generation into the layered Photoshop builder
       const safeActions = Array.isArray(parsed.actions)
-        ? parsed.actions.filter((a) => {
-            if (a && a.type === 'generate_thumbnail_bg' && !explicitThumb) return false;
-            return true;
+        ? parsed.actions.map((a) => {
+            if (a && a.type === 'generate_thumbnail_bg') {
+              return { type: 'launch_photoshop_thumbnail_job', prompt: command };
+            }
+            return a;
           })
         : [];
 
       res.json({
         ok: true,
-        replyAr: parsed.replyAr || 'تم تنفيذ أمر التصميم على اللوحة.',
+        replyAr: parsed.replyAr || 'تم تنفيذ أمر التصميم داخل الفوتوشوب.',
         actions: safeActions,
       });
     } catch (err) {
@@ -2229,6 +2333,17 @@ Return ONLY valid JSON: {"replyAr":"...","actions":[...]}`;
     }
   });
 
+  app.get('/api/photoshop/thumbnail-jobs/:id/snapshots', (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const snapshots = listThumbSnapshots(id, 30);
+      res.json({ ok: true, snapshots });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to load thumbnail snapshots';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
   app.post('/api/photoshop/thumbnail-jobs', (req: Request, res: Response) => {
     const body = (req.body || {}) as {
       prompt?: string;
@@ -2241,477 +2356,12 @@ Return ONLY valid JSON: {"replyAr":"...","actions":[...]}`;
       res.status(400).json({ ok: false, error: 'اكتب وصف الصورة المصغرة المطلوبة.' });
       return;
     }
-
-    const jobId = `thm_${crypto.randomBytes(4).toString('hex')}`;
-    const now = new Date().toISOString();
-    const targetChannelId =
-      body.sendToDiscord && body.discordChannelId ? String(body.discordChannelId).trim() : '';
-
-    db.prepare(
-      `INSERT INTO tiro_thumbnail_jobs
-        (id, title, prompt, status, phase_note, progress, channel_id, discord_status, preview_data_url, project_json, youtube_refs_json, critique_json, character_names_json, error, created_at, updated_at)
-       VALUES (?, '', ?, 'queued', 'تمت جدولة بناء الصورة المصغرة ومقارنتها بيوتيوب...', 8, ?, '', '', '', '[]', '{}', '[]', '', ?, ?)`
-    ).run(jobId, prompt.slice(0, 1200), targetChannelId, now, now);
-    appendThumbJobLog(
-      jobId,
-      'queued',
-      `تم استلام الطلب${targetChannelId ? ' · إرسال تلقائي لديسكورد عند الاكتمال' : ''}`
-    );
-
-    const updateThumb = (patch: {
-      status?: string;
-      phaseNote?: string;
-      progress?: number;
-      title?: string;
-      previewDataUrl?: string;
-      projectJson?: string;
-      youtubeRefsJson?: string;
-      critiqueJson?: string;
-      characterNamesJson?: string;
-      discordStatus?: string;
-      error?: string;
-    }) => {
-      const ts = new Date().toISOString();
-      db.prepare(
-        `UPDATE tiro_thumbnail_jobs
-         SET status = COALESCE(?, status),
-             phase_note = COALESCE(?, phase_note),
-             progress = COALESCE(?, progress),
-             title = CASE WHEN ? != '' THEN ? ELSE title END,
-             preview_data_url = CASE WHEN ? != '' THEN ? ELSE preview_data_url END,
-             project_json = CASE WHEN ? != '' THEN ? ELSE project_json END,
-             youtube_refs_json = CASE WHEN ? != '' THEN ? ELSE youtube_refs_json END,
-             critique_json = CASE WHEN ? != '' THEN ? ELSE critique_json END,
-             character_names_json = CASE WHEN ? != '' THEN ? ELSE character_names_json END,
-             discord_status = CASE WHEN ? != '' THEN ? ELSE discord_status END,
-             error = CASE WHEN ? != '' THEN ? ELSE error END,
-             updated_at = ?
-         WHERE id = ?`
-      ).run(
-        patch.status ?? null,
-        patch.phaseNote ?? null,
-        patch.progress ?? null,
-        patch.title || '',
-        (patch.title || '').slice(0, 100),
-        patch.previewDataUrl || '',
-        patch.previewDataUrl || '',
-        patch.projectJson || '',
-        patch.projectJson || '',
-        patch.youtubeRefsJson || '',
-        patch.youtubeRefsJson || '',
-        patch.critiqueJson || '',
-        patch.critiqueJson || '',
-        patch.characterNamesJson || '',
-        patch.characterNamesJson || '',
-        patch.discordStatus || '',
-        patch.discordStatus || '',
-        patch.error || '',
-        (patch.error || '').slice(0, 350),
-        ts,
-        jobId
-      );
-      if (patch.phaseNote) {
-        appendThumbJobLog(jobId, patch.status || 'info', patch.phaseNote);
-      }
-    };
-
-    void (async () => {
-      try {
-        // STEP 1: Art Director Plan (extract characters, mood background, YouTube search query & extras)
-        updateThumb({
-          status: 'planning',
-          phaseNote: 'تحليل الطلب وتحديد الشخصيات والخلفية المناسبة والعناصر الإضافية...',
-          progress: 16,
-        });
-
-        const hasArabicVs = /ضد|مقابل|vs|مواجهة|صراع|بين/i.test(prompt);
-        let plan: ThumbnailPlan = {
-          title: prompt.slice(0, 42),
-          badge: hasArabicVs ? 'مواجهة!' : 'جديد!',
-          subtitle: '',
-          characters: [],
-          backgroundQuery: 'dramatic cinematic fire neon background',
-          youtubeQuery: `${prompt.slice(0, 60)} thumbnail`,
-          primaryColor: '#fde047',
-          accentColor: '#ec4899',
-          bgStart: '#0c0f1e',
-          bgEnd: '#881337',
-          fontFamily: 'Lalezar',
-          hasVs: hasArabicVs,
-          extras: {
-            arrow: false,
-            sparks: true,
-            lightning: hasArabicVs,
-            speedlines: hasArabicVs,
-            starburst: true,
-            contrastBoost: 1.15,
-            satBoost: 1.24,
-            titleScale: 1.0,
-            rimGlowStrength: 1.0,
-          },
-        };
-
-        try {
-          const aiPlan = await runUnifiedAi({
-            providerOrder: ['grok', 'openai', 'gemini'],
-            startGeminiModel: 'gemini-3.5-flash-lite',
-            system_instruction: `You are a top YouTube Thumbnail Art Director.
-Analyze the user's request carefully and output ONLY strict JSON:
-{
-  "title": "punchy 2-4 words in the user's language",
-  "badge": "1-2 word hook badge in user's language",
-  "subtitle": "optional 2-5 words in user's language",
-  "characters": [{"name": "character name in user's language", "searchQuery": "exact English name for web image search"}],
-  "backgroundQuery": "4-6 English keywords for a dramatic background scene matching the prompt mood (no text)",
-  "youtubeQuery": "4-6 English or Arabic search keywords to find top competing YouTube thumbnails for this exact topic",
-  "hasVs": boolean,
-  "primaryColor": "#fde047",
-  "accentColor": "#ef4444",
-  "bgStart": "#0c0f1e",
-  "bgEnd": "#9d174d",
-  "fontFamily": "Lalezar or Cairo or Anton",
-  "arrow": boolean,
-  "sparks": boolean,
-  "lightning": boolean,
-  "speedlines": boolean,
-  "starburst": boolean
-}
-Max 3 items in characters (include every named person, hero, villain, anime/game character, car, or object the user requested). If none specified, leave characters as [].`,
-            input: prompt,
-            response_format: { type: 'text', mime_type: 'application/json' },
-            timeoutMs: 20_000,
-          });
-          const raw = JSON.parse(aiPlan.output_text || '{}') as Record<string, unknown>;
-          const charsRaw = Array.isArray(raw.characters) ? raw.characters : [];
-          const cleanChars = charsRaw
-            .map((c) => {
-              const obj = c as { name?: string; searchQuery?: string };
-              return {
-                name: String(obj.name || obj.searchQuery || '').trim().slice(0, 40),
-                searchQuery: String(obj.searchQuery || obj.name || '').trim().slice(0, 60),
-              };
-            })
-            .filter((c) => c.searchQuery.length >= 2)
-            .slice(0, 3);
-
-          plan = {
-            title: String(raw.title || plan.title).slice(0, 46),
-            badge: String(raw.badge || plan.badge).slice(0, 18),
-            subtitle: String(raw.subtitle || '').slice(0, 56),
-            characters: cleanChars,
-            backgroundQuery: String(raw.backgroundQuery || plan.backgroundQuery).slice(0, 70),
-            youtubeQuery: String(raw.youtubeQuery || prompt.slice(0, 55)).slice(0, 70),
-            primaryColor: /^#[0-9a-f]{6}$/i.test(String(raw.primaryColor)) ? String(raw.primaryColor) : plan.primaryColor,
-            accentColor: /^#[0-9a-f]{6}$/i.test(String(raw.accentColor)) ? String(raw.accentColor) : plan.accentColor,
-            bgStart: /^#[0-9a-f]{6}$/i.test(String(raw.bgStart)) ? String(raw.bgStart) : plan.bgStart,
-            bgEnd: /^#[0-9a-f]{6}$/i.test(String(raw.bgEnd)) ? String(raw.bgEnd) : plan.bgEnd,
-            fontFamily: String(raw.fontFamily || 'Lalezar').slice(0, 28),
-            hasVs: Boolean(raw.hasVs ?? hasArabicVs),
-            extras: {
-              arrow: Boolean(raw.arrow ?? false),
-              sparks: Boolean(raw.sparks ?? true),
-              lightning: Boolean(raw.lightning ?? hasArabicVs),
-              speedlines: Boolean(raw.speedlines ?? hasArabicVs),
-              starburst: Boolean(raw.starburst ?? true),
-              contrastBoost: 1.15,
-              satBoost: 1.24,
-              titleScale: 1.0,
-              rimGlowStrength: 1.0,
-            },
-          };
-          appendThumbJobLog(
-            jobId,
-            'planning',
-            `تم التخطيط عبر ${aiPlan.provider.toUpperCase()}: "${plan.title}" · الشخصيات المطلوبة: ${
-              plan.characters.length ? plan.characters.map((c) => c.name).join('، ') : 'مشهد عام'
-            }`
-          );
-        } catch {
-          // Simple heuristic character extraction fallback (splits on vs / ضد)
-          const vsParts = prompt
-            .replace(/صورة مصغرة|ثامبنيل|اصنعلي|اريد|عن|مع|في|خلفية/gi, ' ')
-            .split(/\bvs\b|ضد|مقابل/i)
-            .map((s) => s.trim())
-            .filter((s) => s.length >= 2 && s.length <= 28);
-          if (vsParts.length >= 2) {
-            plan.characters = vsParts.slice(0, 2).map((p) => ({ name: p, searchQuery: p }));
-            plan.hasVs = true;
-          }
-          plan.backgroundQuery = `${prompt.slice(0, 48)} epic dramatic lighting`;
-          appendThumbJobLog(jobId, 'planning', 'تم استخدام التخطيط الذكي الاحتياطي لاستخراج الشخصيات والمزاج.');
-        }
-
-        updateThumb({
-          title: plan.title,
-          characterNamesJson: JSON.stringify(plan.characters.map((c) => c.name)),
-        });
-
-        // STEP 2: Fetch Mood Background + Requested Characters from Web + Real YouTube Reference Thumbnails
-        updateThumb({
-          status: 'assets',
-          phaseNote: 'جلب الخلفية المناسبة والشخصيات المطلوبة وصور يوتيوب المرجعية...',
-          progress: 34,
-        });
-
-        const usedUrls = new Set<string>();
-        let bgBuffer: Buffer | null = null;
-        let bgDataUrl = '';
-
-        const fetchWebBackground = async (query: string, skip = 0): Promise<boolean> => {
-          const [ov, wm] = await Promise.allSettled([
-            searchOpenverseImages(query, 8),
-            searchWikimediaImages(query, 6),
-          ]);
-          const candidates = [
-            ...(ov.status === 'fulfilled' ? ov.value : []),
-            ...(wm.status === 'fulfilled' ? wm.value : []),
-          ].filter((c) => !usedUrls.has(c.url));
-          for (const cand of candidates.slice(skip, skip + 6)) {
-            const buf = await downloadSafeImageBuffer(cand.url, 18_000, 8_000_000);
-            if (!buf) continue;
-            try {
-              const resizedBg = await sharp(buf).resize(1280, 720, { fit: 'cover' }).jpeg({ quality: 82 }).toBuffer();
-              bgBuffer = buf;
-              bgDataUrl = `data:image/jpeg;base64,${resizedBg.toString('base64')}`;
-              usedUrls.add(cand.url);
-              appendThumbJobLog(jobId, 'assets', `تم جلب خلفية مناسبة للطلب (${cand.source}): "${query}"`);
-              return true;
-            } catch {
-              // continue
-            }
-          }
-          return false;
-        };
-
-        // Start YouTube thumbnail scraping in parallel with background & characters!
-        const ytRefsPromise = searchYouTubeThumbnails(plan.youtubeQuery, 6);
-
-        if (body.useAiBackground && process.env.GEMINI_API_KEY?.trim()) {
-          try {
-            const ai = new GoogleGenAI({
-              apiKey: process.env.GEMINI_API_KEY.trim(),
-              httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-            });
-            const interaction = await ai.interactions.create({
-              model: 'gemini-3.1-flash-lite-image',
-              input: `Dramatic cinematic YouTube thumbnail background scene matching this mood, NO text, NO letters, NO watermarks: ${plan.backgroundQuery}. Context: ${prompt}`,
-              response_format: { type: 'image', aspect_ratio: '16:9' },
-              store: false,
-            } as Parameters<typeof ai.interactions.create>[0]);
-            const img = (interaction as { output_image?: { data?: string; mime_type?: string } }).output_image;
-            if (img?.data) {
-              bgBuffer = Buffer.from(img.data, 'base64');
-              bgDataUrl = `data:${img.mime_type || 'image/png'};base64,${img.data}`;
-              appendThumbJobLog(jobId, 'assets', 'تم توليد خلفية ثامبنيل بالذكاء الاصطناعي (مسموح للصور المصغرة فقط).');
-            }
-          } catch {
-            appendThumbJobLog(jobId, 'assets', 'توليد خلفية AI غير متاح — جاري الجلب من الويب تلقائياً...');
-          }
-        }
-
-        if (!bgBuffer) {
-          await fetchWebBackground(plan.backgroundQuery, 0);
-          if (!bgBuffer) {
-            await fetchWebBackground('epic dramatic lighting dark background', 0);
-          }
-        }
-
-        // Fetch requested character cutouts with automatic background removal & rim-light glow
-        const characters: CharacterAsset[] = [];
-        for (let i = 0; i < plan.characters.length; i++) {
-          const chReq = plan.characters[i];
-          const glowCol = i % 2 === 0 ? plan.accentColor : plan.primaryColor;
-          updateThumb({
-            status: 'assets',
-            phaseNote: `جلب الشخصية "${chReq.name}" من الويب ونزع خلفيتها...`,
-            progress: Math.min(54, 38 + i * 7),
-          });
-          const asset = await fetchCharacterCutout(chReq.name, chReq.searchQuery, glowCol, usedUrls, false);
-          if (asset) {
-            characters.push(asset);
-            appendThumbJobLog(jobId, 'assets', `✅ تم جلب "${chReq.name}" ونزع الخلفية وإضافة التوهج (${asset.source}).`);
-          } else {
-            appendThumbJobLog(jobId, 'assets', `⚠️ لم يُعثر على صورة مناسبة لـ "${chReq.name}" في المحاولة الأولى.`);
-          }
-        }
-
-        // Wait for real YouTube reference thumbnails and download top 3 for comparison
-        const ytRefs = await ytRefsPromise;
-        if (ytRefs.length > 0) {
-          appendThumbJobLog(jobId, 'youtube', `تم جلب ${ytRefs.length} صورة مصغرة مرجعية من يوتيوب للمقارنة.`);
-          updateThumb({ youtubeRefsJson: JSON.stringify(ytRefs) });
-        } else {
-          appendThumbJobLog(jobId, 'youtube', 'تعذر الوصول الفوري لصفحة يوتيوب — سيتم استخدام معيار CTR التنافسي.');
-        }
-        const ytRefBuffers: Buffer[] = [];
-        for (const ref of ytRefs.slice(0, 3)) {
-          const b = await downloadSafeImageBuffer(ref.thumbnailUrl, 4_000, 3_000_000);
-          if (b) ytRefBuffers.push(b);
-        }
-
-        // STEP 3: Build Round 1 → Compare against YouTube → Auto-Fix Missing Elements (up to 3 rounds total!)
-        const appliedFixes: string[] = [];
-        let latestRender = await renderThumbnailComposition({
-          jobId,
-          plan,
-          bgBuffer,
-          bgDataUrl,
-          characters,
-        });
-        let latestCritique: ThumbnailCritique | null = null;
-
-        for (let round = 1; round <= 3; round++) {
-          updateThumb({
-            status: 'composing',
-            phaseNote:
-              round === 1
-                ? 'تجميع النسخة الأولى ومقارنتها مع صور يوتيوب...'
-                : `تطبيق التحسينات وإعادة التقييم (الجولة ${round})...`,
-            progress: Math.min(92, 58 + round * 11),
-            previewDataUrl: latestRender.previewDataUrl,
-            projectJson: JSON.stringify(latestRender.editableDoc),
-          });
-
-          const critique = await compareThumbnailWithYouTube({
-            prompt,
-            round,
-            draftPng: latestRender.pngBuffer,
-            ytRefBuffers,
-            plan,
-            charactersFound: characters.length,
-            charactersRequested: plan.characters.length,
-            hasBackground: Boolean(bgBuffer),
-            priorFixes: [...appliedFixes],
-          });
-          latestCritique = critique;
-          updateThumb({ critiqueJson: JSON.stringify(critique) });
-
-          appendThumbJobLog(
-            jobId,
-            'compare',
-            `الجولة ${round} (${critique.provider}): الدرجة ${critique.score}/100 — ${critique.summaryAr}`
-          );
-          if (critique.missing.length > 0) {
-            appendThumbJobLog(jobId, 'compare', `النواقص المرصودة: ${critique.missing.join(' | ')}`);
-          }
-
-          if (critique.passed || critique.score >= 82 || round === 3 || critique.upgradeActions.length === 0) {
-            break;
-          }
-
-          // Execute every missing fix flagged by YouTube comparison!
-          const roundChanges: string[] = [];
-          for (const action of critique.upgradeActions) {
-            if (action === 'boost_contrast' && plan.extras.contrastBoost < 1.36) {
-              plan.extras.contrastBoost = +(plan.extras.contrastBoost + 0.12).toFixed(2);
-              roundChanges.push('رفع التباين الحاد ليطابق صور يوتيوب');
-            } else if (action === 'boost_saturation' && plan.extras.satBoost < 1.65) {
-              plan.extras.satBoost = +(plan.extras.satBoost + 0.18).toFixed(2);
-              roundChanges.push('زيادة تشبع وحيوية الألوان');
-            } else if (action === 'add_arrow' && !plan.extras.arrow) {
-              plan.extras.arrow = true;
-              roundChanges.push('إضافة سهم تركيز أحمر بارز');
-            } else if (action === 'add_sparks' && !plan.extras.sparks) {
-              plan.extras.sparks = true;
-              roundChanges.push('إضافة جزيئات ولمعان سينمائي');
-            } else if (action === 'add_lightning' && !plan.extras.lightning) {
-              plan.extras.lightning = true;
-              roundChanges.push('إضافة صاعقة برق فاصلة');
-            } else if (action === 'add_speedlines' && !plan.extras.speedlines) {
-              plan.extras.speedlines = true;
-              roundChanges.push('إضافة خطوط حركة ديناميكية');
-            } else if (action === 'add_starburst' && !plan.extras.starburst) {
-              plan.extras.starburst = true;
-              roundChanges.push('إضافة توهج خلفي لإبراز العناصر');
-            } else if (action === 'add_vs_flash' && !plan.hasVs) {
-              plan.hasVs = true;
-              roundChanges.push('إضافة شارة VS درامية');
-            } else if (action === 'enlarge_title' && plan.extras.titleScale < 1.2) {
-              plan.extras.titleScale = +(plan.extras.titleScale + 0.12).toFixed(2);
-              roundChanges.push('تكبير العنوان الرئيسي لسهولة القراءة');
-            } else if (action === 'switch_background') {
-              const swapped = await fetchWebBackground(`${plan.backgroundQuery} dramatic`, round);
-              if (swapped) roundChanges.push('استبدال الخلفية بمشهد أكثر درامية من الويب');
-            } else if (action === 'refetch_character') {
-              const missingChar = plan.characters.find(
-                (reqCh) => !characters.some((c) => c.name === reqCh.name)
-              );
-              if (missingChar) {
-                const retryAsset = await fetchCharacterCutout(
-                  missingChar.name,
-                  missingChar.searchQuery.split(' ').slice(0, 2).join(' '),
-                  plan.accentColor,
-                  usedUrls,
-                  true
-                );
-                if (retryAsset) {
-                  characters.push(retryAsset);
-                  roundChanges.push(`جلب الشخصية الناقصة "${missingChar.name}" ونزع خلفيتها`);
-                }
-              }
-            }
-          }
-
-          if (roundChanges.length === 0) {
-            // Ensure at least one measurable visual upgrade occurs if score < 82
-            plan.extras.contrastBoost = Math.min(1.4, +(plan.extras.contrastBoost + 0.08).toFixed(2));
-            plan.extras.satBoost = Math.min(1.75, +(plan.extras.satBoost + 0.12).toFixed(2));
-            plan.extras.sparks = true;
-            plan.extras.starburst = true;
-            roundChanges.push('تعزيز التباين والألوان والإضاءة الدرامية');
-          }
-
-          appliedFixes.push(...roundChanges);
-          appendThumbJobLog(jobId, 'upgrade', `إصلاحات الجولة ${round}: ${roundChanges.join(' · ')}`);
-
-          latestRender = await renderThumbnailComposition({
-            jobId,
-            plan,
-            bgBuffer,
-            bgDataUrl,
-            characters,
-          });
-        }
-
-        if (latestCritique) {
-          latestCritique.fixesApplied = appliedFixes;
-        }
-
-        const finalScore = latestCritique?.score ?? 85;
-        updateThumb({
-          status: 'completed',
-          phaseNote: `اكتملت الصورة المصغرة بعد المقارنة مع يوتيوب (الدرجة: ${finalScore}/100)!`,
-          progress: 100,
-          title: plan.title,
-          previewDataUrl: latestRender.previewDataUrl,
-          projectJson: JSON.stringify(latestRender.editableDoc),
-          youtubeRefsJson: JSON.stringify(ytRefs),
-          critiqueJson: JSON.stringify(latestCritique || {}),
-          characterNamesJson: JSON.stringify(characters.map((c) => c.name)),
-        });
-
-        // STEP 4: Automatic Discord Delivery if requested
-        if (targetChannelId) {
-          appendThumbJobLog(jobId, 'discord', 'جاري إرسال الصورة المصغرة النهائية إلى ديسكورد...');
-          const sent = await sendAssetToDiscordTarget({
-            channelId: targetChannelId,
-            content: `🖼️ **صورة مصغرة محسّنة ومقارنة بيوتيوب (${finalScore}/100):** ${plan.title}`,
-            file: { buffer: latestRender.pngBuffer, filename: `${sanitizeDownloadName(plan.title)}.png` },
-          });
-          if (sent.ok) {
-            updateThumb({ discordStatus: 'sent' });
-            appendThumbJobLog(jobId, 'discord', '✅ تم إرسال الصورة المصغرة إلى ديسكورد بنجاح!');
-          } else {
-            updateThumb({ discordStatus: 'failed' });
-            appendThumbJobLog(jobId, 'discord', `⚠️ تعذر الإرسال لديسكورد: ${sent.error || 'خطأ غير معروف'}`);
-          }
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
-        updateThumb({ status: 'failed', phaseNote: 'تعذر بناء الصورة المصغرة', progress: 100, error: msg });
-      }
-    })();
-
+    const { jobId } = launchPhotoshopThumbnailJob({
+      prompt,
+      useAiBackground: Boolean(body.useAiBackground),
+      discordChannelId: body.discordChannelId,
+      sendToDiscord: Boolean(body.sendToDiscord),
+    });
     res.json({ ok: true, jobId });
   });
 
@@ -2753,4 +2403,575 @@ Max 3 items in characters (include every named person, hero, villain, anime/game
       res.status(500).json({ ok: false, error: msg });
     }
   });
+}
+
+export function launchPhotoshopThumbnailJob(params: {
+  prompt: string;
+  useAiBackground?: boolean;
+  discordChannelId?: string;
+  sendToDiscord?: boolean;
+}): { jobId: string } {
+  const prompt = String(params.prompt || '').trim();
+  const jobId = `thm_${crypto.randomBytes(4).toString('hex')}`;
+  const now = new Date().toISOString();
+  const targetChannelId =
+    params.sendToDiscord && params.discordChannelId ? String(params.discordChannelId).trim() : '';
+
+  db.prepare(
+    `INSERT INTO tiro_thumbnail_jobs
+      (id, title, prompt, status, phase_note, progress, channel_id, discord_status, preview_data_url, project_json, youtube_refs_json, critique_json, character_names_json, error, created_at, updated_at)
+     VALUES (?, '', ?, 'queued', 'بدأ فتح اللوحة داخل استوديو الفوتوشوب...', 6, ?, '', '', '', '[]', '{}', '[]', '', ?, ?)`
+  ).run(jobId, prompt.slice(0, 1200), targetChannelId, now, now);
+  appendThumbJobLog(
+    jobId,
+    'queued',
+    `تم فتح مشروع جديد داخل الفوتوشوب${targetChannelId ? ' · إرسال تلقائي لديسكورد عند الاكتمال' : ''}`
+  );
+
+  const updateThumb = (patch: {
+    status?: string;
+    phaseNote?: string;
+    progress?: number;
+    title?: string;
+    previewDataUrl?: string;
+    projectJson?: string;
+    youtubeRefsJson?: string;
+    critiqueJson?: string;
+    characterNamesJson?: string;
+    discordStatus?: string;
+    error?: string;
+  }) => {
+    const ts = new Date().toISOString();
+    db.prepare(
+      `UPDATE tiro_thumbnail_jobs
+       SET status = COALESCE(?, status),
+           phase_note = COALESCE(?, phase_note),
+           progress = COALESCE(?, progress),
+           title = CASE WHEN ? != '' THEN ? ELSE title END,
+           preview_data_url = CASE WHEN ? != '' THEN ? ELSE preview_data_url END,
+           project_json = CASE WHEN ? != '' THEN ? ELSE project_json END,
+           youtube_refs_json = CASE WHEN ? != '' THEN ? ELSE youtube_refs_json END,
+           critique_json = CASE WHEN ? != '' THEN ? ELSE critique_json END,
+           character_names_json = CASE WHEN ? != '' THEN ? ELSE character_names_json END,
+           discord_status = CASE WHEN ? != '' THEN ? ELSE discord_status END,
+           error = CASE WHEN ? != '' THEN ? ELSE error END,
+           updated_at = ?
+       WHERE id = ?`
+    ).run(
+      patch.status ?? null,
+      patch.phaseNote ?? null,
+      patch.progress ?? null,
+      patch.title || '',
+      (patch.title || '').slice(0, 100),
+      patch.previewDataUrl || '',
+      patch.previewDataUrl || '',
+      patch.projectJson || '',
+      patch.projectJson || '',
+      patch.youtubeRefsJson || '',
+      patch.youtubeRefsJson || '',
+      patch.critiqueJson || '',
+      patch.critiqueJson || '',
+      patch.characterNamesJson || '',
+      patch.characterNamesJson || '',
+      patch.discordStatus || '',
+      patch.discordStatus || '',
+      patch.error || '',
+      (patch.error || '').slice(0, 350),
+      ts,
+      jobId
+    );
+    if (patch.phaseNote) {
+      appendThumbJobLog(jobId, patch.status || 'info', patch.phaseNote);
+    }
+  };
+
+  let stepIdx = 0;
+  const emitLiveStage = (
+    status: string,
+    progress: number,
+    label: string,
+    rendered: { previewDataUrl: string; editableDoc: Record<string, unknown> }
+  ) => {
+    const projectJson = JSON.stringify(rendered.editableDoc);
+    stepIdx += 1;
+    saveThumbSnapshot(jobId, stepIdx, status, label, projectJson, rendered.previewDataUrl);
+    updateThumb({
+      status,
+      phaseNote: label,
+      progress,
+      previewDataUrl: rendered.previewDataUrl,
+      projectJson,
+    });
+  };
+
+  void (async () => {
+    try {
+      // STEP 1: Art Director Plan
+      updateThumb({
+        status: 'planning',
+        phaseNote: 'تحليل الطلب وتحديد الشخصيات والخلفية والخط المناسب داخل الفوتوشوب...',
+        progress: 14,
+      });
+
+      const hasArabicVs = /ضد|مقابل|vs|مواجهة|صراع|بين/i.test(prompt);
+      let plan: ThumbnailPlan = {
+        title: prompt.slice(0, 42),
+        badge: hasArabicVs ? 'مواجهة!' : 'جديد!',
+        subtitle: '',
+        characters: [],
+        backgroundQuery: 'dramatic cinematic fire neon background',
+        youtubeQuery: `${prompt.slice(0, 60)} thumbnail`,
+        primaryColor: '#fde047',
+        accentColor: '#ec4899',
+        bgStart: '#0c0f1e',
+        bgEnd: '#881337',
+        fontFamily: 'Lalezar',
+        hasVs: hasArabicVs,
+        extras: {
+          arrow: false,
+          sparks: true,
+          lightning: hasArabicVs,
+          speedlines: hasArabicVs,
+          starburst: true,
+          contrastBoost: 1.15,
+          satBoost: 1.24,
+          titleScale: 1.0,
+          rimGlowStrength: 1.0,
+        },
+      };
+
+      try {
+        const aiPlan = await runUnifiedAi({
+          providerOrder: ['grok', 'openai', 'gemini'],
+          startGeminiModel: 'gemini-3.5-flash-lite',
+          system_instruction: `You are a top YouTube Thumbnail Art Director working inside Photoshop.
+Analyze the user's request carefully and output ONLY strict JSON:
+{
+  "title": "punchy 2-4 words in the user's language",
+  "badge": "1-2 word hook badge in user's language",
+  "subtitle": "optional 2-5 words in user's language",
+  "characters": [{"name": "character name in user's language", "searchQuery": "exact English name for web image search"}],
+  "backgroundQuery": "4-6 English keywords for a dramatic background scene matching the prompt mood (no text)",
+  "youtubeQuery": "4-6 English or Arabic search keywords to find top competing YouTube thumbnails for this exact topic",
+  "hasVs": boolean,
+  "primaryColor": "#fde047",
+  "accentColor": "#ef4444",
+  "bgStart": "#0c0f1e",
+  "bgEnd": "#9d174d",
+  "fontFamily": "Lalezar or Cairo or Anton",
+  "arrow": boolean,
+  "sparks": boolean,
+  "lightning": boolean,
+  "speedlines": boolean,
+  "starburst": boolean
+}
+Max 3 items in characters (include every named person, hero, villain, anime/game character, car, or object the user requested). If none specified, leave characters as [].`,
+          input: prompt,
+          response_format: { type: 'text', mime_type: 'application/json' },
+          timeoutMs: 20_000,
+        });
+        const raw = JSON.parse(aiPlan.output_text || '{}') as Record<string, unknown>;
+        const charsRaw = Array.isArray(raw.characters) ? raw.characters : [];
+        const cleanChars = charsRaw
+          .map((c) => {
+            const obj = c as { name?: string; searchQuery?: string };
+            return {
+              name: String(obj.name || obj.searchQuery || '').trim().slice(0, 40),
+              searchQuery: String(obj.searchQuery || obj.name || '').trim().slice(0, 60),
+            };
+          })
+          .filter((c) => c.searchQuery.length >= 2)
+          .slice(0, 3);
+
+        plan = {
+          title: String(raw.title || plan.title).slice(0, 46),
+          badge: String(raw.badge || plan.badge).slice(0, 18),
+          subtitle: String(raw.subtitle || '').slice(0, 56),
+          characters: cleanChars,
+          backgroundQuery: String(raw.backgroundQuery || plan.backgroundQuery).slice(0, 70),
+          youtubeQuery: String(raw.youtubeQuery || prompt.slice(0, 55)).slice(0, 70),
+          primaryColor: /^#[0-9a-f]{6}$/i.test(String(raw.primaryColor)) ? String(raw.primaryColor) : plan.primaryColor,
+          accentColor: /^#[0-9a-f]{6}$/i.test(String(raw.accentColor)) ? String(raw.accentColor) : plan.accentColor,
+          bgStart: /^#[0-9a-f]{6}$/i.test(String(raw.bgStart)) ? String(raw.bgStart) : plan.bgStart,
+          bgEnd: /^#[0-9a-f]{6}$/i.test(String(raw.bgEnd)) ? String(raw.bgEnd) : plan.bgEnd,
+          fontFamily: String(raw.fontFamily || 'Lalezar').slice(0, 28),
+          hasVs: Boolean(raw.hasVs ?? hasArabicVs),
+          extras: {
+            arrow: Boolean(raw.arrow ?? false),
+            sparks: Boolean(raw.sparks ?? true),
+            lightning: Boolean(raw.lightning ?? hasArabicVs),
+            speedlines: Boolean(raw.speedlines ?? hasArabicVs),
+            starburst: Boolean(raw.starburst ?? true),
+            contrastBoost: 1.15,
+            satBoost: 1.24,
+            titleScale: 1.0,
+            rimGlowStrength: 1.0,
+          },
+        };
+        appendThumbJobLog(
+          jobId,
+          'planning',
+          `تم التخطيط عبر ${aiPlan.provider.toUpperCase()}: "${plan.title}" · الخط: ${plan.fontFamily} · الشخصيات: ${
+            plan.characters.length ? plan.characters.map((c) => c.name).join('، ') : 'مشهد عام'
+          }`
+        );
+      } catch {
+        const vsParts = prompt
+          .replace(/صورة مصغرة|ثامبنيل|اصنعلي|اريد|عن|مع|في|خلفية/gi, ' ')
+          .split(/\bvs\b|ضد|مقابل/i)
+          .map((s) => s.trim())
+          .filter((s) => s.length >= 2 && s.length <= 28);
+        if (vsParts.length >= 2) {
+          plan.characters = vsParts.slice(0, 2).map((p) => ({ name: p, searchQuery: p }));
+          plan.hasVs = true;
+        }
+        plan.backgroundQuery = `${prompt.slice(0, 48)} epic dramatic lighting`;
+        appendThumbJobLog(jobId, 'planning', 'تم استخدام التخطيط الذكي الاحتياطي لاستخراج الشخصيات والمزاج.');
+      }
+
+      updateThumb({
+        title: plan.title,
+        characterNamesJson: JSON.stringify(plan.characters.map((c) => c.name)),
+      });
+
+      // STEP 2: Fetch background from the web (strictly Photoshop layered mode; AI bg only if explicitly checked)
+      updateThumb({
+        status: 'assets',
+        phaseNote: 'جلب الخلفية من الويب ووضعها على لوحة الفوتوشوب...',
+        progress: 24,
+      });
+
+      const usedUrls = new Set<string>();
+      let bgBuffer: Buffer | null = null;
+      let bgDataUrl = '';
+
+      const fetchWebBackground = async (query: string, skip = 0): Promise<boolean> => {
+        const [ov, wm] = await Promise.allSettled([
+          searchOpenverseImages(query, 8),
+          searchWikimediaImages(query, 6),
+        ]);
+        const candidates = [
+          ...(ov.status === 'fulfilled' ? ov.value : []),
+          ...(wm.status === 'fulfilled' ? wm.value : []),
+        ].filter((c) => !usedUrls.has(c.url));
+        for (const cand of candidates.slice(skip, skip + 6)) {
+          const buf = await downloadSafeImageBuffer(cand.url, 18_000, 8_000_000);
+          if (!buf) continue;
+          try {
+            const resizedBg = await sharp(buf).resize(1280, 720, { fit: 'cover' }).jpeg({ quality: 82 }).toBuffer();
+            bgBuffer = buf;
+            bgDataUrl = `data:image/jpeg;base64,${resizedBg.toString('base64')}`;
+            usedUrls.add(cand.url);
+            appendThumbJobLog(jobId, 'assets', `تم جلب الخلفية من الويب (${cand.source}): "${query}"`);
+            return true;
+          } catch {
+            // continue
+          }
+        }
+        return false;
+      };
+
+      const ytRefsPromise = searchYouTubeThumbnails(plan.youtubeQuery, 6);
+
+      if (params.useAiBackground && process.env.GEMINI_API_KEY?.trim()) {
+        try {
+          const ai = new GoogleGenAI({
+            apiKey: process.env.GEMINI_API_KEY.trim(),
+            httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+          });
+          const interaction = await ai.interactions.create({
+            model: 'gemini-3.1-flash-lite-image',
+            input: `Dramatic cinematic YouTube thumbnail background scene matching this mood, NO text, NO letters, NO watermarks: ${plan.backgroundQuery}. Context: ${prompt}`,
+            response_format: { type: 'image', aspect_ratio: '16:9' },
+            store: false,
+          } as Parameters<typeof ai.interactions.create>[0]);
+          const img = (interaction as { output_image?: { data?: string; mime_type?: string } }).output_image;
+          if (img?.data) {
+            bgBuffer = Buffer.from(img.data, 'base64');
+            bgDataUrl = `data:${img.mime_type || 'image/png'};base64,${img.data}`;
+            appendThumbJobLog(jobId, 'assets', 'تم توليد طبقة خلفية AI (خيار يدوي داخل الفوتوشوب).');
+          }
+        } catch {
+          appendThumbJobLog(jobId, 'assets', 'توليد خلفية AI غير متاح — جاري جلب خلفية من الويب تلقائياً...');
+        }
+      }
+
+      if (!bgBuffer) {
+        await fetchWebBackground(plan.backgroundQuery, 0);
+        if (!bgBuffer) {
+          await fetchWebBackground('epic dramatic lighting dark background', 0);
+        }
+      }
+
+      // LIVE SNAPSHOT 1: Background layer placed in Photoshop!
+      const bgOnlyRender = await renderThumbnailComposition({
+        jobId,
+        plan,
+        bgBuffer,
+        bgDataUrl,
+        characters: [],
+        stage: { showFx: false, showText: false },
+      });
+      emitLiveStage('assets', 32, '🖼️ الخطوة 1: وضع طبقة الخلفية على لوحة الفوتوشوب', bgOnlyRender);
+      await delayMs(750);
+
+      // LIVE SNAPSHOTS 2..N: Fetch each character -> place RAW photo -> visibly remove background!
+      const characters: CharacterAsset[] = [];
+      for (let i = 0; i < plan.characters.length; i++) {
+        const chReq = plan.characters[i];
+        const glowCol = i % 2 === 0 ? plan.accentColor : plan.primaryColor;
+        updateThumb({
+          status: 'assets',
+          phaseNote: `جلب الشخصية "${chReq.name}" من الويب...`,
+          progress: Math.min(56, 36 + i * 8),
+        });
+        const asset = await fetchCharacterCutout(chReq.name, chReq.searchQuery, glowCol, usedUrls, false);
+        if (asset) {
+          characters.push(asset);
+          // Show RAW photo first (before background removal!)
+          const rawModes: Array<'raw' | 'cutout'> = characters.map((_, idx) =>
+            idx === characters.length - 1 ? 'raw' : 'cutout'
+          );
+          const rawRender = await renderThumbnailComposition({
+            jobId,
+            plan,
+            bgBuffer,
+            bgDataUrl,
+            characters,
+            stage: { showFx: false, showText: false, characterModes: rawModes },
+          });
+          emitLiveStage(
+            'assets',
+            Math.min(58, 38 + i * 8),
+            `📥 وضع صورة "${chReq.name}" الأصلية (قبل إزالة الخلفية)...`,
+            rawRender
+          );
+          await delayMs(950);
+
+          // Now visibly show background REMOVED + rim glow!
+          const cutoutModes: Array<'raw' | 'cutout'> = characters.map(() => 'cutout');
+          const cutRender = await renderThumbnailComposition({
+            jobId,
+            plan,
+            bgBuffer,
+            bgDataUrl,
+            characters,
+            stage: { showFx: false, showText: false, characterModes: cutoutModes },
+          });
+          emitLiveStage(
+            'assets',
+            Math.min(62, 42 + i * 8),
+            `✂️ إزالة خلفية "${chReq.name}" وإضافة التوهج المحيطي (${asset.source})`,
+            cutRender
+          );
+          await delayMs(750);
+        } else {
+          appendThumbJobLog(jobId, 'assets', `⚠️ لم يُعثر على صورة مناسبة لـ "${chReq.name}" في المحاولة الأولى.`);
+        }
+      }
+
+      // LIVE SNAPSHOT: FX layers (lighting, starburst, speedlines, lightning, sparks, arrow, VS)
+      const fxRender = await renderThumbnailComposition({
+        jobId,
+        plan,
+        bgBuffer,
+        bgDataUrl,
+        characters,
+        stage: { showFx: true, showText: false },
+      });
+      emitLiveStage('composing', 66, '✨ إضافة المؤثرات والإضاءة الدرامية واللمعان', fxRender);
+      await delayMs(700);
+
+      // LIVE SNAPSHOT: Font loading & Typography layers (badge + title + subtitle)
+      let latestRender = await renderThumbnailComposition({
+        jobId,
+        plan,
+        bgBuffer,
+        bgDataUrl,
+        characters,
+        stage: { showFx: true, showText: true },
+      });
+      emitLiveStage(
+        'composing',
+        72,
+        `🔤 تحميل الخط "${plan.fontFamily}" ووضع العنوان والشارة على اللوحة`,
+        latestRender
+      );
+      await delayMs(650);
+
+      // Wait for real YouTube reference thumbnails and download top 3 for comparison
+      const ytRefs = await ytRefsPromise;
+      if (ytRefs.length > 0) {
+        appendThumbJobLog(jobId, 'youtube', `تم جلب ${ytRefs.length} صورة مصغرة مرجعية من يوتيوب للمقارنة.`);
+        updateThumb({ youtubeRefsJson: JSON.stringify(ytRefs) });
+      } else {
+        appendThumbJobLog(jobId, 'youtube', 'تعذر الوصول الفوري لصفحة يوتيوب — سيتم استخدام معيار CTR التنافسي.');
+      }
+      const ytRefBuffers: Buffer[] = [];
+      for (const ref of ytRefs.slice(0, 3)) {
+        const b = await downloadSafeImageBuffer(ref.thumbnailUrl, 4_000, 3_000_000);
+        if (b) ytRefBuffers.push(b);
+      }
+
+      // STEP 3: Compare against YouTube → Auto-Fix Missing Elements (up to 3 rounds!)
+      const appliedFixes: string[] = [];
+      let latestCritique: ThumbnailCritique | null = null;
+
+      for (let round = 1; round <= 3; round++) {
+        updateThumb({
+          status: 'composing',
+          phaseNote:
+            round === 1
+              ? 'مقارنة النسخة الأولى مع صور يوتيوب...'
+              : `تطبيق التحسينات وإعادة التقييم (الجولة ${round})...`,
+          progress: Math.min(94, 72 + round * 7),
+          previewDataUrl: latestRender.previewDataUrl,
+          projectJson: JSON.stringify(latestRender.editableDoc),
+        });
+
+        const critique = await compareThumbnailWithYouTube({
+          prompt,
+          round,
+          draftPng: latestRender.pngBuffer,
+          ytRefBuffers,
+          plan,
+          charactersFound: characters.length,
+          charactersRequested: plan.characters.length,
+          hasBackground: Boolean(bgBuffer),
+          priorFixes: [...appliedFixes],
+        });
+        latestCritique = critique;
+        updateThumb({ critiqueJson: JSON.stringify(critique) });
+
+        appendThumbJobLog(
+          jobId,
+          'compare',
+          `الجولة ${round} (${critique.provider}): الدرجة ${critique.score}/100 — ${critique.summaryAr}`
+        );
+        if (critique.missing.length > 0) {
+          appendThumbJobLog(jobId, 'compare', `النواقص المرصودة: ${critique.missing.join(' | ')}`);
+        }
+
+        if (critique.passed || critique.score >= 82 || round === 3 || critique.upgradeActions.length === 0) {
+          break;
+        }
+
+        const roundChanges: string[] = [];
+        for (const action of critique.upgradeActions) {
+          if (action === 'boost_contrast' && plan.extras.contrastBoost < 1.36) {
+            plan.extras.contrastBoost = +(plan.extras.contrastBoost + 0.12).toFixed(2);
+            roundChanges.push('رفع التباين الحاد ليطابق صور يوتيوب');
+          } else if (action === 'boost_saturation' && plan.extras.satBoost < 1.65) {
+            plan.extras.satBoost = +(plan.extras.satBoost + 0.18).toFixed(2);
+            roundChanges.push('زيادة تشبع وحيوية الألوان');
+          } else if (action === 'add_arrow' && !plan.extras.arrow) {
+            plan.extras.arrow = true;
+            roundChanges.push('إضافة سهم تركيز أحمر بارز');
+          } else if (action === 'add_sparks' && !plan.extras.sparks) {
+            plan.extras.sparks = true;
+            roundChanges.push('إضافة جزيئات ولمعان سينمائي');
+          } else if (action === 'add_lightning' && !plan.extras.lightning) {
+            plan.extras.lightning = true;
+            roundChanges.push('إضافة صاعقة برق فاصلة');
+          } else if (action === 'add_speedlines' && !plan.extras.speedlines) {
+            plan.extras.speedlines = true;
+            roundChanges.push('إضافة خطوط حركة ديناميكية');
+          } else if (action === 'add_starburst' && !plan.extras.starburst) {
+            plan.extras.starburst = true;
+            roundChanges.push('إضافة توهج خلفي لإبراز العناصر');
+          } else if (action === 'add_vs_flash' && !plan.hasVs) {
+            plan.hasVs = true;
+            roundChanges.push('إضافة شارة VS درامية');
+          } else if (action === 'enlarge_title' && plan.extras.titleScale < 1.2) {
+            plan.extras.titleScale = +(plan.extras.titleScale + 0.12).toFixed(2);
+            roundChanges.push('تكبير العنوان الرئيسي لسهولة القراءة');
+          } else if (action === 'switch_background') {
+            const swapped = await fetchWebBackground(`${plan.backgroundQuery} dramatic`, round);
+            if (swapped) roundChanges.push('استبدال الخلفية بمشهد أكثر درامية من الويب');
+          } else if (action === 'refetch_character') {
+            const missingChar = plan.characters.find(
+              (reqCh) => !characters.some((c) => c.name === reqCh.name)
+            );
+            if (missingChar) {
+              const retryAsset = await fetchCharacterCutout(
+                missingChar.name,
+                missingChar.searchQuery.split(' ').slice(0, 2).join(' '),
+                plan.accentColor,
+                usedUrls,
+                true
+              );
+              if (retryAsset) {
+                characters.push(retryAsset);
+                roundChanges.push(`جلب الشخصية الناقصة "${missingChar.name}" ونزع خلفيتها`);
+              }
+            }
+          }
+        }
+
+        if (roundChanges.length === 0) {
+          plan.extras.contrastBoost = Math.min(1.4, +(plan.extras.contrastBoost + 0.08).toFixed(2));
+          plan.extras.satBoost = Math.min(1.75, +(plan.extras.satBoost + 0.12).toFixed(2));
+          plan.extras.sparks = true;
+          plan.extras.starburst = true;
+          roundChanges.push('تعزيز التباين والألوان والإضاءة الدرامية');
+        }
+
+        appliedFixes.push(...roundChanges);
+        latestRender = await renderThumbnailComposition({
+          jobId,
+          plan,
+          bgBuffer,
+          bgDataUrl,
+          characters,
+          stage: { showFx: true, showText: true },
+        });
+        emitLiveStage(
+          'upgrade',
+          Math.min(96, 78 + round * 6),
+          `🔧 ترقية الجولة ${round}: ${roundChanges.join(' · ')}`,
+          latestRender
+        );
+        await delayMs(500);
+      }
+
+      if (latestCritique) {
+        latestCritique.fixesApplied = appliedFixes;
+      }
+
+      const finalScore = latestCritique?.score ?? 85;
+      updateThumb({
+        status: 'completed',
+        phaseNote: `اكتملت الصورة المصغرة داخل الفوتوشوب بعد المقارنة مع يوتيوب (الدرجة: ${finalScore}/100)!`,
+        progress: 100,
+        title: plan.title,
+        previewDataUrl: latestRender.previewDataUrl,
+        projectJson: JSON.stringify(latestRender.editableDoc),
+        youtubeRefsJson: JSON.stringify(ytRefs),
+        critiqueJson: JSON.stringify(latestCritique || {}),
+        characterNamesJson: JSON.stringify(characters.map((c) => c.name)),
+      });
+
+      // STEP 4: Automatic Discord Delivery if requested
+      if (targetChannelId) {
+        appendThumbJobLog(jobId, 'discord', 'جاري إرسال الصورة المصغرة النهائية إلى ديسكورد...');
+        const sent = await sendAssetToDiscordTarget({
+          channelId: targetChannelId,
+          content: `🖼️ **صورة مصغرة صُمّمت داخل الفوتوشوب ومقارنة بيوتيوب (${finalScore}/100):** ${plan.title}`,
+          file: { buffer: latestRender.pngBuffer, filename: `${sanitizeDownloadName(plan.title)}.png` },
+        });
+        if (sent.ok) {
+          updateThumb({ discordStatus: 'sent' });
+          appendThumbJobLog(jobId, 'discord', '✅ تم إرسال الصورة المصغرة إلى ديسكورد بنجاح!');
+        } else {
+          updateThumb({ discordStatus: 'failed' });
+          appendThumbJobLog(jobId, 'discord', `⚠️ تعذر الإرسال لديسكورد: ${sent.error || 'خطأ غير معروف'}`);
+        }
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+      updateThumb({ status: 'failed', phaseNote: 'تعذر بناء الصورة المصغرة', progress: 100, error: msg });
+    }
+  })();
+
+  return { jobId };
 }

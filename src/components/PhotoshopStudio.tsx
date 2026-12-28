@@ -19,6 +19,7 @@ import {
   Lock,
   MousePointer2,
   Pipette,
+  Play,
   Redo2,
   Save,
   Scissors,
@@ -69,6 +70,17 @@ interface ThumbJobLog {
   id: number;
   phase: string;
   message: string;
+  created_at: string;
+}
+
+interface ThumbJobSnapshot {
+  id: number;
+  job_id: string;
+  step_index: number;
+  phase: string;
+  label: string;
+  project_json: string;
+  preview_data_url: string;
   created_at: string;
 }
 
@@ -509,6 +521,12 @@ export default function PhotoshopStudio() {
   const [thumbJobPrompt, setThumbJobPrompt] = useState('');
   const [thumbJobUseAi, setThumbJobUseAi] = useState(false);
   const [launchingThumbJob, setLaunchingThumbJob] = useState(false);
+  const [watchLiveOnCanvas, setWatchLiveOnCanvas] = useState(true);
+  const [thumbSnapshots, setThumbSnapshots] = useState<ThumbJobSnapshot[]>([]);
+  const [replayingSteps, setReplayingSteps] = useState(false);
+  const [activeReplayStep, setActiveReplayStep] = useState(-1);
+  const lastLiveSyncedJsonRef = useRef('');
+  const replayTimerRef = useRef<number | null>(null);
 
   // Tiro AI command bar
   const [aiCmd, setAiCmd] = useState('');
@@ -643,10 +661,20 @@ export default function PhotoshopStudio() {
       })
       .catch(() => {});
     void fetchThumbJobs();
+    try {
+      const urlJob = new URLSearchParams(window.location.search).get('job');
+      if (urlJob && urlJob.startsWith('thm_')) {
+        setActiveThumbJobId(urlJob);
+        setRightTab('jobs');
+        setWatchLiveOnCanvas(true);
+      }
+    } catch {
+      // ignore
+    }
   }, [fetchThumbJobs]);
 
   const hasActiveThumbJobs = useMemo(
-    () => thumbJobs.some((j) => ['queued', 'planning', 'assets', 'composing'].includes(j.status)),
+    () => thumbJobs.some((j) => ['queued', 'planning', 'assets', 'composing', 'upgrade'].includes(j.status)),
     [thumbJobs]
   );
 
@@ -654,7 +682,7 @@ export default function PhotoshopStudio() {
     if (!hasActiveThumbJobs) return;
     const id = window.setInterval(() => {
       void fetchThumbJobs();
-    }, 2000);
+    }, 950);
     return () => window.clearInterval(id);
   }, [hasActiveThumbJobs, fetchThumbJobs]);
 
@@ -662,6 +690,93 @@ export default function PhotoshopStudio() {
     () => thumbJobs.find((j) => j.id === activeThumbJobId) || thumbJobs[0] || null,
     [thumbJobs, activeThumbJobId]
   );
+
+  // Load step-by-step snapshots for the selected job (so user can watch/replay bg removal, font & FX!)
+  const fetchJobSnapshots = useCallback(async (jobId: string) => {
+    if (!jobId) {
+      setThumbSnapshots([]);
+      return;
+    }
+    try {
+      const res = await fetch(`/api/photoshop/thumbnail-jobs/${encodeURIComponent(jobId)}/snapshots`);
+      const data = await res.json();
+      if (data?.ok && Array.isArray(data.snapshots)) {
+        setThumbSnapshots(data.snapshots);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeThumbJob?.id) {
+      setThumbSnapshots([]);
+      return;
+    }
+    void fetchJobSnapshots(activeThumbJob.id);
+  }, [activeThumbJob?.id, activeThumbJob?.progress, activeThumbJob?.status, fetchJobSnapshots]);
+
+  // LIVE WATCH: automatically push Tiro's live Photoshop layers straight onto the main canvas as he builds!
+  useEffect(() => {
+    if (!watchLiveOnCanvas || replayingSteps || !activeThumbJob?.project_json) return;
+    const isRunning = ['queued', 'planning', 'assets', 'composing', 'upgrade'].includes(activeThumbJob.status);
+    if (activeThumbJob.project_json === lastLiveSyncedJsonRef.current) return;
+    if (!isRunning && activeThumbJob.status !== 'completed') return;
+    if (activeThumbJob.status === 'completed' && !lastLiveSyncedJsonRef.current) return;
+    try {
+      const parsed = JSON.parse(activeThumbJob.project_json) as PsDocument;
+      if (parsed && Array.isArray(parsed.layers)) {
+        lastLiveSyncedJsonRef.current = activeThumbJob.project_json;
+        parsed.layers.forEach((l) => {
+          if (l.type === 'text' && l.fontFamily) injectGoogleFontLink(l.fontFamily);
+        });
+        setDoc({ ...parsed, isThumbnail: true });
+      }
+    } catch {
+      // ignore incomplete JSON
+    }
+  }, [watchLiveOnCanvas, replayingSteps, activeThumbJob?.id, activeThumbJob?.status, activeThumbJob?.project_json]);
+
+  useEffect(() => {
+    return () => {
+      if (replayTimerRef.current) window.clearTimeout(replayTimerRef.current);
+    };
+  }, []);
+
+  const applySnapshotToCanvas = useCallback((snap: ThumbJobSnapshot) => {
+    try {
+      const parsed = JSON.parse(snap.project_json) as PsDocument;
+      if (parsed && Array.isArray(parsed.layers)) {
+        parsed.layers.forEach((l) => {
+          if (l.type === 'text' && l.fontFamily) injectGoogleFontLink(l.fontFamily);
+        });
+        setDoc({ ...parsed, isThumbnail: true });
+        setSelectedId(parsed.layers[parsed.layers.length - 1]?.id || null);
+        flash(snap.label);
+      }
+    } catch {
+      // ignore
+    }
+  }, [flash]);
+
+  const handleReplaySnapshots = useCallback(() => {
+    if (thumbSnapshots.length === 0) return;
+    if (replayTimerRef.current) window.clearTimeout(replayTimerRef.current);
+    setReplayingSteps(true);
+    let idx = 0;
+    const stepNext = () => {
+      if (idx >= thumbSnapshots.length) {
+        setReplayingSteps(false);
+        setActiveReplayStep(-1);
+        return;
+      }
+      setActiveReplayStep(idx);
+      applySnapshotToCanvas(thumbSnapshots[idx]);
+      idx += 1;
+      replayTimerRef.current = window.setTimeout(stepNext, 1300);
+    };
+    stepNext();
+  }, [thumbSnapshots, applySnapshotToCanvas]);
 
   const ensureImageLoaded = useCallback((src: string) => {
     if (!src || imgCacheRef.current.has(src)) return;
@@ -1261,8 +1376,46 @@ export default function PhotoshopStudio() {
           setWebQuery(String(act.query));
           setRightTab('web');
           await searchWebImages(String(act.query));
+        } else if (act.type === 'launch_photoshop_thumbnail_job' && act.prompt) {
+          const p = String(act.prompt).trim();
+          const jobRes = await fetch('/api/photoshop/thumbnail-jobs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              prompt: p,
+              useAiBackground: false,
+              discordChannelId: discordChannelId || undefined,
+              sendToDiscord: Boolean(sendThumbToDiscord && discordChannelId),
+            }),
+          });
+          const jobData = await jobRes.json();
+          if (jobData?.ok && jobData.jobId) {
+            lastLiveSyncedJsonRef.current = '';
+            setActiveThumbJobId(jobData.jobId);
+            setRightTab('jobs');
+            setWatchLiveOnCanvas(true);
+            flash('بدأ تيرو بناء الصورة المصغرة داخل الفوتوشوب — شاهد الطبقات تتكوّن لايف!');
+            void fetchThumbJobs();
+          }
         } else if (act.type === 'generate_thumbnail_bg' && act.prompt) {
-          await generateAiThumbnail(String(act.prompt));
+          const jobRes = await fetch('/api/photoshop/thumbnail-jobs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              prompt: String(act.prompt),
+              useAiBackground: false,
+              discordChannelId: discordChannelId || undefined,
+              sendToDiscord: Boolean(sendThumbToDiscord && discordChannelId),
+            }),
+          });
+          const jobData = await jobRes.json();
+          if (jobData?.ok && jobData.jobId) {
+            lastLiveSyncedJsonRef.current = '';
+            setActiveThumbJobId(jobData.jobId);
+            setRightTab('jobs');
+            setWatchLiveOnCanvas(true);
+            void fetchThumbJobs();
+          }
         } else if (act.type === 'add_text' && act.text) {
           const fam = String(act.fontFamily || 'Cairo');
           injectGoogleFontLink(fam);
@@ -2622,7 +2775,7 @@ export default function PhotoshopStudio() {
                     <div className="max-h-40 space-y-1 overflow-y-auto rounded-xl border border-slate-800 bg-[#090b10] p-1">
                       {thumbJobs.map((job) => {
                         const isSelected = activeThumbJob?.id === job.id;
-                        const isRunning = ['queued', 'planning', 'assets', 'composing'].includes(job.status);
+                        const isRunning = ['queued', 'planning', 'assets', 'composing', 'upgrade'].includes(job.status);
                         return (
                           <button
                             key={job.id}
@@ -2696,6 +2849,59 @@ export default function PhotoshopStudio() {
                           alt={activeThumbJob.title || 'معاينة الصورة المصغرة'}
                           className="aspect-video w-full object-cover"
                         />
+                      </div>
+                    )}
+
+                    {/* Live Watch Toggle + Step-by-Step Replay (Raw -> Cutout -> FX -> Font & Text) */}
+                    <div className="flex items-center gap-1.5">
+                      <label className="flex flex-1 cursor-pointer items-center gap-1.5 rounded-md border border-slate-800 bg-[#06080d] px-2 py-1 text-[10px] text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={watchLiveOnCanvas}
+                          onChange={(e) => setWatchLiveOnCanvas(e.target.checked)}
+                          className="h-3 w-3 accent-emerald-500"
+                        />
+                        <span>عرض مباشر على لوحة الفوتوشوب</span>
+                      </label>
+                      {thumbSnapshots.length > 0 && (
+                        <button
+                          onClick={handleReplaySnapshots}
+                          disabled={replayingSteps}
+                          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-amber-500/20 px-2 text-[10px] font-bold text-amber-300 hover:bg-amber-500/30 disabled:opacity-50"
+                        >
+                          <Play className="h-2.5 w-2.5" />
+                          {replayingSteps ? 'يعرض...' : `إعادة الخطوات (${thumbSnapshots.length})`}
+                        </button>
+                      )}
+                    </div>
+
+                    {thumbSnapshots.length > 0 && (
+                      <div className="flex gap-1.5 overflow-x-auto pb-1">
+                        {thumbSnapshots.map((snap, sIdx) => (
+                          <button
+                            key={snap.id}
+                            onClick={() => {
+                              setReplayingSteps(false);
+                              setActiveReplayStep(sIdx);
+                              applySnapshotToCanvas(snap);
+                            }}
+                            title={snap.label}
+                            className={`w-20 shrink-0 overflow-hidden rounded border text-right transition-colors ${
+                              activeReplayStep === sIdx
+                                ? 'border-amber-400 ring-1 ring-amber-400/60'
+                                : 'border-slate-700/80 hover:border-indigo-400'
+                            }`}
+                          >
+                            <img
+                              src={snap.preview_data_url}
+                              alt={snap.label}
+                              className="aspect-video w-full object-cover"
+                            />
+                            <div className="truncate bg-[#06080d] px-1 py-0.5 text-[8px] text-slate-300">
+                              {sIdx + 1}. {snap.label}
+                            </div>
+                          </button>
+                        ))}
                       </div>
                     )}
 

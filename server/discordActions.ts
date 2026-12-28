@@ -27,6 +27,7 @@ import {
 } from './discordUpgrades.ts';
 import { askStarViceAssistant, formatGeminiError } from './aiEngine.ts';
 import { generateCustomVideoMp4, type VideoAspect } from './discordVideoStudio.ts';
+import { launchPhotoshopThumbnailJob } from './photoshopRoutes.ts';
 import {
   clearSingleModelCooldown,
   getGeminiCascadeFrom,
@@ -2657,7 +2658,7 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'generate_image',
     description:
-      'Create OR edit a custom AI image PNG and send it DIRECTLY (raw image attachment, NO embed wrapper unless useEmbed=true). Supports exact presets (profile, banner, discord_banner, thumbnail, instagram, instagram_portrait, story, wallpaper, emoji, sticker, twitter_header), exact custom pixel width/height (64-2048), and transparent background cutouts ("بدون خلفية" / transparent: true). Can optionally apply it immediately as the Discord server icon.',
+      'Create OR edit a custom AI image PNG and send it DIRECTLY (raw image attachment, NO embed wrapper unless useEmbed=true). NOTE: For YouTube Thumbnails ("صورة مصغرة" / "ثامبنيل" / preset="thumbnail"), this tool ALWAYS routes automatically to TIRO Photoshop Studio (layered web build with visible background removal, font loading, FX, and YouTube comparison) instead of flat AI generation! Supports presets (profile, banner, discord_banner, thumbnail, instagram, instagram_portrait, story, wallpaper, emoji, sticker, twitter_header), custom pixel width/height (64-2048), and transparent cutouts.',
     parameters: {
       type: 'object',
       properties: {
@@ -9823,6 +9824,46 @@ async function executeDiscordTool(
         const transparent = args.transparent === true;
         const useEmbed = args.useEmbed === true;
 
+        // STRICT RULE: Thumbnails ALWAYS get built inside TIRO Photoshop Studio (layered live build:
+        // web background -> raw character -> visible bg removal -> FX -> font & text -> YouTube compare)
+        // instead of direct flat AI image generation!
+        const isThumbnailRequest =
+          !wantsEdit &&
+          (Boolean(preset && /^(?:thumbnail|youtube|yt|yt_thumb|صورة\s*مصغرة|مصغرة|ثامبنيل|يوتيوب|بنر\s*يوتيوب)$/i.test(preset)) ||
+            /(?:صورة\s*مصغرة|صوره\s*مصغره|ثامبنيل|ثمنيل|ثمبنيل|\bthumbnail\b|\byt\s*thumb\b)/i.test(prompt));
+
+        if (isThumbnailRequest) {
+          let targetChId = ctx.channel?.id || '';
+          if (guild) {
+            const resolvedThumbCh = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
+              requireText: true,
+            });
+            if (resolvedThumbCh.error) return { ok: false, error: resolvedThumbCh.error };
+            if (resolvedThumbCh.channel && 'send' in resolvedThumbCh.channel) {
+              targetChId = resolvedThumbCh.channel.id;
+            }
+          }
+          const { jobId } = launchPhotoshopThumbnailJob({
+            prompt,
+            useAiBackground: false,
+            discordChannelId: targetChId,
+            sendToDiscord: Boolean(targetChId),
+          });
+          const rawBase =
+            process.env.RENDER_EXTERNAL_URL ||
+            process.env.APP_URL ||
+            'https://ais-pre-3wdtkvfzvcbqvcmwubvmdk-118933595421.europe-west2.run.app';
+          const watchUrl = `${rawBase.replace(/\/+$/, '')}/?mode=photoshop&job=${jobId}`;
+          return {
+            ok: true,
+            routedToPhotoshop: true,
+            jobId,
+            watchUrl,
+            targetChannelId: targetChId || undefined,
+            note: 'بدأ تيرو تصميم الصورة المصغرة داخل استوديو الفوتوشوب طبقة بطبقة (جلب الصور من الويب ← إزالة الخلفية مباشرة ← المؤثرات والخط والنص ← مقارنة يوتيوب). سيتم إرسال النسخة النهائية هنا تلقائياً عند الانتهاء!',
+          };
+        }
+
         const gen = await generateCustomImagePng(prompt, {
           userId: ctx.callerId,
           guildId: guild?.id || null,
@@ -15144,7 +15185,7 @@ Rules:
 6. Inviting Other Bots (\`invite_discord_bot\`): When asked to add/invite another bot (ProBot, MEE6, Carl-bot, Wick, or any Client ID) to the server, call \`invite_discord_bot\` and return its clickable Markdown invite link.
 7. Voice Channel, Audio File Reading & Spoken Conversation: Tiro stays connected while audio plays and replies to multiple voice speakers strictly in order (FIFO). Use \`play_audio\` (supports \`voiceChannelNameOrId\` to play in a specific voice room, ANY YouTube song/video, ANY Quran surah or specific ayah like آية الكرسي) & \`control_audio\`. Use \`read_audio_file\` when asked to read/transcribe/summarize/translate an attached or replied audio/video file (and optionally play it in a voice room!).
 8. Image Creation, Server & Nicknames, Fancy Names & Room Styles:
-   - \`generate_image\`: Create OR surgically edit any custom image/avatar/logo/banner/thumbnail/Instagram post/story/wallpaper/emoji/sticker ("اصنع لي صورة ...", "عدّل الصورة ..."). When creating a BRAND-NEW image (especially of characters), ALWAYS set \`editSource: "none"\` and keep the character names verbatim (e.g. "Big Smoke and CJ GTA San Andreas"). When editing an attached/replied/previous image, set \`editSource\` (\`attached\`, \`replied\`, or \`last_generated\`). Local surgical edits (blur background, transparent cutout, lighting, contrast, B&W, cinema grade, selective recolor, sharpen/HD, flip, rotate, zoom, text overlay, border) preserve 100% of original faces/poses/untouched details instantaneously with zero distortion! Images are sent DIRECTLY as raw attachments (NO embed wrapper unless user asks). Pass the right \`preset\` OR exact \`width\`/\`height\`, and set \`transparent: true\` for transparent PNG.
+   - \`generate_image\`: Create OR surgically edit any custom image/avatar/logo/banner/Instagram post/story/wallpaper/emoji/sticker ("اصنع لي صورة ...", "عدّل الصورة ..."). STRICT THUMBNAIL RULE: Whenever the user asks for a YouTube thumbnail ("صورة مصغرة", "ثامبنيل", "thumbnail"), call \`generate_image\` with \`preset: "thumbnail"\` — it ALWAYS routes into **TIRO Photoshop Studio** (layered live build with web images, visible background removal, font loading, FX, and YouTube comparison), NEVER flat direct AI generation! Share the returned \`watchUrl\` link so the user can watch Tiro build every layer live inside Photoshop, and tell them the final PNG will be posted in the channel automatically! When creating a BRAND-NEW image (especially of characters), ALWAYS set \`editSource: "none"\` and keep the character names verbatim (e.g. "Big Smoke and CJ GTA San Andreas"). When editing an attached/replied/previous image, set \`editSource\` (\`attached\`, \`replied\`, or \`last_generated\`).
    - \`generate_video\`: Create a real playable HD 30fps MP4 video with dynamic multi-camera cuts, crossfades, optional Arabic/English AI voiceover narration, AND epic character-vs-character action/fight effects (e.g. "فيديو بيق سموك يتقاتل مع سيجي", Goku vs Vegeta, etc. — automatically applies iconic character outfits, fast cuts, impact camera shake, white hit-flash & bass thump!). Always choose \`aspect\` (\`16:9\`, \`9:16\` for Reels/TikTok/Shorts, or \`1:1\`), set \`voiceover: true\` when narration/sound is requested, and set \`animateAttached: true\` when animating an attached/replied image!
    - \`update_server_appearance\`: Rename the server or set server icon from a Discord server invite link (e.g. discord.gg/...), another server ID, a member's avatar (@user), an attached image, a URL, or last generated image.
    - \`update_bot_global_profile\`: When creator ياسين or Admin asks to change Tiro's own profile avatar, banner (\`bannerSource\` / \`useLastGeneratedBanner\` / \`clearBanner\`), username, bio/About Me (\`botBio\`, synced live to Discord), or presence status/activity, call \`update_bot_global_profile\`. Supported presence modes: \`botStatus\`: \`online\` (متصل/أخضر), \`idle\` (خامل/الهلال الأصفر), \`dnd\` (مشغول/عدم الإزعاج/أحمر), \`invisible\` (مغلوق/مخفي/أوفلاين); \`isMobile: true\` (متصل من الهاتف/الجوال); \`activityType\`: \`streaming\` (بث مباشر تويتش مع \`activityUrl\`), \`watching\` (واتشينغ/يشاهد قناة أو رابط تويتش), \`playing\`, \`listening\`, \`custom\`.
