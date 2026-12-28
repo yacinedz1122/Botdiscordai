@@ -91,6 +91,29 @@ struct KillNotice {
     float r = 1.0f, g = 0.9f, b = 0.6f;
 };
 
+struct VehicleActor {
+    int id = 0;
+    std::string name = "Muscle Car";
+    Vec3 pos;
+    float yaw = 0.0f;
+    float speed = 0.0f;
+    float steer = 0.0f;
+    float wheelRot = 0.0f;
+    float r = 0.82f, g = 0.18f, b = 0.16f;
+};
+
+struct StoryMission {
+    int id = 0;
+    std::string title;
+    std::string objective;
+    std::string speaker;
+    std::string dialogue;
+    Vec3 targetPos;
+    float targetRadius = 6.5f;
+    int rewardCash = 1000;
+    bool completed = false;
+};
+
 struct EngineConfig {
     std::string title = "TIRO Tactical Ops 1.6";
     std::string mode = "fps_3d"; // fps_3d or arcade_2d
@@ -362,6 +385,14 @@ struct AppState {
     std::vector<tiro::BotActor> bots;
     std::vector<tiro::TracerBeam> tracers;
     std::vector<tiro::KillNotice> killfeed;
+    std::vector<tiro::VehicleActor> vehicles;
+    int drivingVehicleIdx = -1;
+    float vehicleEnterCooldown = 0.0f;
+    std::vector<tiro::StoryMission> storyMissions;
+    int activeMissionIdx = 0;
+    float missionBannerTimer = 5.0f;
+    std::string currentSpeaker;
+    std::string currentSubtitle;
 
     // Player stats
     tiro::Vec3 pos;
@@ -518,6 +549,24 @@ void initGame() {
     }
 
     resetRound(true);
+
+    if (G.vehicles.empty()) {
+        G.vehicles.push_back({1, "Muscle Car", {-8.0f, 0.4f, 18.0f}, 0.0f, 0.0f, 0.0f, 0.0f, 0.85f, 0.18f, 0.16f});
+        G.vehicles.push_back({2, "Police Cruiser", {18.0f, 0.4f, -14.0f}, 3.14159f, 0.0f, 0.0f, 0.0f, 0.16f, 0.28f, 0.58f});
+        G.vehicles.push_back({3, "Lowrider", {-22.0f, 0.4f, -18.0f}, 1.57f, 0.0f, 0.0f, 0.0f, 0.55f, 0.18f, 0.65f});
+    }
+
+    if (G.storyMissions.empty()) {
+        G.storyMissions.push_back({1, "The Grand Arrival", "Drive to the Family Safehouse beacon", "BIG SMOKE", "Welcome back! Grab the muscle car and drive to the safehouse beacon.", {26.0f, 0.5f, -26.0f}, 6.5f, 1000, false});
+        G.storyMissions.push_back({2, "Turf Protection", "Eliminate rival gang scouts on 5th Avenue", "SWEET", "Rival syndicate bots spotted near the warehouse! Clear them out.", {-24.0f, 0.5f, -22.0f}, 6.5f, 1500, false});
+        G.storyMissions.push_back({3, "High-Speed Extraction", "Infiltrate the Downtown Vault & escape police", "CESAR", "We secured the payload! Hit top speed and lose the heat!", {0.0f, 0.5f, -36.0f}, 7.0f, 2500, false});
+        G.storyMissions.push_back({4, "Kingpin Showdown", "Eliminate the syndicate boss at the penthouse", "CJ", "This is it! Take down the kingpin and take back the entire city!", {24.0f, 0.5f, 24.0f}, 6.5f, 5000, false});
+    }
+    if (!G.storyMissions.empty() && G.activeMissionIdx < int(G.storyMissions.size())) {
+        G.currentSpeaker = G.storyMissions[G.activeMissionIdx].speaker;
+        G.currentSubtitle = G.storyMissions[G.activeMissionIdx].dialogue;
+        G.missionBannerTimer = 6.0f;
+    }
 }
 
 bool collidesPlayer(const tiro::Vec3& p, float halfW = 0.48f, float height = 1.75f) {
@@ -702,56 +751,149 @@ void updateGame(float dt) {
         SetCursorPos(scrCenter.x, scrCenter.y);
     }
 
-    // Movement
-    bool crouch = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 || (GetAsyncKeyState('C') & 0x8000) != 0;
-    bool walk = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-    float spd = G.cfg.moveSpeed * (crouch ? 0.52f : (walk ? 0.62f : 1.0f));
-    float eyeH = crouch ? 1.15f : 1.75f;
+    if (G.vehicleEnterCooldown > 0.0f) G.vehicleEnterCooldown -= dt;
+    if (G.missionBannerTimer > 0.0f) G.missionBannerTimer -= dt;
 
-    float fwdInput = 0.0f, strafeInput = 0.0f;
-    if (GetAsyncKeyState('W') & 0x8000) fwdInput += 1.0f;
-    if (GetAsyncKeyState('S') & 0x8000) fwdInput -= 1.0f;
-    if (GetAsyncKeyState('D') & 0x8000) strafeInput += 1.0f;
-    if (GetAsyncKeyState('A') & 0x8000) strafeInput -= 1.0f;
-
-    tiro::Vec3 moveDir{
-        std::sin(G.yaw) * fwdInput + std::cos(G.yaw) * strafeInput,
-        0.0f,
-        -std::cos(G.yaw) * fwdInput + std::sin(G.yaw) * strafeInput
-    };
-    if (tiro::len3(moveDir) > 0.01f) {
-        moveDir = tiro::norm3(moveDir);
-        if (G.onGround && !walk) {
-            G.stepTimer -= dt;
-            if (G.stepTimer <= 0.0f) {
-                G.stepTimer = 0.36f;
-                G.audio.play("footstep");
+    // Toggle enter / exit vehicle with 'F' or 'E'
+    if (((GetAsyncKeyState('F') & 0x8000) || (GetAsyncKeyState('E') & 0x8000)) && G.vehicleEnterCooldown <= 0.0f) {
+        if (G.drivingVehicleIdx >= 0) {
+            // Exit vehicle
+            auto& v = G.vehicles[G.drivingVehicleIdx];
+            G.pos = v.pos + tiro::Vec3{std::cos(v.yaw) * 2.5f, 1.75f, std::sin(v.yaw) * 2.5f};
+            G.vel = {0, 0, 0};
+            G.drivingVehicleIdx = -1;
+            G.vehicleEnterCooldown = 0.5f;
+        } else {
+            // Enter nearest vehicle
+            for (size_t i = 0; i < G.vehicles.size(); ++i) {
+                float dist = tiro::len3(G.pos - G.vehicles[i].pos);
+                if (dist < 4.2f) {
+                    G.drivingVehicleIdx = int(i);
+                    G.vehicleEnterCooldown = 0.5f;
+                    G.audio.play("car_engine");
+                    break;
+                }
             }
         }
     }
 
-    tiro::Vec3 nextX = {G.pos.x + moveDir.x * spd * dt, G.pos.y, G.pos.z};
-    if (!collidesPlayer(nextX, 0.48f, eyeH)) G.pos.x = nextX.x;
+    if (G.drivingVehicleIdx >= 0 && G.drivingVehicleIdx < int(G.vehicles.size())) {
+        // Vehicle Driving Simulation (Arcade Vehicle Physics)
+        auto& car = G.vehicles[G.drivingVehicleIdx];
+        float accel = 0.0f;
+        if (GetAsyncKeyState('W') & 0x8000) accel += 22.0f;
+        if (GetAsyncKeyState('S') & 0x8000) accel -= 18.0f;
+        float steerInput = 0.0f;
+        if (GetAsyncKeyState('A') & 0x8000) steerInput += 1.0f;
+        if (GetAsyncKeyState('D') & 0x8000) steerInput -= 1.0f;
 
-    tiro::Vec3 nextZ = {G.pos.x, G.pos.y, G.pos.z + moveDir.z * spd * dt};
-    if (!collidesPlayer(nextZ, 0.48f, eyeH)) G.pos.z = nextZ.z;
+        if (GetAsyncKeyState('H') & 0x8000) {
+            G.audio.play("car_horn");
+        }
 
-    if ((GetAsyncKeyState(VK_SPACE) & 0x8000) && G.onGround) {
-        G.vel.y = G.cfg.jumpSpeed;
-        G.onGround = false;
-    }
+        bool handbrake = (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0;
+        if (handbrake) {
+            car.speed *= (1.0f - dt * 3.6f);
+            G.audio.play("tire_screech");
+        } else {
+            car.speed += accel * dt;
+            car.speed = std::max(-12.0f, std::min(30.0f, car.speed));
+            car.speed *= (1.0f - dt * 0.75f);
+        }
 
-    G.vel.y -= G.cfg.gravity * dt;
-    G.pos.y += G.vel.y * dt;
-    if (G.pos.y <= eyeH) {
-        G.pos.y = eyeH;
-        G.vel.y = 0.0f;
+        car.yaw += steerInput * (car.speed / 12.0f) * 2.6f * dt;
+        car.wheelRot += car.speed * dt * 4.0f;
+
+        tiro::Vec3 fwdMove = {
+            std::sin(car.yaw) * car.speed * dt,
+            0.0f,
+            -std::cos(car.yaw) * car.speed * dt
+        };
+        car.pos.x += fwdMove.x;
+        car.pos.z += fwdMove.z;
+
+        // Dynamic third-person vehicle trailing camera
+        G.pos = car.pos + tiro::Vec3{-std::sin(car.yaw) * 6.8f, 2.7f, std::cos(car.yaw) * 6.8f};
+        G.yaw = car.yaw;
+        G.pitch = -0.16f;
         G.onGround = true;
+    } else {
+        // Movement
+        bool crouch = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 || (GetAsyncKeyState('C') & 0x8000) != 0;
+        bool walk = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        float spd = G.cfg.moveSpeed * (crouch ? 0.52f : (walk ? 0.62f : 1.0f));
+        float eyeH = crouch ? 1.15f : 1.75f;
+
+        float fwdInput = 0.0f, strafeInput = 0.0f;
+        if (GetAsyncKeyState('W') & 0x8000) fwdInput += 1.0f;
+        if (GetAsyncKeyState('S') & 0x8000) fwdInput -= 1.0f;
+        if (GetAsyncKeyState('D') & 0x8000) strafeInput += 1.0f;
+        if (GetAsyncKeyState('A') & 0x8000) strafeInput -= 1.0f;
+
+        tiro::Vec3 moveDir{
+            std::sin(G.yaw) * fwdInput + std::cos(G.yaw) * strafeInput,
+            0.0f,
+            -std::cos(G.yaw) * fwdInput + std::sin(G.yaw) * strafeInput
+        };
+        if (tiro::len3(moveDir) > 0.01f) {
+            moveDir = tiro::norm3(moveDir);
+            if (G.onGround && !walk) {
+                G.stepTimer -= dt;
+                if (G.stepTimer <= 0.0f) {
+                    G.stepTimer = 0.36f;
+                    G.audio.play("footstep");
+                }
+            }
+        }
+
+        tiro::Vec3 nextX = {G.pos.x + moveDir.x * spd * dt, G.pos.y, G.pos.z};
+        if (!collidesPlayer(nextX, 0.48f, eyeH)) G.pos.x = nextX.x;
+
+        tiro::Vec3 nextZ = {G.pos.x, G.pos.y, G.pos.z + moveDir.z * spd * dt};
+        if (!collidesPlayer(nextZ, 0.48f, eyeH)) G.pos.z = nextZ.z;
+
+        if ((GetAsyncKeyState(VK_SPACE) & 0x8000) && G.onGround) {
+            G.vel.y = G.cfg.jumpSpeed;
+            G.onGround = false;
+        }
+
+        G.vel.y -= G.cfg.gravity * dt;
+        G.pos.y += G.vel.y * dt;
+        if (G.pos.y <= eyeH) {
+            G.pos.y = eyeH;
+            G.vel.y = 0.0f;
+            G.onGround = true;
+        }
+
+        // Left mouse shoot (auto for rifle, click for pistol/sniper)
+        if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) {
+            fireActiveWeapon();
+        }
     }
 
-    // Left mouse shoot (auto for rifle, click for pistol/sniper)
-    if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) {
-        fireActiveWeapon();
+    // GTA SA Story Campaign Mission Check
+    if (G.activeMissionIdx >= 0 && G.activeMissionIdx < int(G.storyMissions.size())) {
+        auto& curM = G.storyMissions[G.activeMissionIdx];
+        if (!curM.completed) {
+            tiro::Vec3 playerTargetDiff = G.pos - curM.targetPos;
+            playerTargetDiff.y = 0.0f;
+            if (tiro::len3(playerTargetDiff) < curM.targetRadius) {
+                curM.completed = true;
+                G.cash += curM.rewardCash;
+                G.audio.play("mission_passed");
+                pushKillfeed("MISSION PASSED: " + curM.title + " (+$" + std::to_string(curM.rewardCash) + ")", 0.95f, 0.85f, 0.2f);
+                G.activeMissionIdx++;
+                if (G.activeMissionIdx < int(G.storyMissions.size())) {
+                    G.currentSpeaker = G.storyMissions[G.activeMissionIdx].speaker;
+                    G.currentSubtitle = G.storyMissions[G.activeMissionIdx].dialogue;
+                    G.missionBannerTimer = 6.0f;
+                } else {
+                    G.currentSpeaker = "CJ";
+                    G.currentSubtitle = "The city is ours! You conquered all open world missions!";
+                    G.missionBannerTimer = 8.0f;
+                }
+            }
+        }
     }
 
     // Bomb plant near Site A or Site B with E
@@ -907,6 +1049,50 @@ void renderWorld3D() {
         tiro::drawTexturedBox(G.plantedPos.x, 0.2f, G.plantedPos.z, 0.45f, 0.28f, 0.35f, G.texMgr.loadOrFallback("door"), 1.0f, pulse, 0.2f, 0.15f);
     }
 
+    // GTA SA Story Mission Target Beacon Pillar & Ground Ring
+    if (G.activeMissionIdx >= 0 && G.activeMissionIdx < int(G.storyMissions.size())) {
+        const auto& curM = G.storyMissions[G.activeMissionIdx];
+        if (!curM.completed) {
+            float pulse = 0.8f + 0.2f * std::sin(G.roundTimer * 5.0f);
+            tiro::drawTexturedBox(curM.targetPos.x, 5.0f, curM.targetPos.z, 0.8f, 10.0f, 0.8f, G.texMgr.loadOrFallback("bombsite_a"), 1.0f, pulse, pulse * 0.85f, 0.2f);
+            tiro::drawTexturedBox(curM.targetPos.x, 0.05f, curM.targetPos.z, curM.targetRadius * 1.8f, 0.08f, curM.targetRadius * 1.8f, G.texMgr.loadOrFallback("bombsite_b"), 0.2f, 1.0f, 0.8f, 0.2f);
+        }
+    }
+
+    // 3D Vehicles (Chassis + Cabin + Bumpers + Headlights + 4 Rotating Wheels)
+    GLuint carTex = G.texMgr.loadOrFallback("car_body");
+    GLuint wheelTex = G.texMgr.loadOrFallback("wheel");
+    GLuint carTrimTex = G.texMgr.loadOrFallback("door");
+
+    for (const auto& v : G.vehicles) {
+        glPushMatrix();
+        glTranslatef(v.pos.x, v.pos.y, v.pos.z);
+        glRotatef(-v.yaw * 180.0f / 3.14159265f, 0, 1, 0);
+
+        // Lower Chassis & Hood
+        tiro::drawTexturedBox(0.0f, 0.42f, 0.0f, 2.1f, 0.58f, 4.5f, carTex, 0.5f, v.r, v.g, v.b);
+        // Cabin / Roof & Windows
+        tiro::drawTexturedBox(0.0f, 0.95f, -0.25f, 1.8f, 0.52f, 2.2f, carTrimTex, 0.5f, 0.22f, 0.25f, 0.32f);
+        // Front Grille & Rear Bumper
+        tiro::drawTexturedBox(0.0f, 0.34f, -2.28f, 2.0f, 0.30f, 0.15f, carTrimTex, 1.0f, 0.75f, 0.78f, 0.82f);
+        tiro::drawTexturedBox(0.0f, 0.34f, 2.28f, 2.0f, 0.30f, 0.15f, carTrimTex, 1.0f, 0.75f, 0.78f, 0.82f);
+
+        // Headlights
+        tiro::drawTexturedBox(-0.72f, 0.42f, -2.26f, 0.34f, 0.20f, 0.06f, carTrimTex, 1.0f, 1.0f, 1.0f, 0.75f);
+        tiro::drawTexturedBox(0.72f, 0.42f, -2.26f, 0.34f, 0.20f, 0.06f, carTrimTex, 1.0f, 1.0f, 1.0f, 0.75f);
+        // Taillights
+        tiro::drawTexturedBox(-0.72f, 0.45f, 2.26f, 0.34f, 0.18f, 0.06f, carTrimTex, 1.0f, 0.95f, 0.12f, 0.12f);
+        tiro::drawTexturedBox(0.72f, 0.45f, 2.26f, 0.34f, 0.18f, 0.06f, carTrimTex, 1.0f, 0.95f, 0.12f, 0.12f);
+
+        // 4 Textured Wheels
+        tiro::drawTexturedBox(-1.08f, 0.22f, -1.35f, 0.30f, 0.65f, 0.65f, wheelTex, 1.0f);
+        tiro::drawTexturedBox(1.08f, 0.22f, -1.35f, 0.30f, 0.65f, 0.65f, wheelTex, 1.0f);
+        tiro::drawTexturedBox(-1.08f, 0.22f, 1.35f, 0.30f, 0.65f, 0.65f, wheelTex, 1.0f);
+        tiro::drawTexturedBox(1.08f, 0.22f, 1.35f, 0.30f, 0.65f, 0.65f, wheelTex, 1.0f);
+
+        glPopMatrix();
+    }
+
     // Multi-part articulated tactical humanoid soldiers (head, helmet, chest rig, arms, gloved hands, legs, boots)
     GLuint sleeveTex = G.texMgr.loadOrFallback("sleeves");
     GLuint handTex = G.texMgr.loadOrFallback("hands");
@@ -978,8 +1164,8 @@ void renderWorld3D() {
     glEnable(GL_TEXTURE_2D);
     glDisable(GL_FOG);
 
-    // Viewmodel weapon and textured arms in foreground pass (unless scoped)
-    if (!G.zoomed) {
+    // Viewmodel weapon and textured arms in foreground pass (only on foot, unless scoped)
+    if (!G.zoomed && G.drivingVehicleIdx < 0) {
         glClear(GL_DEPTH_BUFFER_BIT);
         glMatrixMode(GL_MODELVIEW);
         glLoadIdentity();
@@ -1130,6 +1316,40 @@ void renderHud2D() {
         tiro::drawHudRect(cx - 120, cy + 56, 240, 26, 0, 0, 0, 0.75f);
         tiro::drawHudRect(cx - 116, cy + 60, 232 * (G.plantProgress / 2.0f), 18, 0.95f, 0.55f, 0.15f, 0.95f);
         tiro::drawHudText(G.fontBase, cx - 70, cy + 50, "PLANTING C4...", 1, 0.85f, 0.3f);
+    }
+
+    // Vehicle speedometer / Enter prompt
+    if (G.drivingVehicleIdx >= 0 && G.drivingVehicleIdx < int(G.vehicles.size())) {
+        const auto& car = G.vehicles[G.drivingVehicleIdx];
+        float speedMph = std::fabs(car.speed) * 2.8f;
+        tiro::drawHudRect(cx - 160, float(G.height) - 110, 320, 34, 0.05f, 0.07f, 0.10f, 0.85f);
+        char spdText[128];
+        std::snprintf(spdText, sizeof(spdText), "%s | %d MPH | [H]: HORN | [F/E]: EXIT", car.name.c_str(), int(speedMph));
+        tiro::drawHudText(G.fontBase, cx - 146, float(G.height) - 88, spdText, 1.0f, 0.85f, 0.25f);
+    } else {
+        for (const auto& v : G.vehicles) {
+            if (tiro::len3(G.pos - v.pos) < 4.2f) {
+                tiro::drawHudRect(cx - 120, float(G.height) - 110, 240, 32, 0.05f, 0.07f, 0.10f, 0.85f);
+                tiro::drawHudText(G.fontBase, cx - 105, float(G.height) - 88, "[PRESS 'F' OR 'E' TO DRIVE]", 0.35f, 0.95f, 0.45f);
+                break;
+            }
+        }
+    }
+
+    // GTA SA Story Mission Objective Banner (top)
+    if (G.activeMissionIdx >= 0 && G.activeMissionIdx < int(G.storyMissions.size())) {
+        const auto& curM = G.storyMissions[G.activeMissionIdx];
+        tiro::drawHudRect(18, 168, 380, 42, 0.04f, 0.06f, 0.08f, 0.82f);
+        std::string mHead = "MISSION " + std::to_string(curM.id) + ": " + curM.title;
+        tiro::drawHudText(G.fontBase, 26, 185, mHead, 1.0f, 0.85f, 0.22f);
+        tiro::drawHudText(G.fontBase, 26, 202, curM.objective, 0.88f, 0.92f, 0.95f);
+    }
+
+    // Story Dialogue Cutscene Subtitle (bottom-center)
+    if (G.missionBannerTimer > 0.0f && !G.currentSubtitle.empty()) {
+        tiro::drawHudRect(cx - 280, float(G.height) - 162, 560, 44, 0.02f, 0.03f, 0.05f, 0.92f);
+        std::string subLine = "[" + G.currentSpeaker + "]: " + G.currentSubtitle;
+        tiro::drawHudText(G.fontBase, cx - 265, float(G.height) - 134, subLine, 1.0f, 0.90f, 0.35f);
     }
 
     // Buy menu overlay ('B')

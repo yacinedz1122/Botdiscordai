@@ -124,6 +124,7 @@ export function detectEngineStyleHint(
 ):
   | 'tiro_native_exe'
   | 'threejs_modular_fps'
+  | 'threejs_modular_openworld'
   | 'threejs_modular_3d'
   | 'pygame_project'
   | 'godot_project'
@@ -141,15 +142,23 @@ export function detectEngineStyleHint(
     ext === 'html' ||
     ext === 'htm' ||
     /(?:في\s*المتصفح|عبر\s*المتصفح|ملف\s*html|ويب|browser|web\s*game|three\.?js)/i.test(p);
+
+  const isOpenWorldGta =
+    /(?:عالم\s*مفتوح|open[\s-]*world|gta|san\s*andreas|جراند|قراند|سيارات|قيادة|تضاريس|شوارع|مدينة|مدن|قصة\s*(?:عملاقة|كبيرة|ضخمة|gta)|مهمات\s*قصة)/i.test(
+      p
+    );
+
   if (!wantsWebExplicitly) {
     if (
       ext === 'exe' ||
-      /(?:\.exe|\bexe\b|مش\s*localhost|بدون\s*localhost|لعبة\s*حقيقية|تكتشر|textures|cs\s*1\.?6|counter[\s-]*strike|كاونتر|fps|first[\s-]*person|تصويب|شوتر|حرب|3d|ثلاثي|ثلاثية|لعبة\s*كبيرة|لعبة\s*ضخمة)/i.test(
-        p
-      )
+      /(?:\.exe|\bexe\b|مش\s*localhost|بدون\s*localhost|لعبة\s*حقيقية|تكتشر|textures)/i.test(p)
     ) {
       return 'tiro_native_exe';
     }
+  }
+
+  if (isOpenWorldGta) {
+    return 'threejs_modular_openworld';
   }
 
   if (
@@ -159,7 +168,7 @@ export function detectEngineStyleHint(
   ) {
     return 'threejs_modular_fps';
   }
-  if (/(?:3d|ثلاثي\s*الأبعاد|ثلاثية\s*الأبعاد|three\.?js|عالم\s*مفتوح|سباق\s*3d|منظور\s*ثالث)/i.test(p)) {
+  if (/(?:3d|ثلاثي\s*الأبعاد|ثلاثية\s*الأبعاد|three\.?js|سباق\s*3d|منظور\s*ثالث)/i.test(p)) {
     return 'threejs_modular_3d';
   }
   return wantsWebExplicitly ? 'canvas_modular_2d' : 'tiro_native_exe';
@@ -310,6 +319,27 @@ function buildEngineArchitectureGuide(engineStyle: ReturnType<typeof detectEngin
   8. src/ui/hudManager.js — Manages DOM updates, Buy Menu ('B' key + clickable cards for armor/weapons/grenades), 2D Radar minimap canvas (draws map outline, player yaw cone, teammates, spotted enemies, bomb), killfeed entries, Tab scoreboard, damage directional flash.
   9. src/main.js — Ties everything together: Three.js WebGLRenderer, PointerLock FPS camera + WASD movement + Sprint/Shift-walk + Crouch(Ctrl/C) + Jump(Space) + AABB sliding wall collisions, raycast shooting against bots + walls, C4 plant/defuse ('E' near bombsite), round economy loop (Buy Phase -> Combat -> Round End -> Next Round), title/team selector, pause menu.`;
 
+    case 'threejs_modular_openworld':
+      return `TARGET ARCHITECTURE: GTA San Andreas-Tier Retro 3D Open-World Sandbox (GoldSrc/PS2 Era Retro Low-Poly 3D, Multi-File ES Modules + Three.js Importmap).
+- Scale target: Authentic PS2/GTA San Andreas feel (retro low-poly textured urban city & countryside terrain, procedural asphalt roads with yellow dashed markings, curbs, brick buildings with neon signs, palm trees, drivable vehicles, articulated humanoid characters with clothes/sleeves/hands, and deep multi-mission story campaign with dialogue cutscenes — NOT photorealistic GTA VI!).
+- Required modular file structure (9–12 source files + index.html + styles/hud.css):
+  1. index.html — Clean game shell with Three.js importmap (<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>), linking ./styles/hud.css and loading <script type="module" src="./src/main.js"></script>, plus retro GTA SA amber/white HUD: circular minimap radar with player arrow & mission objective blip, wanted stars (1-5), health/armor bars, cash counter ($), weapon icon & ammo, mission title banner, bottom dialogue subtitle bar for story cutscenes, vehicle speedometer & radio station dial.
+  2. styles/hud.css — Authentic GTA San Andreas retro urban styling, mission passed celebration banner, wanted stars glow, mobile touch joysticks (drive, steer, brake, exit car, punch/shoot).
+  3. src/textures/proceduralTextures.js — Procedural HTML5 Canvas -> THREE.CanvasTexture generator for all retro textures (asphalt road with painted yellow dashes, concrete sidewalk curb, weathered brick tenement with graffiti, glass skyscraper panels, car metallic paint + chrome bumpers + headlights + tail lights, rubber wheels with alloy rims, palm tree bark and fronds, dirt terrain, protagonist tank-top/jeans, pedestrian outfits, cop uniforms) with crisp Nearest/Linear filtering. Zero external image URLs!
+  4. src/world/cityMap.js — Open-world urban city and terrain layout (Downtown district with high-rises, Grove Street-inspired neighborhood cul-de-sac, industrial docks, seaside boulevard with palm trees, road intersections, traffic lights, streetlamps, fire hydrants, collision colliders for all buildings and props).
+  5. src/entities/vehicles.js — Complete arcade vehicle physics system: drivable muscle cars, lowriders, and police cruisers. Built from multi-part 3D groups (car body, roof, hood, bumpers, glowing headlights, 4 rotating textured wheels with steerable front wheels). Implements acceleration, reverse, steering with drift, braking, enter/exit vehicle ('F' / 'Enter' key or touch button), vehicle horn ('H'), and headlight toggles.
+  6. src/entities/character.js — Articulated humanoid player character (head, face, torso, arms with textured sleeves, hands gripping steering wheel or weapons, legs, sneakers) with smooth run/walk animations, jump, punch/melee, weapon aiming, and entering car door animation.
+  7. src/story/missionSystem.js — Epic GTA SA multi-mission story campaign:
+     - Mission 1: "Homecoming & The Ride" — Reach the family safehouse, secure the muscle car, and visit the weapon shop.
+     - Mission 2: "Turf War Retaliation" — Repel rival gang ambush at the gas station with your allies.
+     - Mission 3: "High-Speed Heist" — Infiltrate the downtown syndicate vault, escape police pursuit with wanted level heat.
+     - Mission 4: "The Kingpin Showdown" — Final confrontation at the skyscraper penthouse.
+     Includes objective waypoints (3D glowing beacon in world + radar blip), scripted dialogue cutscene banners with character subtitles, mission audio cues, and cash/respect rewards!
+  8. src/ai/pedestriansAndTraffic.js — Ambient living city life: articulated pedestrians walking sidewalks, reactive AI (fleeing gunfire/accidents), ambient traffic cars cruising along road lanes with collision avoidance.
+  9. src/audio/radioAndSfx.js — Procedural Web Audio sound system: car engine revs/acceleration pitch, tire squeals, horn, police sirens, gunshots, punch thuds, and 3 selectable retro radio stations (West Coast 90s Hip-Hop, Synthwave Rock, Talk Radio Chatter) synthesized cleanly via oscillators and filters.
+  10. src/ui/hudManager.js — Manages live DOM updates: circular minimap radar drawing player pos, yaw cone, mission markers, wanted stars, health/armor, dialogue subtitles with typewriter effect, and mission complete banners.
+  11. src/main.js — Ties all subsystems together: Three.js WebGLRenderer, third-person trailing camera (smoothly switching to dynamic chase camera when entering cars), input handling (WASD + Mouse + Touch), physics & collision resolution, world updates, and story mission loop.`;
+
     case 'threejs_modular_3d':
       return `TARGET ARCHITECTURE: Large Retro 3D Multi-File Game (Three.js Importmap + Modular ES6 Modules).
 - Organize cleanly into index.html (shell + Three.js importmap CDN 0.170.0 + DOM HUD), styles/game.css, src/textures/proceduralTextures.js (100% procedural CanvasTextures, zero external images), src/world/levelBuilder.js, src/entities/playerController.js, src/entities/enemySystem.js, src/audio/sfxEngine.js, src/ui/hudManager.js, and src/main.js.`;
@@ -350,6 +380,7 @@ function buildStarterSupportFiles(
   const extra: ForgeVirtualFile[] = [];
   const isWeb =
     engineStyle === 'threejs_modular_fps' ||
+    engineStyle === 'threejs_modular_openworld' ||
     engineStyle === 'threejs_modular_3d' ||
     engineStyle === 'canvas_modular_2d';
 

@@ -255,6 +255,92 @@ function paintPixelTexture(
         } else {
           setPx(x, y, 38 + micro, 42 + micro, 48 + micro); // barrel/iron sights
         }
+      } else if (kind === 'asphalt') {
+        // City roadway: dark asphalt with yellow dashed center divider line
+        const isCenterYellow = Math.abs(x - width / 2) < 3 && ((y >> 4) % 2 === 0);
+        const roadGrain = (hash2d(x, y, 719) - 0.5) * 18;
+        if (isCenterYellow) {
+          setPx(x, y, 220 + roadGrain * 0.5, 175 + roadGrain * 0.5, 32);
+        } else {
+          setPx(x, y, 42 + roadGrain, 45 + roadGrain, 48 + roadGrain);
+        }
+      } else if (kind === 'sidewalk') {
+        // Pedestrian sidewalk with stone seams and curb edge
+        const curbEdge = x < 6 || x >= width - 6;
+        const seam = y % 32 === 0 || x % 32 === 0;
+        const stoneNoise = (hash2d(x, y, 551) - 0.5) * 14;
+        if (curbEdge) {
+          setPx(x, y, 110 + stoneNoise, 112 + stoneNoise, 115 + stoneNoise);
+        } else if (seam) {
+          setPx(x, y, 80, 82, 85);
+        } else {
+          setPx(x, y, 145 + stoneNoise, 148 + stoneNoise, 152 + stoneNoise);
+        }
+      } else if (kind === 'building') {
+        // Urban skyscraper / tenement facade with glass windows and brick piers
+        const col = Math.floor(x / 16);
+        const row = Math.floor(y / 24);
+        const isWindow = (col % 2 === 1) && (y % 24 > 6 && y % 24 < 18);
+        const windowFrame = isWindow && (x % 16 === 1 || x % 16 === 15 || y % 24 === 7 || y % 24 === 17);
+        if (windowFrame) {
+          setPx(x, y, 50, 52, 56);
+        } else if (isWindow) {
+          const glassGlow = ((row + col) % 3 === 0) ? 50 : 0;
+          setPx(x, y, 55 + glassGlow, 80 + glassGlow, 110 + glassGlow);
+        } else {
+          // Weathered red/brown brick pier
+          setPx(x, y, 135 + n * 0.8, 72 + n * 0.6, 52 + n * 0.5);
+        }
+      } else if (kind === 'car_body') {
+        // Metallic automotive paint with reflection curve and door seam lines
+        const sheen = Math.sin((y / height) * Math.PI) * 35;
+        const doorSeam = x === 16 || x === width - 16 || y === height - 12;
+        if (doorSeam) {
+          setPx(x, y, 22, 24, 28);
+        } else {
+          setPx(x, y, pr * 0.85 + sheen + n * 0.3, pg * 0.85 + sheen + n * 0.3, pb * 0.85 + sheen + n * 0.3);
+        }
+      } else if (kind === 'wheel') {
+        // Vehicle tire: dark rubber tread surrounding silver 5-spoke alloy rim
+        const nx = (x / width) * 2 - 1;
+        const ny = (y / height) * 2 - 1;
+        const dist = Math.hypot(nx, ny);
+        if (dist > 0.88) {
+          setPx(x, y, 25, 26, 28); // outer tread
+        } else if (dist > 0.55) {
+          const treadRib = (Math.atan2(ny, nx) * 8) % 1 > 0.5;
+          setPx(x, y, treadRib ? 32 : 22, treadRib ? 34 : 24, treadRib ? 36 : 26);
+        } else if (dist > 0.48) {
+          setPx(x, y, 160, 165, 172); // silver rim lip
+        } else if (dist > 0.16) {
+          const spokeAngle = (Math.atan2(ny, nx) + Math.PI) / (Math.PI * 2);
+          const isSpoke = ((spokeAngle * 5) % 1) < 0.35;
+          if (isSpoke) setPx(x, y, 195 + micro, 200 + micro, 208 + micro);
+          else setPx(x, y, 35, 38, 42); // brake disc gap
+        } else {
+          setPx(x, y, 70, 74, 80); // center hub
+        }
+      } else if (kind === 'tree_palm') {
+        // Palm tree bark segments with tropical green fronds
+        const isBark = y > height * 0.35;
+        if (isBark) {
+          const ring = y % 8 < 2;
+          setPx(x, y, ring ? 75 : 108 + n * 0.6, ring ? 55 : 82 + n * 0.5, ring ? 38 : 56 + n * 0.4);
+        } else {
+          const leafVein = Math.abs((x - width / 2) * 1.5 + (y - height * 0.15)) < 6;
+          setPx(x, y, leafVein ? 45 : 32 + micro, leafVein ? 120 : 96 + micro, leafVein ? 38 : 28 + micro);
+        }
+      } else if (kind === 'police') {
+        // Police patrol car markings: deep navy blue, white center door with gold star badge
+        const isWhiteDoor = x > width * 0.20 && x < width * 0.80 && y > height * 0.25 && y < height * 0.75;
+        const isBadge = isWhiteDoor && Math.hypot((x - width / 2) / 8, (y - height / 2) / 8) < 1.0;
+        if (isBadge) {
+          setPx(x, y, 220, 185, 45); // gold star badge
+        } else if (isWhiteDoor) {
+          setPx(x, y, 235, 238, 242); // white door panel
+        } else {
+          setPx(x, y, 18, 24, 48); // midnight police blue
+        }
       } else if (kind === 'sky') {
         const t = y / height;
         const r = pr * (0.45 + 0.55 * t) + n * 0.25;
@@ -277,7 +363,7 @@ export async function generateTexturePackAssets(params: {
   primaryHex?: string;
   accentHex?: string;
   skyHex?: string;
-  theme?: 'dust_fps' | 'scifi' | 'dark_dungeon' | 'outdoor' | 'arcade';
+  theme?: 'open_world_city' | 'dust_fps' | 'scifi' | 'dark_dungeon' | 'outdoor' | 'arcade';
 }): Promise<GeneratedTextureAsset[]> {
   const size = 128;
   const specs: Array<{ name: string; kind: string; primary?: string; accent?: string }> = [
@@ -292,6 +378,13 @@ export async function generateTexturePackAssets(params: {
     { name: 'hands', kind: 'hands' },
     { name: 'sleeves', kind: 'sleeves' },
     { name: 'weapon', kind: 'weapon' },
+    { name: 'asphalt', kind: 'asphalt' },
+    { name: 'sidewalk', kind: 'sidewalk' },
+    { name: 'building', kind: 'building' },
+    { name: 'car_body', kind: 'car_body', primary: params.primaryHex || '#c43228', accent: params.accentHex || '#222222' },
+    { name: 'wheel', kind: 'wheel' },
+    { name: 'tree_palm', kind: 'tree_palm' },
+    { name: 'police', kind: 'police' },
     { name: 'sky', kind: 'sky', primary: params.skyHex || '#82a9c9', accent: '#e6d3b3' },
   ];
 
@@ -409,6 +502,74 @@ function synthSoundSamples(kind: string, sr = 22050): Float32Array {
     return out;
   }
 
+  if (kind === 'car_engine') {
+    // V8 engine rumble with low frequency harmonics
+    const len = Math.floor(sr * 0.45);
+    const out = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      const base = Math.sin(2 * Math.PI * 62 * t);
+      const sub = Math.sin(2 * Math.PI * 31 * t) * 0.7;
+      const chug = Math.sin(2 * Math.PI * 124 * t) * 0.4;
+      out[i] = (base + sub + chug + noise() * 0.22) * 0.65;
+    }
+    return out;
+  }
+
+  if (kind === 'car_horn') {
+    // Twin-tone automotive horn (dual tuned chord 340Hz + 410Hz)
+    const len = Math.floor(sr * 0.40);
+    const out = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      const env = Math.min(1, t * 40) * Math.min(1, (0.40 - t) * 20);
+      const h1 = Math.sin(2 * Math.PI * 345 * t);
+      const h2 = Math.sin(2 * Math.PI * 415 * t);
+      out[i] = (h1 * 0.5 + h2 * 0.5) * env * 0.75;
+    }
+    return out;
+  }
+
+  if (kind === 'tire_screech') {
+    // High-pitched vehicle tire skid / drift sound
+    const len = Math.floor(sr * 0.35);
+    const out = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      const env = Math.sin((t / 0.35) * Math.PI);
+      const whine = Math.sin(2 * Math.PI * (1450 + Math.sin(t * 30) * 180) * t);
+      out[i] = (whine * 0.55 + noise() * 0.45) * env * 0.65;
+    }
+    return out;
+  }
+
+  if (kind === 'siren') {
+    // Police pursuit siren sweep
+    const len = Math.floor(sr * 0.60);
+    const out = new Float32Array(len);
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      const sweep = 700 + Math.sin(t * 12) * 280;
+      out[i] = Math.sin(2 * Math.PI * sweep * t) * 0.55;
+    }
+    return out;
+  }
+
+  if (kind === 'mission_passed') {
+    // GTA-style celebratory mission passed synth fanfare
+    const len = Math.floor(sr * 0.85);
+    const out = new Float32Array(len);
+    const notes = [440, 554, 659, 880]; // A major arpeggio
+    for (let i = 0; i < len; i++) {
+      const t = i / sr;
+      const nIdx = Math.min(notes.length - 1, Math.floor(t / 0.18));
+      const freq = notes[nIdx];
+      const env = Math.exp(-((t % 0.18) * 8));
+      out[i] = Math.sin(2 * Math.PI * freq * t) * env * 0.65;
+    }
+    return out;
+  }
+
   // footstep / jump
   const len = Math.floor(sr * 0.08);
   const out = new Float32Array(len);
@@ -430,6 +591,11 @@ export function generateWavAudioPack(): GeneratedAudioAsset[] {
     'footstep',
     'explosion',
     'buy',
+    'car_engine',
+    'car_horn',
+    'tire_screech',
+    'siren',
+    'mission_passed',
   ];
   return names.map((name) => ({
     name,

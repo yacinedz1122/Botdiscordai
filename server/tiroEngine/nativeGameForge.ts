@@ -16,7 +16,7 @@ interface NativeGameDesignPlan {
   slug: string;
   summary: string;
   controls: string;
-  theme: 'dust_fps' | 'scifi' | 'dark_dungeon' | 'outdoor' | 'arcade';
+  theme: 'open_world_city' | 'dust_fps' | 'scifi' | 'dark_dungeon' | 'outdoor' | 'arcade';
   primaryHex: string;
   accentHex: string;
   skyHex: string;
@@ -62,7 +62,7 @@ const NATIVE_GAME_PLAN_SCHEMA: Record<string, unknown> = {
     slug: { type: 'string' },
     summary: { type: 'string' },
     controls: { type: 'string' },
-    theme: { type: 'string', enum: ['dust_fps', 'scifi', 'dark_dungeon', 'outdoor', 'arcade'] },
+    theme: { type: 'string', enum: ['open_world_city', 'dust_fps', 'scifi', 'dark_dungeon', 'outdoor', 'arcade'] },
     primaryHex: { type: 'string' },
     accentHex: { type: 'string' },
     skyHex: { type: 'string' },
@@ -88,7 +88,24 @@ const NATIVE_GAME_PLAN_SCHEMA: Record<string, unknown> = {
           w: { type: 'number' },
           h: { type: 'number' },
           d: { type: 'number' },
-          tex: { type: 'string', enum: ['wall', 'crate', 'floor', 'door', 'bombsite_a', 'bombsite_b'] },
+          tex: {
+            type: 'string',
+            enum: [
+              'wall',
+              'crate',
+              'floor',
+              'door',
+              'bombsite_a',
+              'bombsite_b',
+              'asphalt',
+              'sidewalk',
+              'building',
+              'tree_palm',
+              'car_body',
+              'wheel',
+              'police',
+            ],
+          },
           solid: { type: 'boolean' },
           hex: { type: 'string' },
         },
@@ -188,6 +205,69 @@ function defaultDust16Plan(titleOverride?: string): NativeGameDesignPlan {
       { name: 'AK-47', price: 2700, damage: 36, headMult: 3.8, fireDelay: 0.10, magSize: 30, reserveMax: 90, spread: 0.018, range: 150, isSniper: false, isMelee: false, hex: '#7a4b28' },
       { name: 'M4A1', price: 3100, damage: 32, headMult: 3.5, fireDelay: 0.09, magSize: 30, reserveMax: 90, spread: 0.012, range: 150, isSniper: false, isMelee: false, hex: '#2e343d' },
       { name: 'AWP', price: 4750, damage: 115, headMult: 2.5, fireDelay: 1.15, magSize: 10, reserveMax: 30, spread: 0.002, range: 240, isSniper: true, isMelee: false, hex: '#2b5532' },
+    ],
+  };
+}
+
+function defaultOpenWorldGtaPlan(titleOverride?: string): NativeGameDesignPlan {
+  return {
+    title: titleOverride || 'Grand City: San Andreas 3D',
+    slug: 'grand_city_san_andreas',
+    summary: 'لعبة عالم مفتوح ثلاثية الأبعاد بأسلوب GTA San Andreas الكلاسيكي: قيادة سيارات، تضاريس وشوارع، قصة ومهمات عملاقة، وأسلحة ومطاردات.',
+    controls: 'WASD: الحركة والقيادة | F/E: ركوب/نزول السيارة | H: بوق السيارة | Space: فرملة يد / قفز | Mouse: تصويب وإطلاق | 1-5: تبديل الأسلحة | Tab: الإحصائيات',
+    theme: 'open_world_city',
+    primaryHex: '#1e2229',
+    accentHex: '#d4af37',
+    skyHex: '#7eb6d9',
+    fogHex: '#b2c8d8',
+    startCash: 1500,
+    enemyCount: 6,
+    allyCount: 3,
+    playerSpawn: [0, 1.75, 28],
+    bombSiteA: [26, 0.2, -26],
+    bombSiteB: [-24, 0.2, 14],
+    waypoints: [
+      [0, 1, 24],
+      [18, 1, 14],
+      [24, 1, -12],
+      [0, 1, -26],
+      [-22, 1, -18],
+      [-18, 1, 12],
+    ],
+    blocks: [
+      // Main 4-Lane City Avenue & Intersections (Asphalt Roads)
+      { x: 0, y: 0.01, z: 0, w: 14, h: 0.02, d: 96, tex: 'asphalt', solid: false },
+      { x: 0, y: 0.01, z: 0, w: 96, h: 0.02, d: 14, tex: 'asphalt', solid: false },
+      // Pedestrian Sidewalks with Curbs
+      { x: -9, y: 0.12, z: 0, w: 4, h: 0.24, d: 96, tex: 'sidewalk', solid: false },
+      { x: 9, y: 0.12, z: 0, w: 4, h: 0.24, d: 96, tex: 'sidewalk', solid: false },
+      { x: 0, y: 0.12, z: -9, w: 96, h: 0.24, d: 4, tex: 'sidewalk', solid: false },
+      { x: 0, y: 0.12, z: 9, w: 96, h: 0.24, d: 4, tex: 'sidewalk', solid: false },
+      // City Buildings & Tenements (Downtown & Ghetto)
+      { x: 26, y: 12, z: 26, w: 22, h: 24, d: 22, tex: 'building', solid: true },
+      { x: -26, y: 9, z: 26, w: 22, h: 18, d: 22, tex: 'building', solid: true },
+      { x: -26, y: 14, z: -26, w: 22, h: 28, d: 22, tex: 'building', solid: true },
+      { x: 26, y: 8, z: -26, w: 22, h: 16, d: 22, tex: 'building', solid: true },
+      // Safehouse & Garage
+      { x: -16, y: 3.5, z: 18, w: 10, h: 7, d: 8, tex: 'wall', solid: true },
+      { x: -16, y: 2.2, z: 13.8, w: 4.5, h: 4.4, d: 0.5, tex: 'door', solid: true },
+      // West Coast Boulevard Palm Trees
+      { x: -10, y: 4, z: 20, w: 1.0, h: 8, d: 1.0, tex: 'tree_palm', solid: true },
+      { x: -10, y: 4, z: -20, w: 1.0, h: 8, d: 1.0, tex: 'tree_palm', solid: true },
+      { x: 10, y: 4, z: 20, w: 1.0, h: 8, d: 1.0, tex: 'tree_palm', solid: true },
+      { x: 10, y: 4, z: -20, w: 1.0, h: 8, d: 1.0, tex: 'tree_palm', solid: true },
+      // Perimeter boundaries
+      { x: 0, y: 5, z: -50, w: 100, h: 10, d: 2, tex: 'wall', solid: true },
+      { x: 0, y: 5, z: 50, w: 100, h: 10, d: 2, tex: 'wall', solid: true },
+      { x: -50, y: 5, z: 0, w: 2, h: 10, d: 100, tex: 'wall', solid: true },
+      { x: 50, y: 5, z: 0, w: 2, h: 10, d: 100, tex: 'wall', solid: true },
+    ],
+    weapons: [
+      { name: 'Baseball Bat', price: 0, damage: 45, headMult: 1.8, fireDelay: 0.45, magSize: 1, reserveMax: 0, spread: 0.0, range: 3.2, isSniper: false, isMelee: true, hex: '#c49558' },
+      { name: 'Pistol 9mm', price: 300, damage: 32, headMult: 2.8, fireDelay: 0.18, magSize: 15, reserveMax: 60, spread: 0.012, range: 120, isSniper: false, isMelee: false, hex: '#2b2d30' },
+      { name: 'Micro SMG', price: 1200, damage: 24, headMult: 2.5, fireDelay: 0.08, magSize: 30, reserveMax: 120, spread: 0.022, range: 110, isSniper: false, isMelee: false, hex: '#3a3f45' },
+      { name: 'AK-47', price: 2500, damage: 38, headMult: 3.5, fireDelay: 0.11, magSize: 30, reserveMax: 90, spread: 0.016, range: 160, isSniper: false, isMelee: false, hex: '#7a4522' },
+      { name: 'Sniper Rifle', price: 4200, damage: 120, headMult: 2.6, fireDelay: 1.2, magSize: 10, reserveMax: 30, spread: 0.002, range: 250, isSniper: true, isMelee: false, hex: '#243026' },
     ],
   };
 }
@@ -293,19 +373,21 @@ export async function forgeNativeExeGame(params: {
   const baseUrl = params.appBaseUrl.replace(/\/+$/, '');
   params.onProgress?.('planning', 'تصميم خريطة اللعبة والأسلحة والتكتشرز على محرك TIRO...');
 
-  let plan: NativeGameDesignPlan = defaultDust16Plan();
+  const isOpenWorld = /(?:عالم\s*مفتوح|open[\s-]*world|gta|san\s*andreas|جراند|قراند|سيارات|قيادة|تضاريس|شوارع|مدينة|مدن|قصة)/i.test(params.prompt);
+  let plan: NativeGameDesignPlan = isOpenWorld ? defaultOpenWorldGtaPlan() : defaultDust16Plan();
   try {
     const aiRes = await runUnifiedAi({
       startGeminiModel: 'gemini-4-hydrogen',
       thinking_level: 'medium',
       system_instruction: `You are TIRO Native Game Engine Architect.
-Design a complete 3D tactical game specification for TIRO-Forge Win32 OpenGL Engine (runs directly via native .exe + PNG/TGA textures + WAV sounds — ZERO localhost, ZERO browser!).
+Design a complete 3D game specification for TIRO-Forge Win32 OpenGL Engine (runs directly via native .exe + PNG/TGA textures + WAV sounds — ZERO localhost, ZERO browser!).
 
 DESIGN RULES:
-1. Build a rich 3D tactical arena (map bounds roughly X: -48..48, Z: -48..48) with 18 to 35 well-placed walls, cover crates, mid corridors, double doors, Bombsite A, Bombsite B, and 6-10 patrol waypoints so bots navigate smoothly without getting trapped!
-2. Provide 5 balanced weapons in \`weapons\` (slot 1 melee/knife, slot 2 pistol, slots 3-5 rifles/SMGs/AWP sniper with \`isSniper: true\`). Keep weapon names clean ASCII.
-3. Choose cohesive hex colors matching the requested theme (e.g. CS 1.6 sandstone desert, night ops dark blue, sci-fi cyber metallic, dungeon stone).
-4. Write \`title\`, \`summary\`, and \`controls\` cleanly (matching user's language for summary/controls, ASCII-friendly \`title\` and \`slug\` for Windows .exe naming).`,
+1. If the request is for an open world or GTA-style game, set theme: 'open_world_city', use open-world textures ('asphalt' for roads, 'sidewalk' for pedestrian paths, 'building' for tenements/skyscrapers, 'tree_palm' for palm trees, 'door' for garage/safehouse, 'car_body' for cars), layout roads & sidewalks with buildings and safehouse, and provide street weapons (Baseball Bat, Pistol 9mm, Micro SMG, AK-47, Sniper).
+2. If tactical shooter / arena, build a rich arena (X: -48..48, Z: -48..48) with walls, crates, mid corridors, doors, Bombsites A & B.
+3. Provide 5 balanced weapons in \`weapons\` (slot 1 melee/knife/bat, slot 2 pistol/9mm, slots 3-5 rifles/SMGs/sniper with \`isSniper: true\`).
+4. Choose cohesive hex colors matching the requested theme (e.g. GTA city asphalt/gold, CS 1.6 sandstone desert, night ops dark blue, sci-fi metallic).
+5. Write \`title\`, \`summary\`, and \`controls\` cleanly (matching user's language for summary/controls, ASCII-friendly \`title\` and \`slug\` for Windows .exe naming).`,
       input: `Build a real standalone .exe game matching this request:\n${params.prompt}`,
       response_format: {
         type: 'text',
@@ -321,18 +403,21 @@ DESIGN RULES:
     if (f >= 0 && l > f) raw = raw.slice(f, l + 1);
     const parsed = JSON.parse(raw) as Partial<NativeGameDesignPlan>;
     if (Array.isArray(parsed.blocks) && parsed.blocks.length >= 8 && Array.isArray(parsed.weapons) && parsed.weapons.length >= 3) {
+      const defaultPlan = isOpenWorld
+        ? defaultOpenWorldGtaPlan(typeof parsed.title === 'string' ? parsed.title : undefined)
+        : defaultDust16Plan(typeof parsed.title === 'string' ? parsed.title : undefined);
       plan = {
-        ...defaultDust16Plan(typeof parsed.title === 'string' ? parsed.title : undefined),
+        ...defaultPlan,
         ...parsed,
         slug: sanitizeFilenameSlug(String(parsed.slug || parsed.title || 'tiro_game'), 'tiro_game'),
-        playerSpawn: Array.isArray(parsed.playerSpawn) && parsed.playerSpawn.length === 3 ? (parsed.playerSpawn as [number, number, number]) : [0, 1.75, 36],
-        bombSiteA: Array.isArray(parsed.bombSiteA) && parsed.bombSiteA.length === 3 ? (parsed.bombSiteA as [number, number, number]) : [26, 0.2, -26],
-        bombSiteB: Array.isArray(parsed.bombSiteB) && parsed.bombSiteB.length === 3 ? (parsed.bombSiteB as [number, number, number]) : [-26, 0.2, -24],
-        waypoints: Array.isArray(parsed.waypoints) && parsed.waypoints.length >= 3 ? parsed.waypoints : defaultDust16Plan().waypoints,
+        playerSpawn: Array.isArray(parsed.playerSpawn) && parsed.playerSpawn.length === 3 ? (parsed.playerSpawn as [number, number, number]) : defaultPlan.playerSpawn,
+        bombSiteA: Array.isArray(parsed.bombSiteA) && parsed.bombSiteA.length === 3 ? (parsed.bombSiteA as [number, number, number]) : defaultPlan.bombSiteA,
+        bombSiteB: Array.isArray(parsed.bombSiteB) && parsed.bombSiteB.length === 3 ? (parsed.bombSiteB as [number, number, number]) : defaultPlan.bombSiteB,
+        waypoints: Array.isArray(parsed.waypoints) && parsed.waypoints.length >= 3 ? parsed.waypoints : defaultPlan.waypoints,
       };
     }
   } catch {
-    // Fallback cleanly to built-in CS 1.6 arena if model fails
+    // Fallback cleanly to built-in plan if model fails
   }
 
   params.onProgress?.(
