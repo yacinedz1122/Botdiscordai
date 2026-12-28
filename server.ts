@@ -19,6 +19,7 @@ import { getAiCascadeStatus } from './server/aiCascade.ts';
 import { registerLifeOsRoutes } from './server/lifeOsRoutes.ts';
 import { registerForgeRoutes } from './server/discordForge.ts';
 import { registerGameStudioRoutes } from './server/gameStudioRoutes.ts';
+import { registerPhotoshopRoutes } from './server/photoshopRoutes.ts';
 import { registerGithubForgeWebhookRoute } from './server/discordForgeGithub.ts';
 import {
   purgeExpiredEphemeralVideos,
@@ -27,8 +28,8 @@ import {
 import { markStaleForgeJobsOnBoot } from './server/discordGameStudio.ts';
 
 const app = express();
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '25mb' }));
+app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
 // Lightweight health check endpoint for container lifecycle
 app.get('/api/health', (_req, res) => {
@@ -129,6 +130,8 @@ registerLifeOsRoutes(app);
 registerForgeRoutes(app);
 // Register In-Website Universal Game Studio API routes (/api/game-studio/*)
 registerGameStudioRoutes(app);
+// Register TIRO Photoshop & Thumbnail Studio API routes (/api/photoshop/*)
+registerPhotoshopRoutes(app);
 registerGithubForgeWebhookRoute(app, () => {
   const raw = process.env['APP_URL'];
   return raw && raw !== 'MY_APP_URL'

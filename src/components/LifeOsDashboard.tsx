@@ -6,6 +6,7 @@ import {
   Gamepad2,
   Hash,
   Home,
+  Image as ImageIcon,
   Instagram,
   KeyRound,
   LayoutGrid,
@@ -21,8 +22,9 @@ import SmartHouse3D, {
   type SmartHouseState,
 } from './SmartHouse3D';
 import GameStudioPanel from './GameStudioPanel';
+import PhotoshopStudio from './PhotoshopStudio';
 
-type OsMode = 'house' | 'studio' | 'discord' | 'instagram' | 'config';
+type OsMode = 'house' | 'studio' | 'photoshop' | 'discord' | 'instagram' | 'config';
 
 interface GuildChannel {
   id: string;
@@ -633,6 +635,19 @@ export default function LifeOsDashboard({ onOpenClassic }: LifeOsDashboardProps)
           <Gamepad2 className="h-5 w-5" />
         </button>
 
+        {/* Photoshop & Thumbnail Studio */}
+        <button
+          onClick={() => setMode('photoshop')}
+          title="فوتوشوب وصانع الصور المصغرة"
+          className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl transition-colors ${
+            mode === 'photoshop'
+              ? 'bg-sky-600 text-white'
+              : 'bg-[#141720] text-slate-400 hover:rounded-xl hover:bg-sky-500/20 hover:text-sky-300'
+          }`}
+        >
+          <ImageIcon className="h-5 w-5" />
+        </button>
+
         {/* Discord Mode */}
         <button
           onClick={() => setMode('discord')}
@@ -731,6 +746,7 @@ export default function LifeOsDashboard({ onOpenClassic }: LifeOsDashboardProps)
             <h1 className="truncate font-bold tracking-tight text-white">
               {mode === 'house' && 'البيت الذكي — تيرو'}
               {mode === 'studio' && 'استوديو ومحرك الألعاب — TIRO'}
+              {mode === 'photoshop' && 'فوتوشوب وصانع الصور المصغرة — TIRO'}
               {mode === 'discord' && 'ديسكورد'}
               {mode === 'instagram' && 'إنستغرام DM'}
               {mode === 'config' && 'الربط والمفاتيح'}
@@ -801,6 +817,9 @@ export default function LifeOsDashboard({ onOpenClassic }: LifeOsDashboardProps)
 
         {/* ── VIEW 0: UNIVERSAL GAME ENGINE STUDIO ── */}
         {mode === 'studio' && <GameStudioPanel />}
+
+        {/* ── VIEW 0B: PHOTOSHOP & THUMBNAIL STUDIO ── */}
+        {mode === 'photoshop' && <PhotoshopStudio />}
 
         {/* ── VIEW 1: INTERACTIVE 3D SMART HOUSE + AI RESIDENT CHAT ── */}
         {mode === 'house' && (
