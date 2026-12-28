@@ -83,10 +83,34 @@ interface ThumbJobItem {
   discord_status: string;
   preview_data_url: string;
   project_json: string;
+  youtube_refs_json?: string;
+  critique_json?: string;
+  character_names_json?: string;
   error: string;
   created_at: string;
   updated_at: string;
   logs: ThumbJobLog[];
+}
+
+interface ParsedYouTubeRef {
+  videoId: string;
+  title: string;
+  thumbnailUrl: string;
+  watchUrl: string;
+}
+
+interface ParsedThumbCritique {
+  score?: number;
+  passed?: boolean;
+  round?: number;
+  missing?: string[];
+  fixesApplied?: string[];
+  summaryAr?: string;
+  provider?: string;
+  ytAvgContrast?: number;
+  ytAvgSaturation?: number;
+  draftContrast?: number;
+  draftSaturation?: number;
 }
 
 interface WebImgItem {
@@ -2525,7 +2549,7 @@ export default function PhotoshopStudio() {
                     value={thumbJobPrompt}
                     onChange={(e) => setThumbJobPrompt(e.target.value)}
                     rows={3}
-                    placeholder="مثال: صورة مصغرة GTA VI سيارة رياضية نيون ليلاً مع عنوان حماسي..."
+                    placeholder="مثال: مواجهة ناروتو ضد ساسكي بخلفية نار وبرق وعناصر إضافية..."
                     className="w-full resize-none rounded-lg border border-slate-700 bg-[#0f121a] p-2 text-xs text-white placeholder-slate-500 focus:border-indigo-500/60 focus:outline-none"
                   />
 
@@ -2670,6 +2694,110 @@ export default function PhotoshopStudio() {
                         />
                       </div>
                     )}
+
+                    {/* Characters + YouTube Comparison Verdict + Auto-Fixes */}
+                    {(() => {
+                      let ytRefs: ParsedYouTubeRef[] = [];
+                      let critique: ParsedThumbCritique | null = null;
+                      let charNames: string[] = [];
+                      try {
+                        const rawYt = JSON.parse(activeThumbJob.youtube_refs_json || '[]');
+                        if (Array.isArray(rawYt)) ytRefs = rawYt;
+                      } catch {
+                        // ignore
+                      }
+                      try {
+                        const rawC = JSON.parse(activeThumbJob.critique_json || '{}');
+                        if (rawC && typeof rawC.score === 'number') critique = rawC;
+                      } catch {
+                        // ignore
+                      }
+                      try {
+                        const rawCh = JSON.parse(activeThumbJob.character_names_json || '[]');
+                        if (Array.isArray(rawCh)) charNames = rawCh;
+                      } catch {
+                        // ignore
+                      }
+                      if (!charNames.length && !critique && !ytRefs.length) return null;
+                      return (
+                        <div className="space-y-2 rounded-lg border border-slate-800/90 bg-[#06080d] p-2 text-[10px]">
+                          {charNames.length > 0 && (
+                            <div className="text-slate-300">
+                              <span className="font-bold text-indigo-300">الشخصيات:</span>{' '}
+                              {charNames.join(' · ')}
+                            </div>
+                          )}
+
+                          {critique && (
+                            <div className="space-y-1 border-t border-slate-800/70 pt-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-bold text-slate-200">
+                                  تقييم المقارنة مع يوتيوب
+                                </span>
+                                <span
+                                  className={`font-mono font-bold tabular-nums ${
+                                    (critique.score || 0) >= 82 ? 'text-emerald-400' : 'text-amber-400'
+                                  }`}
+                                >
+                                  {critique.score}/100 · جولة {critique.round || 1}
+                                </span>
+                              </div>
+                              {critique.summaryAr && (
+                                <p className="leading-relaxed text-slate-400">{critique.summaryAr}</p>
+                              )}
+                              {typeof critique.draftContrast === 'number' && typeof critique.ytAvgContrast === 'number' && (
+                                <div className="font-mono text-[9px] text-slate-500 tabular-nums">
+                                  تباين {critique.draftContrast}/{critique.ytAvgContrast} · تشبع{' '}
+                                  {critique.draftSaturation}/{critique.ytAvgSaturation}
+                                </div>
+                              )}
+                              {Array.isArray(critique.fixesApplied) && critique.fixesApplied.length > 0 && (
+                                <div className="space-y-0.5 text-emerald-300/90">
+                                  <div className="font-bold text-emerald-400">تحسينات نُفّذت تلقائياً:</div>
+                                  {critique.fixesApplied.map((fx, idx) => (
+                                    <div key={idx}>• {fx}</div>
+                                  ))}
+                                </div>
+                              )}
+                              {Array.isArray(critique.missing) && critique.missing.length > 0 && (critique.score || 0) < 82 && (
+                                <div className="space-y-0.5 text-amber-300/90">
+                                  <div className="font-bold text-amber-400">نواقص مرصودة:</div>
+                                  {critique.missing.slice(0, 3).map((ms, idx) => (
+                                    <div key={idx}>• {ms}</div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {ytRefs.length > 0 && (
+                            <div className="space-y-1 border-t border-slate-800/70 pt-1.5">
+                              <div className="font-bold text-slate-300">
+                                مراجع يوتيوب للمقارنة ({ytRefs.length})
+                              </div>
+                              <div className="flex gap-1.5 overflow-x-auto pb-1">
+                                {ytRefs.slice(0, 5).map((ref) => (
+                                  <a
+                                    key={ref.videoId}
+                                    href={ref.watchUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    title={ref.title}
+                                    className="w-24 shrink-0 overflow-hidden rounded border border-slate-700/80 bg-black hover:border-rose-500/70"
+                                  >
+                                    <img
+                                      src={ref.thumbnailUrl}
+                                      alt={ref.title}
+                                      className="aspect-video w-full object-cover"
+                                    />
+                                  </a>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {activeThumbJob.error && (
                       <div className="rounded-lg border border-rose-500/30 bg-rose-950/30 p-2 text-[10px] text-rose-300">

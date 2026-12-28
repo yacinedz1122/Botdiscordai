@@ -3,7 +3,7 @@ import dns from 'node:dns/promises';
 import net from 'node:net';
 import type { Express, Request, Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
-import sharp from 'sharp';
+import sharp, { type OverlayOptions } from 'sharp';
 import { db } from './db.ts';
 import { runUnifiedAi } from './aiCascade.ts';
 import { buildZipBuffer } from './discordForge.ts';
@@ -63,6 +63,19 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_tiro_thumb_job_logs_job
     ON tiro_thumbnail_job_logs (job_id, id ASC);
 `);
+
+// Safe migration for YouTube reference comparison & self-critique columns
+for (const ddl of [
+  `ALTER TABLE tiro_thumbnail_jobs ADD COLUMN youtube_refs_json TEXT NOT NULL DEFAULT '[]'`,
+  `ALTER TABLE tiro_thumbnail_jobs ADD COLUMN critique_json TEXT NOT NULL DEFAULT '{}'`,
+  `ALTER TABLE tiro_thumbnail_jobs ADD COLUMN character_names_json TEXT NOT NULL DEFAULT '[]'`,
+]) {
+  try {
+    db.exec(ddl);
+  } catch {
+    // column already exists
+  }
+}
 
 function appendThumbJobLog(jobId: string, phase: string, message: string): void {
   try {
@@ -600,6 +613,881 @@ async function searchWikimediaImages(q: string, limit = 14): Promise<WebImageRes
     });
   }
   return results;
+}
+
+// ── Self-Improving YouTube Thumbnail Helpers ────────────────────────────────
+interface YouTubeRefThumb {
+  videoId: string;
+  title: string;
+  thumbnailUrl: string;
+  watchUrl: string;
+}
+
+interface CharacterAsset {
+  name: string;
+  query: string;
+  cutoutPng: Buffer;
+  glowPng: Buffer;
+  cutoutDataUrl: string;
+  width: number;
+  height: number;
+  source: string;
+}
+
+interface VisualMetrics {
+  brightness: number;
+  contrast: number;
+  saturation: number;
+}
+
+interface ThumbnailPlan {
+  title: string;
+  badge: string;
+  subtitle: string;
+  characters: Array<{ name: string; searchQuery: string }>;
+  backgroundQuery: string;
+  youtubeQuery: string;
+  primaryColor: string;
+  accentColor: string;
+  bgStart: string;
+  bgEnd: string;
+  fontFamily: string;
+  hasVs: boolean;
+  extras: {
+    arrow: boolean;
+    sparks: boolean;
+    lightning: boolean;
+    speedlines: boolean;
+    starburst: boolean;
+    contrastBoost: number;
+    satBoost: number;
+    titleScale: number;
+    rimGlowStrength: number;
+  };
+}
+
+interface ThumbnailCritique {
+  score: number;
+  passed: boolean;
+  round: number;
+  missing: string[];
+  upgradeActions: string[];
+  fixesApplied: string[];
+  summaryAr: string;
+  provider: string;
+  ytAvgContrast?: number;
+  ytAvgSaturation?: number;
+  draftContrast?: number;
+  draftSaturation?: number;
+}
+
+async function downloadSafeImageBuffer(rawUrl: string, minBytes = 8_000, maxBytes = 8_000_000): Promise<Buffer | null> {
+  try {
+    const safeUrl = await validateExternalHttpUrl(rawUrl);
+    if (!safeUrl) return null;
+    const res = await fetch(safeUrl.toString(), {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; TIRO-Photoshop-Studio/1.0)',
+        Accept: 'image/*,*/*;q=0.8',
+      },
+      signal: AbortSignal.timeout(7500),
+    });
+    if (!res.ok) return null;
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.startsWith('image/') && !/\.(jpg|jpeg|png|webp)(\?|$)/i.test(rawUrl)) return null;
+    const arr = await res.arrayBuffer();
+    if (arr.byteLength < minBytes || arr.byteLength > maxBytes) return null;
+    return Buffer.from(arr);
+  } catch {
+    return null;
+  }
+}
+
+async function searchYouTubeThumbnails(query: string, limit = 6): Promise<YouTubeRefThumb[]> {
+  const results: YouTubeRefThumb[] = [];
+  const seen = new Set<string>();
+  try {
+    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=ar`;
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        'Accept-Language': 'ar,en-US;q=0.9,en;q=0.8',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (res.ok) {
+      const html = await res.text();
+      // Attempt structured ytInitialData parse first
+      const mData = html.match(/var ytInitialData = (\{.+?\});<\/script>/s);
+      if (mData?.[1]) {
+        const videoRegex = /"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})".*?"title":\{"runs":\[\{"text":"((?:\\.|[^"\\])*)"/gs;
+        let match: RegExpExecArray | null;
+        while ((match = videoRegex.exec(mData[1])) !== null && results.length < limit) {
+          const vid = match[1];
+          if (seen.has(vid)) continue;
+          seen.add(vid);
+          let title = vid;
+          try {
+            title = JSON.parse(`"${match[2]}"`);
+          } catch {
+            title = match[2];
+          }
+          results.push({
+            videoId: vid,
+            title: String(title || query).slice(0, 90),
+            thumbnailUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+            watchUrl: `https://www.youtube.com/watch?v=${vid}`,
+          });
+        }
+      }
+      // Regex fallback if markup differed
+      if (results.length < 3) {
+        const idMatches = html.matchAll(/"videoId":"([a-zA-Z0-9_-]{11})"/g);
+        for (const m of idMatches) {
+          const vid = m[1];
+          if (seen.has(vid)) continue;
+          seen.add(vid);
+          results.push({
+            videoId: vid,
+            title: query.slice(0, 60),
+            thumbnailUrl: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+            watchUrl: `https://www.youtube.com/watch?v=${vid}`,
+          });
+          if (results.length >= limit) break;
+        }
+      }
+    }
+  } catch {
+    // fallback handled below
+  }
+  return results;
+}
+
+async function measureVisualMetrics(buf: Buffer): Promise<VisualMetrics> {
+  try {
+    const small = await sharp(buf)
+      .resize(160, 90, { fit: 'cover' })
+      .ensureAlpha()
+      .raw()
+      .toBuffer();
+    const pixels = small.length / 4;
+    let sumLum = 0;
+    let sumLumSq = 0;
+    let sumSat = 0;
+    for (let i = 0; i < small.length; i += 4) {
+      const r = small[i];
+      const g = small[i + 1];
+      const b = small[i + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const mx = Math.max(r, g, b);
+      const mn = Math.min(r, g, b);
+      const sat = mx === 0 ? 0 : ((mx - mn) / mx) * 100;
+      sumLum += lum;
+      sumLumSq += lum * lum;
+      sumSat += sat;
+    }
+    const brightness = sumLum / pixels;
+    const variance = Math.max(0, sumLumSq / pixels - brightness * brightness);
+    return {
+      brightness: Math.round(brightness),
+      contrast: Math.round(Math.sqrt(variance)),
+      saturation: Math.round(sumSat / pixels),
+    };
+  } catch {
+    return { brightness: 110, contrast: 50, saturation: 40 };
+  }
+}
+
+async function createCutoutAndGlow(
+  imgBuf: Buffer,
+  glowColorHex: string,
+  targetHeight = 560
+): Promise<{ cutoutPng: Buffer; glowPng: Buffer; width: number; height: number } | null> {
+  try {
+    const resized = await sharp(imgBuf)
+      .resize({ height: targetHeight, width: 560, fit: 'inside', withoutEnlargement: false })
+      .ensureAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+
+    const { data, info } = resized;
+    const w = info.width;
+    const h = info.height;
+
+    // Count existing transparent pixels
+    let transparentCount = 0;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] < 40) transparentCount++;
+    }
+    const alreadyCutout = transparentCount / (w * h) > 0.08;
+
+    let cleanRaw: Buffer = data;
+    if (!alreadyCutout) {
+      cleanRaw = removeBackgroundFromRaw(data, w, h, {
+        mode: 'auto_edges',
+        tolerance: 42,
+        feather: 22,
+      });
+      let newTrans = 0;
+      for (let i = 3; i < cleanRaw.length; i += 4) {
+        if (cleanRaw[i] < 40) newTrans++;
+      }
+      // If background was complex photo and edge flood-fill removed too little, apply soft portrait alpha vignette
+      if (newTrans / (w * h) < 0.07) {
+        const maskSvg = Buffer.from(
+          `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}">
+            <defs>
+              <radialGradient id="pm" cx="50%" cy="44%" r="50%">
+                <stop offset="58%" stop-color="#ffffff" stop-opacity="1"/>
+                <stop offset="88%" stop-color="#ffffff" stop-opacity="0.72"/>
+                <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+              </radialGradient>
+            </defs>
+            <ellipse cx="${Math.round(w / 2)}" cy="${Math.round(h * 0.48)}" rx="${Math.round(w * 0.46)}" ry="${Math.round(h * 0.48)}" fill="url(#pm)"/>
+          </svg>`
+        );
+        const masked = await sharp(cleanRaw, { raw: { width: w, height: h, channels: 4 } })
+          .composite([{ input: maskSvg, blend: 'dest-in' }])
+          .png()
+          .toBuffer();
+        const rawBack = await sharp(masked).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+        cleanRaw = rawBack.data;
+      }
+    }
+
+    const cutoutPng = await sharp(cleanRaw, { raw: { width: w, height: h, channels: 4 } })
+      .modulate({ saturation: 1.15, brightness: 1.04 })
+      .linear(1.1, -6)
+      .png()
+      .toBuffer();
+
+    // Parse glow RGB
+    const hx = glowColorHex.replace('#', '');
+    const gr = parseInt(hx.slice(0, 2) || 'ff', 16) || 255;
+    const gg = parseInt(hx.slice(2, 4) || 'a5', 16) || 165;
+    const gb = parseInt(hx.slice(4, 6) || '00', 16) || 0;
+
+    // Build tinted rim-light glow silhouette
+    const alphaBuf = await sharp(cutoutPng).extractChannel(3).toBuffer();
+    const glowRaw = await sharp({
+      create: { width: w, height: h, channels: 4, background: { r: gr, g: gg, b: gb, alpha: 1 } },
+    })
+      .joinChannel(alphaBuf)
+      .png()
+      .toBuffer();
+
+    // Resize raw silhouette mask then blur for lush outer rim-light
+    const glowPng = await sharp(glowRaw)
+      .resize(w + 36, h + 36, { fit: 'contain', background: { r: gr, g: gg, b: gb, alpha: 0 } })
+      .blur(12)
+      .png()
+      .toBuffer();
+
+    return { cutoutPng, glowPng, width: w, height: h };
+  } catch {
+    return null;
+  }
+}
+
+async function fetchCharacterCutout(
+  name: string,
+  searchQuery: string,
+  glowColor: string,
+  usedUrls: Set<string>,
+  skipFirst = false
+): Promise<CharacterAsset | null> {
+  const queries = [
+    `${searchQuery} transparent png render`,
+    `${searchQuery} character portrait`,
+    searchQuery,
+  ];
+  for (const q of queries) {
+    const [ov, wm] = await Promise.allSettled([
+      searchOpenverseImages(q, 8),
+      searchWikimediaImages(q, 6),
+    ]);
+    const candidates = [
+      ...(ov.status === 'fulfilled' ? ov.value : []),
+      ...(wm.status === 'fulfilled' ? wm.value : []),
+    ].filter((c) => !usedUrls.has(c.url));
+
+    const slice = skipFirst ? candidates.slice(1, 7) : candidates.slice(0, 6);
+    for (const cand of slice) {
+      const buf = await downloadSafeImageBuffer(cand.url, 12_000, 7_000_000);
+      if (!buf) continue;
+      const meta = await sharp(buf).metadata().catch(() => null);
+      if (!meta || (meta.width || 0) < 160 || (meta.height || 0) < 160) continue;
+      const cut = await createCutoutAndGlow(buf, glowColor, 540);
+      if (!cut) continue;
+      usedUrls.add(cand.url);
+      const compactCut = await sharp(cut.cutoutPng).resize({ height: 520, fit: 'inside' }).png({ compressionLevel: 8 }).toBuffer();
+      return {
+        name,
+        query: searchQuery,
+        cutoutPng: cut.cutoutPng,
+        glowPng: cut.glowPng,
+        cutoutDataUrl: `data:image/png;base64,${compactCut.toString('base64')}`,
+        width: cut.width,
+        height: cut.height,
+        source: cand.source,
+      };
+    }
+  }
+  return null;
+}
+
+async function renderThumbnailComposition(opts: {
+  jobId: string;
+  plan: ThumbnailPlan;
+  bgBuffer: Buffer | null;
+  bgDataUrl: string;
+  characters: CharacterAsset[];
+}): Promise<{ pngBuffer: Buffer; previewDataUrl: string; editableDoc: Record<string, unknown> }> {
+  const { jobId, plan, bgBuffer, bgDataUrl, characters } = opts;
+  const W = 1280;
+  const H = 720;
+
+  // Base background with contrast/saturation boost
+  let basePng: Buffer;
+  if (bgBuffer) {
+    basePng = await sharp(bgBuffer)
+      .resize(W, H, { fit: 'cover' })
+      .modulate({
+        saturation: Math.max(0.8, Math.min(2.0, plan.extras.satBoost)),
+        brightness: 0.96,
+      })
+      .linear(Math.max(1.0, Math.min(1.45, plan.extras.contrastBoost)), -10)
+      .png()
+      .toBuffer();
+  } else {
+    basePng = await sharp({
+      create: { width: W, height: H, channels: 4, background: plan.bgStart },
+    })
+      .png()
+      .toBuffer();
+  }
+
+  // Atmospheric gradient + extra effects behind characters
+  const speedlinesSvg = plan.extras.speedlines
+    ? Array.from({ length: 22 })
+        .map((_, idx) => {
+          const angle = (idx / 22) * Math.PI * 2;
+          const x1 = 640 + Math.cos(angle) * 210;
+          const y1 = 360 + Math.sin(angle) * 140;
+          const x2 = 640 + Math.cos(angle) * 860;
+          const y2 = 360 + Math.sin(angle) * 860;
+          return `<line x1="${x1.toFixed(0)}" y1="${y1.toFixed(0)}" x2="${x2.toFixed(0)}" y2="${y2.toFixed(0)}" stroke="${idx % 2 === 0 ? '#ffffff' : plan.primaryColor}" stroke-opacity="0.18" stroke-width="${idx % 3 === 0 ? 6 : 3}" />`;
+        })
+        .join('')
+    : '';
+
+  const starburstSvg = plan.extras.starburst
+    ? `<circle cx="640" cy="360" r="380" fill="${plan.accentColor}" fill-opacity="0.28" />
+       <circle cx="640" cy="360" r="210" fill="${plan.primaryColor}" fill-opacity="0.22" />`
+    : '';
+
+  const lightningSvg = plan.extras.lightning
+    ? `<path d="M645 0 L610 190 L665 215 L600 410 L655 435 L590 720" fill="none" stroke="${plan.primaryColor}" stroke-width="14" stroke-opacity="0.45" stroke-linejoin="round" />
+       <path d="M645 0 L610 190 L665 215 L600 410 L655 435 L590 720" fill="none" stroke="#ffffff" stroke-width="5" stroke-opacity="0.9" stroke-linejoin="round" />`
+    : '';
+
+  const backFxSvg = Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
+      <defs>
+        <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stop-color="${plan.bgStart}" stop-opacity="${bgBuffer ? '0.46' : '1'}" />
+          <stop offset="100%" stop-color="${plan.bgEnd}" stop-opacity="${bgBuffer ? '0.62' : '1'}" />
+        </linearGradient>
+        <radialGradient id="glowLeft" cx="20%" cy="55%" r="42%">
+          <stop offset="0%" stop-color="${plan.accentColor}" stop-opacity="0.52" />
+          <stop offset="100%" stop-color="${plan.accentColor}" stop-opacity="0" />
+        </radialGradient>
+        <radialGradient id="glowRight" cx="80%" cy="55%" r="42%">
+          <stop offset="0%" stop-color="${plan.primaryColor}" stop-opacity="0.45" />
+          <stop offset="100%" stop-color="${plan.primaryColor}" stop-opacity="0" />
+        </radialGradient>
+      </defs>
+      <rect width="${W}" height="${H}" fill="url(#bgGrad)" />
+      <rect width="${W}" height="${H}" fill="url(#glowLeft)" />
+      <rect width="${W}" height="${H}" fill="url(#glowRight)" />
+      ${starburstSvg}
+      ${speedlinesSvg}
+      ${lightningSvg}
+    </svg>`,
+    'utf8'
+  );
+
+  const composites: OverlayOptions[] = [{ input: backFxSvg, top: 0, left: 0 }];
+  const editableLayers: Array<Record<string, unknown>> = [];
+
+  if (bgDataUrl) {
+    editableLayers.push({
+      id: `lyr_bg_${jobId}`,
+      name: 'خلفية الصورة المصغرة',
+      type: 'image',
+      visible: true,
+      locked: false,
+      opacity: 0.9,
+      blendMode: 'source-over',
+      x: 640,
+      y: 360,
+      width: 1280,
+      height: 720,
+      rotation: 0,
+      filters: {
+        brightness: 100,
+        contrast: Math.round(plan.extras.contrastBoost * 100),
+        saturate: Math.round(plan.extras.satBoost * 100),
+        hueRotate: 0,
+        blur: 0,
+        grayscale: 0,
+        sepia: 0,
+        invert: 0,
+      },
+      src: bgDataUrl,
+    });
+  }
+
+  // Place requested character cutouts with rim-light glow!
+  const charCount = characters.length;
+  const slots =
+    charCount === 1
+      ? [{ cx: 960, bottomY: 720, scale: 1.08 }]
+      : charCount === 2
+        ? [
+            { cx: 290, bottomY: 720, scale: 1.04 },
+            { cx: 990, bottomY: 720, scale: 1.04 },
+          ]
+        : [
+            { cx: 230, bottomY: 720, scale: 0.92 },
+            { cx: 1050, bottomY: 720, scale: 0.92 },
+            { cx: 640, bottomY: 730, scale: 0.98 },
+          ];
+
+  for (let i = 0; i < Math.min(charCount, slots.length); i++) {
+    const ch = characters[i];
+    const slot = slots[i];
+    const drawH = Math.round(Math.min(620, ch.height * slot.scale));
+    const drawW = Math.round((ch.width / Math.max(1, ch.height)) * drawH);
+    const left = Math.round(slot.cx - drawW / 2);
+    const top = Math.round(slot.bottomY - drawH + 10);
+
+    const glowBuf = await sharp(ch.glowPng)
+      .resize(drawW + 38, drawH + 38, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
+      .png()
+      .toBuffer();
+    const charBuf = await sharp(ch.cutoutPng)
+      .resize(drawW, drawH, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
+      .png()
+      .toBuffer();
+
+    composites.push({ input: glowBuf, left: Math.max(-80, left - 19), top: Math.max(-60, top - 19) });
+    composites.push({ input: charBuf, left: Math.max(-80, left), top: Math.max(-60, top) });
+
+    editableLayers.push({
+      id: `lyr_char_${i}_${jobId}`,
+      name: `شخصية: ${ch.name}`,
+      type: 'image',
+      visible: true,
+      locked: false,
+      opacity: 1,
+      blendMode: 'source-over',
+      x: slot.cx,
+      y: Math.round(top + drawH / 2),
+      width: drawW,
+      height: drawH,
+      rotation: 0,
+      filters: { brightness: 105, contrast: 112, saturate: 116, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+      src: ch.cutoutDataUrl,
+    });
+  }
+
+  // Foreground FX (sparks, focal arrow, VS badge, vignette, badge, title & subtitle)
+  const sparksSvg = plan.extras.sparks
+    ? Array.from({ length: 28 })
+        .map((_, idx) => {
+          const sx = (idx * 97 + 43) % 1240;
+          const sy = (idx * 61 + 29) % 700;
+          const sr = 2 + (idx % 5) * 1.6;
+          const col = idx % 2 === 0 ? plan.primaryColor : '#ffffff';
+          return `<circle cx="${sx}" cy="${sy}" r="${sr.toFixed(1)}" fill="${col}" fill-opacity="${(0.35 + (idx % 4) * 0.16).toFixed(2)}" />`;
+        })
+        .join('')
+    : '';
+
+  const arrowSvg = plan.extras.arrow
+    ? `<g transform="translate(${charCount === 1 ? 710 : 540}, ${charCount === 1 ? 260 : 190}) rotate(${charCount === 1 ? 28 : 15})">
+         <path d="M-80 -22 L10 -22 L10 -48 L88 0 L10 48 L10 22 L-80 22 Z" fill="#ef4444" stroke="#ffffff" stroke-width="7" stroke-linejoin="round" />
+       </g>`
+    : '';
+
+  const vsSvg =
+    plan.hasVs || charCount === 2
+      ? `<g transform="translate(640, 290)">
+           <circle cx="0" cy="0" r="66" fill="${plan.accentColor}" stroke="#ffffff" stroke-width="8" />
+           <text x="0" y="22" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="62" font-weight="900" fill="#ffffff" stroke="#000000" stroke-width="6" paint-order="stroke fill">VS</text>
+         </g>`
+      : '';
+
+  const titleFontSize = Math.round(86 * Math.max(0.85, Math.min(1.25, plan.extras.titleScale)));
+  const titleCenterX = charCount === 1 ? 420 : 640;
+  const titleY = charCount === 1 ? 375 : charCount >= 2 ? 565 : 375;
+
+  const frontSvg = Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
+      <defs>
+        <radialGradient id="vig" cx="50%" cy="50%" r="68%">
+          <stop offset="48%" stop-color="#000000" stop-opacity="0" />
+          <stop offset="100%" stop-color="#000000" stop-opacity="0.72" />
+        </radialGradient>
+        <linearGradient id="bottomShade" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#000000" stop-opacity="0" />
+          <stop offset="100%" stop-color="#000000" stop-opacity="0.78" />
+        </linearGradient>
+      </defs>
+      <rect width="${W}" height="${H}" fill="url(#vig)" />
+      <rect x="0" y="420" width="${W}" height="300" fill="url(#bottomShade)" />
+      ${sparksSvg}
+      ${arrowSvg}
+      ${vsSvg}
+      <rect x="64" y="46" width="290" height="68" rx="16" fill="${plan.accentColor}" stroke="#ffffff" stroke-width="5" transform="rotate(-3 209 80)" />
+      <text x="209" y="93" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="34" font-weight="900" fill="#ffffff" transform="rotate(-3 209 80)">${escapeXml(plan.badge)}</text>
+      <text x="${titleCenterX}" y="${titleY}" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="${titleFontSize}" font-weight="900" fill="${plan.primaryColor}" stroke="#000000" stroke-width="18" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(plan.title)}</text>
+      ${plan.subtitle ? `<text x="${titleCenterX}" y="${Math.min(682, titleY + 84)}" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="42" font-weight="800" fill="#ffffff" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(plan.subtitle)}</text>` : ''}
+    </svg>`,
+    'utf8'
+  );
+  composites.push({ input: frontSvg, top: 0, left: 0 });
+
+  const pngBuffer = await sharp(basePng)
+    .composite(composites)
+    .png({ compressionLevel: 8 })
+    .toBuffer();
+
+  // Add editable badge, VS, arrow, title & subtitle layers
+  if (plan.extras.arrow) {
+    editableLayers.push({
+      id: `lyr_arrow_${jobId}`,
+      name: 'سهم تركيز',
+      type: 'shape',
+      visible: true,
+      locked: false,
+      opacity: 1,
+      blendMode: 'source-over',
+      x: charCount === 1 ? 710 : 540,
+      y: charCount === 1 ? 260 : 190,
+      width: 165,
+      height: 88,
+      rotation: charCount === 1 ? 28 : 15,
+      filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+      shape: 'arrow',
+      fillColor: '#ef4444',
+      borderColor: '#ffffff',
+      borderWidth: 6,
+    });
+  }
+  editableLayers.push(
+    {
+      id: `lyr_badge_${jobId}`,
+      name: 'شارة',
+      type: 'shape',
+      visible: true,
+      locked: false,
+      opacity: 1,
+      blendMode: 'source-over',
+      x: 209,
+      y: 80,
+      width: 290,
+      height: 68,
+      rotation: -3,
+      filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+      shape: 'badge',
+      fillColor: plan.accentColor,
+      borderColor: '#ffffff',
+      borderWidth: 4,
+      borderRadius: 16,
+    },
+    {
+      id: `lyr_btxt_${jobId}`,
+      name: 'نص الشارة',
+      type: 'text',
+      visible: true,
+      locked: false,
+      opacity: 1,
+      blendMode: 'source-over',
+      x: 209,
+      y: 80,
+      width: 260,
+      height: 52,
+      rotation: -3,
+      filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+      text: plan.badge,
+      fontFamily: 'Cairo',
+      fontSize: 34,
+      fontWeight: '900',
+      color: '#ffffff',
+      strokeColor: '#000000',
+      strokeWidth: 4,
+      shadowColor: '#000000',
+      shadowBlur: 10,
+      shadowOffsetX: 0,
+      shadowOffsetY: 3,
+      align: 'center',
+      dir: /[\u0600-\u06FF]/.test(plan.badge) ? 'rtl' : 'ltr',
+      lineHeight: 1.1,
+      letterSpacing: 0,
+    },
+    {
+      id: `lyr_title_${jobId}`,
+      name: 'العنوان الرئيسي',
+      type: 'text',
+      visible: true,
+      locked: false,
+      opacity: 1,
+      blendMode: 'source-over',
+      x: titleCenterX,
+      y: titleY - 12,
+      width: 960,
+      height: 150,
+      rotation: -1.5,
+      filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+      text: plan.title,
+      fontFamily: plan.fontFamily || 'Lalezar',
+      fontSize: titleFontSize,
+      fontWeight: '900',
+      color: plan.primaryColor,
+      strokeColor: '#000000',
+      strokeWidth: 16,
+      shadowColor: plan.accentColor,
+      shadowBlur: 32,
+      shadowOffsetX: 0,
+      shadowOffsetY: 8,
+      align: 'center',
+      dir: /[\u0600-\u06FF]/.test(plan.title) ? 'rtl' : 'ltr',
+      lineHeight: 1.08,
+      letterSpacing: 0,
+    }
+  );
+  if (plan.subtitle) {
+    editableLayers.push({
+      id: `lyr_sub_${jobId}`,
+      name: 'عنوان فرعي',
+      type: 'text',
+      visible: true,
+      locked: false,
+      opacity: 1,
+      blendMode: 'source-over',
+      x: titleCenterX,
+      y: Math.min(668, titleY + 72),
+      width: 840,
+      height: 80,
+      rotation: 0,
+      filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
+      text: plan.subtitle,
+      fontFamily: 'Tajawal',
+      fontSize: 42,
+      fontWeight: '900',
+      color: '#ffffff',
+      strokeColor: '#000000',
+      strokeWidth: 9,
+      shadowColor: '#000000',
+      shadowBlur: 18,
+      shadowOffsetX: 0,
+      shadowOffsetY: 5,
+      align: 'center',
+      dir: /[\u0600-\u06FF]/.test(plan.subtitle) ? 'rtl' : 'ltr',
+      lineHeight: 1.15,
+      letterSpacing: 0,
+    });
+  }
+
+  return {
+    pngBuffer,
+    previewDataUrl: `data:image/png;base64,${pngBuffer.toString('base64')}`,
+    editableDoc: {
+      title: plan.title,
+      width: W,
+      height: H,
+      isThumbnail: true,
+      bgType: 'gradient',
+      bgColor: plan.bgStart,
+      bgGradientEnd: plan.bgEnd,
+      bgGradientAngle: 135,
+      vignette: 0.48,
+      layers: editableLayers,
+    },
+  };
+}
+
+async function compareThumbnailWithYouTube(opts: {
+  prompt: string;
+  round: number;
+  draftPng: Buffer;
+  ytRefBuffers: Buffer[];
+  plan: ThumbnailPlan;
+  charactersFound: number;
+  charactersRequested: number;
+  hasBackground: boolean;
+  priorFixes: string[];
+}): Promise<ThumbnailCritique> {
+  const draftMetrics = await measureVisualMetrics(opts.draftPng);
+  const ytMetricsList = await Promise.all(opts.ytRefBuffers.map((b) => measureVisualMetrics(b)));
+  const ytAvgContrast = ytMetricsList.length
+    ? Math.round(ytMetricsList.reduce((s, m) => s + m.contrast, 0) / ytMetricsList.length)
+    : 62;
+  const ytAvgSaturation = ytMetricsList.length
+    ? Math.round(ytMetricsList.reduce((s, m) => s + m.saturation, 0) / ytMetricsList.length)
+    : 48;
+
+  // Try real Gemini Vision multimodal comparison against actual YouTube thumbnails first
+  if (process.env.GEMINI_API_KEY?.trim()) {
+    try {
+      const ai = new GoogleGenAI({
+        apiKey: process.env.GEMINI_API_KEY.trim(),
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+      const draftSmall = await sharp(opts.draftPng).resize(640, 360, { fit: 'cover' }).jpeg({ quality: 82 }).toBuffer();
+      const contents: Array<Record<string, unknown>> = [
+        {
+          type: 'text',
+          text: `You are a brutal top YouTube Thumbnail Art Director.
+User wanted: "${opts.prompt}".
+The FIRST image is OUR draft thumbnail (round ${opts.round}).
+The remaining ${opts.ytRefBuffers.length} image(s) are REAL competing YouTube thumbnails for the same topic.
+Compare our draft strictly against those YouTube thumbnails.
+Return ONLY valid JSON:
+{
+  "score": 0-100,
+  "passed": boolean (true only if score >= 82 and strongly competitive with YouTube),
+  "missing": ["concise Arabic bullet describing what is missing or weak compared to YouTube"],
+  "upgradeActions": ["one or more of: boost_contrast, boost_saturation, add_arrow, add_sparks, add_lightning, add_speedlines, add_starburst, enlarge_title, add_vs_flash, refetch_character, switch_background"],
+  "summaryAr": "one concise Arabic sentence summarizing the comparison verdict"
+}`,
+        },
+        {
+          type: 'image',
+          data: draftSmall.toString('base64'),
+          mime_type: 'image/jpeg',
+        },
+      ];
+      for (const ytBuf of opts.ytRefBuffers.slice(0, 3)) {
+        const ytSmall = await sharp(ytBuf).resize(480, 270, { fit: 'cover' }).jpeg({ quality: 78 }).toBuffer();
+        contents.push({
+          type: 'image',
+          data: ytSmall.toString('base64'),
+          mime_type: 'image/jpeg',
+        });
+      }
+      const interaction = await ai.interactions.create({
+        model: 'gemini-3.5-flash-lite',
+        input: contents,
+        response_format: { type: 'text', mime_type: 'application/json' },
+        store: false,
+      } as Parameters<typeof ai.interactions.create>[0]);
+      const rawText = String((interaction as { output_text?: string }).output_text || '{}');
+      const parsed = JSON.parse(rawText) as {
+        score?: number;
+        passed?: boolean;
+        missing?: string[];
+        upgradeActions?: string[];
+        summaryAr?: string;
+      };
+      const score = Math.max(0, Math.min(100, Number(parsed.score ?? 70)));
+      return {
+        score,
+        passed: Boolean(parsed.passed ?? score >= 82),
+        round: opts.round,
+        missing: Array.isArray(parsed.missing) ? parsed.missing.slice(0, 5).map(String) : [],
+        upgradeActions: Array.isArray(parsed.upgradeActions) ? parsed.upgradeActions.slice(0, 6).map(String) : [],
+        fixesApplied: opts.priorFixes,
+        summaryAr: String(parsed.summaryAr || `تمت المقارنة المباشرة مع ${opts.ytRefBuffers.length} صور مصغرة من يوتيوب.`),
+        provider: 'gemini-vision',
+        ytAvgContrast,
+        ytAvgSaturation,
+        draftContrast: draftMetrics.contrast,
+        draftSaturation: draftMetrics.saturation,
+      };
+    } catch {
+      // fall through cleanly to deterministic + numeric comparison
+    }
+  }
+
+  // Objective numeric benchmark fallback against downloaded YouTube thumbnails
+  const missing: string[] = [];
+  const upgradeActions: string[] = [];
+  let score = 66;
+
+  if (opts.hasBackground) score += 8;
+  else {
+    missing.push('خلفية سينمائية حقيقية تعكس مضمون الطلب');
+    upgradeActions.push('switch_background');
+  }
+
+  if (opts.charactersRequested > 0 && opts.charactersFound < opts.charactersRequested) {
+    missing.push(`نقص في الشخصيات المطلوبة (${opts.charactersFound}/${opts.charactersRequested})`);
+    upgradeActions.push('refetch_character');
+  } else if (opts.charactersFound > 0) {
+    score += 10;
+  }
+
+  if (draftMetrics.contrast + 4 < ytAvgContrast) {
+    missing.push(`التباين أقل من متوسط يوتيوب (${draftMetrics.contrast} مقابل ${ytAvgContrast})`);
+    upgradeActions.push('boost_contrast');
+  } else {
+    score += 6;
+  }
+
+  if (draftMetrics.saturation + 5 < ytAvgSaturation) {
+    missing.push(`تشبع الألوان أضعف من صور يوتيوب الرائجة (${draftMetrics.saturation} مقابل ${ytAvgSaturation})`);
+    upgradeActions.push('boost_saturation');
+  } else {
+    score += 5;
+  }
+
+  if (!opts.plan.extras.starburst) {
+    missing.push('توهج خلفي يبرز الشخصيات والعنوان عن الخلفية');
+    upgradeActions.push('add_starburst');
+  } else score += 3;
+
+  if (!opts.plan.extras.sparks) {
+    missing.push('جزيئات ولمعان إضافي لإعطاء طابع احترافي جذاب');
+    upgradeActions.push('add_sparks');
+  } else score += 2;
+
+  if (!opts.plan.extras.speedlines && opts.round === 1) {
+    missing.push('خطوط حركة ديناميكية لزيادة قوة الجذب البصري');
+    upgradeActions.push('add_speedlines');
+  } else if (opts.plan.extras.speedlines) score += 3;
+
+  if (!opts.plan.extras.arrow && opts.round === 1) {
+    missing.push('سهم تركيز بصري يوجّه عين المشاهد');
+    upgradeActions.push('add_arrow');
+  } else if (opts.plan.extras.arrow) score += 2;
+
+  if (opts.plan.extras.titleScale < 1.08 && opts.round === 1) {
+    missing.push('حجم العنوان يحتاج تكبيراً ليُقرأ بسهولة على الجوال');
+    upgradeActions.push('enlarge_title');
+  } else score += 3;
+
+  const clampedScore = Math.max(0, Math.min(98, score));
+  return {
+    score: clampedScore,
+    passed: clampedScore >= 82 && upgradeActions.length === 0,
+    round: opts.round,
+    missing,
+    upgradeActions,
+    fixesApplied: opts.priorFixes,
+    summaryAr:
+      clampedScore >= 82
+        ? `ممتاز! النتيجة تنافس صور يوتيوب بدرجة ${clampedScore}/100 (تباين ${draftMetrics.contrast} وتشبع ${draftMetrics.saturation}).`
+        : `تم رصد ${missing.length} نواقص بعد المقارنة مع صور يوتيوب (${clampedScore}/100) — جاري إصلاحها تلقائياً.`,
+    provider: ytMetricsList.length > 0 ? 'youtube-benchmark' : 'ctr-analyzer',
+    ytAvgContrast,
+    ytAvgSaturation,
+    draftContrast: draftMetrics.contrast,
+    draftSaturation: draftMetrics.saturation,
+  };
 }
 
 export function registerPhotoshopRoutes(app: Express): void {
@@ -1235,7 +2123,7 @@ Return ONLY valid JSON: {"replyAr":"...","actions":[...]}`;
     try {
       const rows = db
         .prepare(
-          `SELECT id, title, prompt, status, phase_note, progress, channel_id, discord_status, preview_data_url, project_json, error, created_at, updated_at
+          `SELECT id, title, prompt, status, phase_note, progress, channel_id, discord_status, preview_data_url, project_json, youtube_refs_json, critique_json, character_names_json, error, created_at, updated_at
            FROM tiro_thumbnail_jobs
            ORDER BY created_at DESC
            LIMIT 25`
@@ -1243,7 +2131,7 @@ Return ONLY valid JSON: {"replyAr":"...","actions":[...]}`;
         .all() as Array<Record<string, unknown>>;
       const jobs = rows.map((r) => ({
         ...r,
-        logs: listThumbJobLogs(String(r.id), 60),
+        logs: listThumbJobLogs(String(r.id), 90),
       }));
       res.json({ ok: true, jobs });
     } catch (err) {
@@ -1272,13 +2160,13 @@ Return ONLY valid JSON: {"replyAr":"...","actions":[...]}`;
 
     db.prepare(
       `INSERT INTO tiro_thumbnail_jobs
-        (id, title, prompt, status, phase_note, progress, channel_id, discord_status, preview_data_url, project_json, error, created_at, updated_at)
-       VALUES (?, '', ?, 'queued', 'تمت جدولة بناء الصورة المصغرة...', 10, ?, '', '', '', '', ?, ?)`
+        (id, title, prompt, status, phase_note, progress, channel_id, discord_status, preview_data_url, project_json, youtube_refs_json, critique_json, character_names_json, error, created_at, updated_at)
+       VALUES (?, '', ?, 'queued', 'تمت جدولة بناء الصورة المصغرة ومقارنتها بيوتيوب...', 8, ?, '', '', '', '[]', '{}', '[]', '', ?, ?)`
     ).run(jobId, prompt.slice(0, 1200), targetChannelId, now, now);
     appendThumbJobLog(
       jobId,
       'queued',
-      `تم استلام طلب الصورة المصغرة${targetChannelId ? ' · إرسال تلقائي لديسكورد عند الاكتمال' : ''}`
+      `تم استلام الطلب${targetChannelId ? ' · إرسال تلقائي لديسكورد عند الاكتمال' : ''}`
     );
 
     const updateThumb = (patch: {
@@ -1288,6 +2176,9 @@ Return ONLY valid JSON: {"replyAr":"...","actions":[...]}`;
       title?: string;
       previewDataUrl?: string;
       projectJson?: string;
+      youtubeRefsJson?: string;
+      critiqueJson?: string;
+      characterNamesJson?: string;
       discordStatus?: string;
       error?: string;
     }) => {
@@ -1300,6 +2191,9 @@ Return ONLY valid JSON: {"replyAr":"...","actions":[...]}`;
              title = CASE WHEN ? != '' THEN ? ELSE title END,
              preview_data_url = CASE WHEN ? != '' THEN ? ELSE preview_data_url END,
              project_json = CASE WHEN ? != '' THEN ? ELSE project_json END,
+             youtube_refs_json = CASE WHEN ? != '' THEN ? ELSE youtube_refs_json END,
+             critique_json = CASE WHEN ? != '' THEN ? ELSE critique_json END,
+             character_names_json = CASE WHEN ? != '' THEN ? ELSE character_names_json END,
              discord_status = CASE WHEN ? != '' THEN ? ELSE discord_status END,
              error = CASE WHEN ? != '' THEN ? ELSE error END,
              updated_at = ?
@@ -1314,6 +2208,12 @@ Return ONLY valid JSON: {"replyAr":"...","actions":[...]}`;
         patch.previewDataUrl || '',
         patch.projectJson || '',
         patch.projectJson || '',
+        patch.youtubeRefsJson || '',
+        patch.youtubeRefsJson || '',
+        patch.critiqueJson || '',
+        patch.critiqueJson || '',
+        patch.characterNamesJson || '',
+        patch.characterNamesJson || '',
         patch.discordStatus || '',
         patch.discordStatus || '',
         patch.error || '',
@@ -1328,59 +2228,176 @@ Return ONLY valid JSON: {"replyAr":"...","actions":[...]}`;
 
     void (async () => {
       try {
-        // STEP 1: Plan thumbnail concept (Grok -> ChatGPT -> Gemini, with clean fallback)
-        updateThumb({ status: 'planning', phaseNote: 'تخطيط العنوان والألوان وتكوين الصورة المصغرة...', progress: 25 });
-        let plan = {
+        // STEP 1: Art Director Plan (extract characters, mood background, YouTube search query & extras)
+        updateThumb({
+          status: 'planning',
+          phaseNote: 'تحليل الطلب وتحديد الشخصيات والخلفية المناسبة والعناصر الإضافية...',
+          progress: 16,
+        });
+
+        const hasArabicVs = /ضد|مقابل|vs|مواجهة|صراع|بين/i.test(prompt);
+        let plan: ThumbnailPlan = {
           title: prompt.slice(0, 42),
-          badge: 'جديد!',
+          badge: hasArabicVs ? 'مواجهة!' : 'جديد!',
           subtitle: '',
-          searchQuery: 'neon city night gaming',
+          characters: [],
+          backgroundQuery: 'dramatic cinematic fire neon background',
+          youtubeQuery: `${prompt.slice(0, 60)} thumbnail`,
           primaryColor: '#fde047',
           accentColor: '#ec4899',
-          bgStart: '#0d0924',
-          bgEnd: '#831843',
+          bgStart: '#0c0f1e',
+          bgEnd: '#881337',
           fontFamily: 'Lalezar',
+          hasVs: hasArabicVs,
+          extras: {
+            arrow: false,
+            sparks: true,
+            lightning: hasArabicVs,
+            speedlines: hasArabicVs,
+            starburst: true,
+            contrastBoost: 1.15,
+            satBoost: 1.24,
+            titleScale: 1.0,
+            rimGlowStrength: 1.0,
+          },
         };
+
         try {
           const aiPlan = await runUnifiedAi({
             providerOrder: ['grok', 'openai', 'gemini'],
             startGeminiModel: 'gemini-3.5-flash-lite',
-            system_instruction: `You are a YouTube Thumbnail Art Director. Given a user request, output strict JSON:
-{"title":"punchy 2-5 words matching user language","badge":"short 1-2 word badge","subtitle":"short 3-6 words","searchQuery":"3-5 english keywords for dramatic web photo","primaryColor":"#fde047","accentColor":"#f97316","bgStart":"#0c0f1e","bgEnd":"#9d174d","fontFamily":"Lalezar or Cairo or Anton"}`,
+            system_instruction: `You are a top YouTube Thumbnail Art Director.
+Analyze the user's request carefully and output ONLY strict JSON:
+{
+  "title": "punchy 2-4 words in the user's language",
+  "badge": "1-2 word hook badge in user's language",
+  "subtitle": "optional 2-5 words in user's language",
+  "characters": [{"name": "character name in user's language", "searchQuery": "exact English name for web image search"}],
+  "backgroundQuery": "4-6 English keywords for a dramatic background scene matching the prompt mood (no text)",
+  "youtubeQuery": "4-6 English or Arabic search keywords to find top competing YouTube thumbnails for this exact topic",
+  "hasVs": boolean,
+  "primaryColor": "#fde047",
+  "accentColor": "#ef4444",
+  "bgStart": "#0c0f1e",
+  "bgEnd": "#9d174d",
+  "fontFamily": "Lalezar or Cairo or Anton",
+  "arrow": boolean,
+  "sparks": boolean,
+  "lightning": boolean,
+  "speedlines": boolean,
+  "starburst": boolean
+}
+Max 3 items in characters (include every named person, hero, villain, anime/game character, car, or object the user requested). If none specified, leave characters as [].`,
             input: prompt,
             response_format: { type: 'text', mime_type: 'application/json' },
-            timeoutMs: 18_000,
+            timeoutMs: 20_000,
           });
-          const pJson = JSON.parse(aiPlan.output_text || '{}') as Partial<typeof plan>;
+          const raw = JSON.parse(aiPlan.output_text || '{}') as Record<string, unknown>;
+          const charsRaw = Array.isArray(raw.characters) ? raw.characters : [];
+          const cleanChars = charsRaw
+            .map((c) => {
+              const obj = c as { name?: string; searchQuery?: string };
+              return {
+                name: String(obj.name || obj.searchQuery || '').trim().slice(0, 40),
+                searchQuery: String(obj.searchQuery || obj.name || '').trim().slice(0, 60),
+              };
+            })
+            .filter((c) => c.searchQuery.length >= 2)
+            .slice(0, 3);
+
           plan = {
-            title: String(pJson.title || plan.title).slice(0, 48),
-            badge: String(pJson.badge || plan.badge).slice(0, 18),
-            subtitle: String(pJson.subtitle || '').slice(0, 60),
-            searchQuery: String(pJson.searchQuery || plan.searchQuery).slice(0, 60),
-            primaryColor: /^#[0-9a-f]{6}$/i.test(String(pJson.primaryColor)) ? String(pJson.primaryColor) : plan.primaryColor,
-            accentColor: /^#[0-9a-f]{6}$/i.test(String(pJson.accentColor)) ? String(pJson.accentColor) : plan.accentColor,
-            bgStart: /^#[0-9a-f]{6}$/i.test(String(pJson.bgStart)) ? String(pJson.bgStart) : plan.bgStart,
-            bgEnd: /^#[0-9a-f]{6}$/i.test(String(pJson.bgEnd)) ? String(pJson.bgEnd) : plan.bgEnd,
-            fontFamily: String(pJson.fontFamily || 'Cairo').slice(0, 32),
+            title: String(raw.title || plan.title).slice(0, 46),
+            badge: String(raw.badge || plan.badge).slice(0, 18),
+            subtitle: String(raw.subtitle || '').slice(0, 56),
+            characters: cleanChars,
+            backgroundQuery: String(raw.backgroundQuery || plan.backgroundQuery).slice(0, 70),
+            youtubeQuery: String(raw.youtubeQuery || prompt.slice(0, 55)).slice(0, 70),
+            primaryColor: /^#[0-9a-f]{6}$/i.test(String(raw.primaryColor)) ? String(raw.primaryColor) : plan.primaryColor,
+            accentColor: /^#[0-9a-f]{6}$/i.test(String(raw.accentColor)) ? String(raw.accentColor) : plan.accentColor,
+            bgStart: /^#[0-9a-f]{6}$/i.test(String(raw.bgStart)) ? String(raw.bgStart) : plan.bgStart,
+            bgEnd: /^#[0-9a-f]{6}$/i.test(String(raw.bgEnd)) ? String(raw.bgEnd) : plan.bgEnd,
+            fontFamily: String(raw.fontFamily || 'Lalezar').slice(0, 28),
+            hasVs: Boolean(raw.hasVs ?? hasArabicVs),
+            extras: {
+              arrow: Boolean(raw.arrow ?? false),
+              sparks: Boolean(raw.sparks ?? true),
+              lightning: Boolean(raw.lightning ?? hasArabicVs),
+              speedlines: Boolean(raw.speedlines ?? hasArabicVs),
+              starburst: Boolean(raw.starburst ?? true),
+              contrastBoost: 1.15,
+              satBoost: 1.24,
+              titleScale: 1.0,
+              rimGlowStrength: 1.0,
+            },
           };
-          appendThumbJobLog(jobId, 'planning', `تم التخطيط عبر ${aiPlan.provider.toUpperCase()} (${aiPlan.modelUsed}): "${plan.title}"`);
+          appendThumbJobLog(
+            jobId,
+            'planning',
+            `تم التخطيط عبر ${aiPlan.provider.toUpperCase()}: "${plan.title}" · الشخصيات المطلوبة: ${
+              plan.characters.length ? plan.characters.map((c) => c.name).join('، ') : 'مشهد عام'
+            }`
+          );
         } catch {
-          appendThumbJobLog(jobId, 'planning', 'تم استخدام التخطيط الذكي الاحتياطي لبناء الصورة المصغرة.');
+          // Simple heuristic character extraction fallback (splits on vs / ضد)
+          const vsParts = prompt
+            .replace(/صورة مصغرة|ثامبنيل|اصنعلي|اريد|عن|مع|في|خلفية/gi, ' ')
+            .split(/\bvs\b|ضد|مقابل/i)
+            .map((s) => s.trim())
+            .filter((s) => s.length >= 2 && s.length <= 28);
+          if (vsParts.length >= 2) {
+            plan.characters = vsParts.slice(0, 2).map((p) => ({ name: p, searchQuery: p }));
+            plan.hasVs = true;
+          }
+          plan.backgroundQuery = `${prompt.slice(0, 48)} epic dramatic lighting`;
+          appendThumbJobLog(jobId, 'planning', 'تم استخدام التخطيط الذكي الاحتياطي لاستخراج الشخصيات والمزاج.');
         }
 
-        // STEP 2: Fetch background image (AI thumbnail-only if opted-in & available, otherwise real web search)
         updateThumb({
-          status: 'assets',
           title: plan.title,
-          phaseNote: body.useAiBackground
-            ? 'محاولة توليد خلفية ثامبنيل بالذكاء الاصطناعي...'
-            : `البحث عن خلفية عالية الدقة من الويب: "${plan.searchQuery}"`,
-          progress: 52,
+          characterNamesJson: JSON.stringify(plan.characters.map((c) => c.name)),
         });
 
+        // STEP 2: Fetch Mood Background + Requested Characters from Web + Real YouTube Reference Thumbnails
+        updateThumb({
+          status: 'assets',
+          phaseNote: 'جلب الخلفية المناسبة والشخصيات المطلوبة وصور يوتيوب المرجعية...',
+          progress: 34,
+        });
+
+        const usedUrls = new Set<string>();
         let bgBuffer: Buffer | null = null;
         let bgDataUrl = '';
-        if (body.useAiBackground && process.env.GEMINI_API_KEY) {
+
+        const fetchWebBackground = async (query: string, skip = 0): Promise<boolean> => {
+          const [ov, wm] = await Promise.allSettled([
+            searchOpenverseImages(query, 8),
+            searchWikimediaImages(query, 6),
+          ]);
+          const candidates = [
+            ...(ov.status === 'fulfilled' ? ov.value : []),
+            ...(wm.status === 'fulfilled' ? wm.value : []),
+          ].filter((c) => !usedUrls.has(c.url));
+          for (const cand of candidates.slice(skip, skip + 6)) {
+            const buf = await downloadSafeImageBuffer(cand.url, 18_000, 8_000_000);
+            if (!buf) continue;
+            try {
+              const resizedBg = await sharp(buf).resize(1280, 720, { fit: 'cover' }).jpeg({ quality: 82 }).toBuffer();
+              bgBuffer = buf;
+              bgDataUrl = `data:image/jpeg;base64,${resizedBg.toString('base64')}`;
+              usedUrls.add(cand.url);
+              appendThumbJobLog(jobId, 'assets', `تم جلب خلفية مناسبة للطلب (${cand.source}): "${query}"`);
+              return true;
+            } catch {
+              // continue
+            }
+          }
+          return false;
+        };
+
+        // Start YouTube thumbnail scraping in parallel with background & characters!
+        const ytRefsPromise = searchYouTubeThumbnails(plan.youtubeQuery, 6);
+
+        if (body.useAiBackground && process.env.GEMINI_API_KEY?.trim()) {
           try {
             const ai = new GoogleGenAI({
               apiKey: process.env.GEMINI_API_KEY.trim(),
@@ -1388,7 +2405,7 @@ Return ONLY valid JSON: {"replyAr":"...","actions":[...]}`;
             });
             const interaction = await ai.interactions.create({
               model: 'gemini-3.1-flash-lite-image',
-              input: `High-CTR dramatic YouTube thumbnail background scene, no text or watermarks, cinematic lighting: ${prompt}`,
+              input: `Dramatic cinematic YouTube thumbnail background scene matching this mood, NO text, NO letters, NO watermarks: ${plan.backgroundQuery}. Context: ${prompt}`,
               response_format: { type: 'image', aspect_ratio: '16:9' },
               store: false,
             } as Parameters<typeof ai.interactions.create>[0]);
@@ -1396,250 +2413,201 @@ Return ONLY valid JSON: {"replyAr":"...","actions":[...]}`;
             if (img?.data) {
               bgBuffer = Buffer.from(img.data, 'base64');
               bgDataUrl = `data:${img.mime_type || 'image/png'};base64,${img.data}`;
-              appendThumbJobLog(jobId, 'assets', 'تم توليد خلفية الثامبنيل بالذكاء الاصطناعي بنجاح.');
+              appendThumbJobLog(jobId, 'assets', 'تم توليد خلفية ثامبنيل بالذكاء الاصطناعي (مسموح للصور المصغرة فقط).');
             }
           } catch {
-            appendThumbJobLog(jobId, 'assets', 'توليد AI غير متاح بالمفتاح الحالي — جاري الجلب من صور الويب تلقائياً...');
+            appendThumbJobLog(jobId, 'assets', 'توليد خلفية AI غير متاح — جاري الجلب من الويب تلقائياً...');
           }
         }
 
         if (!bgBuffer) {
-          const [ov, wm] = await Promise.allSettled([
-            searchOpenverseImages(plan.searchQuery, 6),
-            searchWikimediaImages(plan.searchQuery, 6),
-          ]);
-          const candidates = [
-            ...(ov.status === 'fulfilled' ? ov.value : []),
-            ...(wm.status === 'fulfilled' ? wm.value : []),
-          ];
-          for (const cand of candidates.slice(0, 5)) {
-            try {
-              const safeUrl = await validateExternalHttpUrl(cand.url);
-              if (!safeUrl) continue;
-              const imgRes = await fetch(safeUrl.toString(), {
-                headers: { 'User-Agent': 'TIRO-Photoshop-Studio/1.0' },
-                signal: AbortSignal.timeout(7000),
-              });
-              if (!imgRes.ok) continue;
-              const ct = (imgRes.headers.get('content-type') || '').toLowerCase();
-              if (!ct.startsWith('image/')) continue;
-              const arr = await imgRes.arrayBuffer();
-              if (arr.byteLength > 20_000 && arr.byteLength < 8_000_000) {
-                bgBuffer = Buffer.from(arr);
-                const resizedBg = await sharp(bgBuffer).resize(1280, 720, { fit: 'cover' }).jpeg({ quality: 82 }).toBuffer();
-                bgDataUrl = `data:image/jpeg;base64,${resizedBg.toString('base64')}`;
-                appendThumbJobLog(jobId, 'assets', `تم جلب خلفية من الويب (${cand.source}).`);
-                break;
-              }
-            } catch {
-              // try next candidate
-            }
+          await fetchWebBackground(plan.backgroundQuery, 0);
+          if (!bgBuffer) {
+            await fetchWebBackground('epic dramatic lighting dark background', 0);
           }
         }
 
-        // STEP 3: Compose final 1280x720 thumbnail PNG with sharp + SVG overlay
-        updateThumb({ status: 'composing', phaseNote: 'تجميع الطبقات والنصوص والحدود والتدرج اللوني...', progress: 78 });
-        const width = 1280;
-        const height = 720;
-        const overlaySvg = Buffer.from(
-          `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
-            <defs>
-              <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
-                <stop offset="0%" stop-color="${plan.bgStart}" stop-opacity="${bgBuffer ? '0.52' : '1'}" />
-                <stop offset="100%" stop-color="${plan.bgEnd}" stop-opacity="${bgBuffer ? '0.68' : '1'}" />
-              </linearGradient>
-              <radialGradient id="vig" cx="50%" cy="50%" r="65%">
-                <stop offset="40%" stop-color="#000000" stop-opacity="0" />
-                <stop offset="100%" stop-color="#000000" stop-opacity="0.72" />
-              </radialGradient>
-            </defs>
-            <rect width="${width}" height="${height}" fill="url(#bgGrad)" />
-            <rect width="${width}" height="${height}" fill="url(#vig)" />
-            <rect x="860" y="64" width="320" height="72" rx="18" fill="${plan.accentColor}" stroke="#ffffff" stroke-width="5" transform="rotate(-3 1020 100)" />
-            <text x="1020" y="114" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="38" font-weight="900" fill="#ffffff" transform="rotate(-3 1020 100)">${escapeXml(plan.badge)}</text>
-            <text x="640" y="365" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="88" font-weight="900" fill="${plan.primaryColor}" stroke="#000000" stroke-width="14" paint-order="stroke fill">${escapeXml(plan.title)}</text>
-            ${plan.subtitle ? `<text x="640" y="480" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="44" font-weight="800" fill="#ffffff" stroke="#000000" stroke-width="8" paint-order="stroke fill">${escapeXml(plan.subtitle)}</text>` : ''}
-          </svg>`,
-          'utf8'
-        );
-
-        let finalPng: Buffer;
-        if (bgBuffer) {
-          finalPng = await sharp(bgBuffer)
-            .resize(width, height, { fit: 'cover' })
-            .composite([{ input: overlaySvg, top: 0, left: 0 }])
-            .png({ compressionLevel: 8 })
-            .toBuffer();
-        } else {
-          finalPng = await sharp(overlaySvg).png({ compressionLevel: 8 }).toBuffer();
+        // Fetch requested character cutouts with automatic background removal & rim-light glow
+        const characters: CharacterAsset[] = [];
+        for (let i = 0; i < plan.characters.length; i++) {
+          const chReq = plan.characters[i];
+          const glowCol = i % 2 === 0 ? plan.accentColor : plan.primaryColor;
+          updateThumb({
+            status: 'assets',
+            phaseNote: `جلب الشخصية "${chReq.name}" من الويب ونزع خلفيتها...`,
+            progress: Math.min(54, 38 + i * 7),
+          });
+          const asset = await fetchCharacterCutout(chReq.name, chReq.searchQuery, glowCol, usedUrls, false);
+          if (asset) {
+            characters.push(asset);
+            appendThumbJobLog(jobId, 'assets', `✅ تم جلب "${chReq.name}" ونزع الخلفية وإضافة التوهج (${asset.source}).`);
+          } else {
+            appendThumbJobLog(jobId, 'assets', `⚠️ لم يُعثر على صورة مناسبة لـ "${chReq.name}" في المحاولة الأولى.`);
+          }
         }
-        const previewDataUrl = `data:image/png;base64,${finalPng.toString('base64')}`;
 
-        // Build editable PsDocument JSON so user can open & edit every layer on the Photoshop canvas!
-        const editableDoc = {
-          title: plan.title,
-          width,
-          height,
-          isThumbnail: true,
-          bgType: 'gradient',
-          bgColor: plan.bgStart,
-          bgGradientEnd: plan.bgEnd,
-          bgGradientAngle: 135,
-          vignette: 0.45,
-          layers: [
-            ...(bgDataUrl
-              ? [
-                  {
-                    id: `lyr_bg_${jobId}`,
-                    name: 'خلفية الصورة المصغرة',
-                    type: 'image',
-                    visible: true,
-                    locked: false,
-                    opacity: 0.85,
-                    blendMode: 'source-over',
-                    x: 640,
-                    y: 360,
-                    width: 1280,
-                    height: 720,
-                    rotation: 0,
-                    filters: { brightness: 100, contrast: 112, saturate: 120, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
-                    src: bgDataUrl,
-                  },
-                ]
-              : []),
-            {
-              id: `lyr_badge_${jobId}`,
-              name: 'شارة',
-              type: 'shape',
-              visible: true,
-              locked: false,
-              opacity: 1,
-              blendMode: 'source-over',
-              x: 1020,
-              y: 100,
-              width: 280,
-              height: 68,
-              rotation: -3,
-              filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
-              shape: 'badge',
-              fillColor: plan.accentColor,
-              borderColor: '#ffffff',
-              borderWidth: 4,
-              borderRadius: 16,
-            },
-            {
-              id: `lyr_btxt_${jobId}`,
-              name: 'نص الشارة',
-              type: 'text',
-              visible: true,
-              locked: false,
-              opacity: 1,
-              blendMode: 'source-over',
-              x: 1020,
-              y: 100,
-              width: 260,
-              height: 54,
-              rotation: -3,
-              filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
-              text: plan.badge,
-              fontFamily: 'Cairo',
-              fontSize: 38,
-              fontWeight: '900',
-              color: '#ffffff',
-              strokeColor: '#000000',
-              strokeWidth: 4,
-              shadowColor: '#000000',
-              shadowBlur: 10,
-              shadowOffsetX: 0,
-              shadowOffsetY: 3,
-              align: 'center',
-              dir: /[\u0600-\u06FF]/.test(plan.badge) ? 'rtl' : 'ltr',
-              lineHeight: 1.1,
-              letterSpacing: 0,
-            },
-            {
-              id: `lyr_title_${jobId}`,
-              name: 'العنوان الرئيسي',
-              type: 'text',
-              visible: true,
-              locked: false,
-              opacity: 1,
-              blendMode: 'source-over',
-              x: 640,
-              y: 350,
-              width: 1040,
-              height: 170,
-              rotation: -2,
-              filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
-              text: plan.title,
-              fontFamily: plan.fontFamily || 'Cairo',
-              fontSize: 98,
-              fontWeight: '900',
-              color: plan.primaryColor,
-              strokeColor: '#000000',
-              strokeWidth: 15,
-              shadowColor: plan.accentColor,
-              shadowBlur: 32,
-              shadowOffsetX: 0,
-              shadowOffsetY: 8,
-              align: 'center',
-              dir: /[\u0600-\u06FF]/.test(plan.title) ? 'rtl' : 'ltr',
-              lineHeight: 1.08,
-              letterSpacing: 0,
-            },
-            ...(plan.subtitle
-              ? [
-                  {
-                    id: `lyr_sub_${jobId}`,
-                    name: 'عنوان فرعي',
-                    type: 'text',
-                    visible: true,
-                    locked: false,
-                    opacity: 1,
-                    blendMode: 'source-over',
-                    x: 640,
-                    y: 490,
-                    width: 900,
-                    height: 90,
-                    rotation: 0,
-                    filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
-                    text: plan.subtitle,
-                    fontFamily: 'Tajawal',
-                    fontSize: 48,
-                    fontWeight: '900',
-                    color: '#ffffff',
-                    strokeColor: '#000000',
-                    strokeWidth: 9,
-                    shadowColor: '#000000',
-                    shadowBlur: 18,
-                    shadowOffsetX: 0,
-                    shadowOffsetY: 5,
-                    align: 'center',
-                    dir: /[\u0600-\u06FF]/.test(plan.subtitle) ? 'rtl' : 'ltr',
-                    lineHeight: 1.15,
-                    letterSpacing: 0,
-                  },
-                ]
-              : []),
-          ],
-        };
+        // Wait for real YouTube reference thumbnails and download top 3 for comparison
+        const ytRefs = await ytRefsPromise;
+        if (ytRefs.length > 0) {
+          appendThumbJobLog(jobId, 'youtube', `تم جلب ${ytRefs.length} صورة مصغرة مرجعية من يوتيوب للمقارنة.`);
+          updateThumb({ youtubeRefsJson: JSON.stringify(ytRefs) });
+        } else {
+          appendThumbJobLog(jobId, 'youtube', 'تعذر الوصول الفوري لصفحة يوتيوب — سيتم استخدام معيار CTR التنافسي.');
+        }
+        const ytRefBuffers: Buffer[] = [];
+        for (const ref of ytRefs.slice(0, 3)) {
+          const b = await downloadSafeImageBuffer(ref.thumbnailUrl, 4_000, 3_000_000);
+          if (b) ytRefBuffers.push(b);
+        }
 
+        // STEP 3: Build Round 1 → Compare against YouTube → Auto-Fix Missing Elements (up to 3 rounds total!)
+        const appliedFixes: string[] = [];
+        let latestRender = await renderThumbnailComposition({
+          jobId,
+          plan,
+          bgBuffer,
+          bgDataUrl,
+          characters,
+        });
+        let latestCritique: ThumbnailCritique | null = null;
+
+        for (let round = 1; round <= 3; round++) {
+          updateThumb({
+            status: 'composing',
+            phaseNote:
+              round === 1
+                ? 'تجميع النسخة الأولى ومقارنتها مع صور يوتيوب...'
+                : `تطبيق التحسينات وإعادة التقييم (الجولة ${round})...`,
+            progress: Math.min(92, 58 + round * 11),
+            previewDataUrl: latestRender.previewDataUrl,
+            projectJson: JSON.stringify(latestRender.editableDoc),
+          });
+
+          const critique = await compareThumbnailWithYouTube({
+            prompt,
+            round,
+            draftPng: latestRender.pngBuffer,
+            ytRefBuffers,
+            plan,
+            charactersFound: characters.length,
+            charactersRequested: plan.characters.length,
+            hasBackground: Boolean(bgBuffer),
+            priorFixes: [...appliedFixes],
+          });
+          latestCritique = critique;
+          updateThumb({ critiqueJson: JSON.stringify(critique) });
+
+          appendThumbJobLog(
+            jobId,
+            'compare',
+            `الجولة ${round} (${critique.provider}): الدرجة ${critique.score}/100 — ${critique.summaryAr}`
+          );
+          if (critique.missing.length > 0) {
+            appendThumbJobLog(jobId, 'compare', `النواقص المرصودة: ${critique.missing.join(' | ')}`);
+          }
+
+          if (critique.passed || critique.score >= 82 || round === 3 || critique.upgradeActions.length === 0) {
+            break;
+          }
+
+          // Execute every missing fix flagged by YouTube comparison!
+          const roundChanges: string[] = [];
+          for (const action of critique.upgradeActions) {
+            if (action === 'boost_contrast' && plan.extras.contrastBoost < 1.36) {
+              plan.extras.contrastBoost = +(plan.extras.contrastBoost + 0.12).toFixed(2);
+              roundChanges.push('رفع التباين الحاد ليطابق صور يوتيوب');
+            } else if (action === 'boost_saturation' && plan.extras.satBoost < 1.65) {
+              plan.extras.satBoost = +(plan.extras.satBoost + 0.18).toFixed(2);
+              roundChanges.push('زيادة تشبع وحيوية الألوان');
+            } else if (action === 'add_arrow' && !plan.extras.arrow) {
+              plan.extras.arrow = true;
+              roundChanges.push('إضافة سهم تركيز أحمر بارز');
+            } else if (action === 'add_sparks' && !plan.extras.sparks) {
+              plan.extras.sparks = true;
+              roundChanges.push('إضافة جزيئات ولمعان سينمائي');
+            } else if (action === 'add_lightning' && !plan.extras.lightning) {
+              plan.extras.lightning = true;
+              roundChanges.push('إضافة صاعقة برق فاصلة');
+            } else if (action === 'add_speedlines' && !plan.extras.speedlines) {
+              plan.extras.speedlines = true;
+              roundChanges.push('إضافة خطوط حركة ديناميكية');
+            } else if (action === 'add_starburst' && !plan.extras.starburst) {
+              plan.extras.starburst = true;
+              roundChanges.push('إضافة توهج خلفي لإبراز العناصر');
+            } else if (action === 'add_vs_flash' && !plan.hasVs) {
+              plan.hasVs = true;
+              roundChanges.push('إضافة شارة VS درامية');
+            } else if (action === 'enlarge_title' && plan.extras.titleScale < 1.2) {
+              plan.extras.titleScale = +(plan.extras.titleScale + 0.12).toFixed(2);
+              roundChanges.push('تكبير العنوان الرئيسي لسهولة القراءة');
+            } else if (action === 'switch_background') {
+              const swapped = await fetchWebBackground(`${plan.backgroundQuery} dramatic`, round);
+              if (swapped) roundChanges.push('استبدال الخلفية بمشهد أكثر درامية من الويب');
+            } else if (action === 'refetch_character') {
+              const missingChar = plan.characters.find(
+                (reqCh) => !characters.some((c) => c.name === reqCh.name)
+              );
+              if (missingChar) {
+                const retryAsset = await fetchCharacterCutout(
+                  missingChar.name,
+                  missingChar.searchQuery.split(' ').slice(0, 2).join(' '),
+                  plan.accentColor,
+                  usedUrls,
+                  true
+                );
+                if (retryAsset) {
+                  characters.push(retryAsset);
+                  roundChanges.push(`جلب الشخصية الناقصة "${missingChar.name}" ونزع خلفيتها`);
+                }
+              }
+            }
+          }
+
+          if (roundChanges.length === 0) {
+            // Ensure at least one measurable visual upgrade occurs if score < 82
+            plan.extras.contrastBoost = Math.min(1.4, +(plan.extras.contrastBoost + 0.08).toFixed(2));
+            plan.extras.satBoost = Math.min(1.75, +(plan.extras.satBoost + 0.12).toFixed(2));
+            plan.extras.sparks = true;
+            plan.extras.starburst = true;
+            roundChanges.push('تعزيز التباين والألوان والإضاءة الدرامية');
+          }
+
+          appliedFixes.push(...roundChanges);
+          appendThumbJobLog(jobId, 'upgrade', `إصلاحات الجولة ${round}: ${roundChanges.join(' · ')}`);
+
+          latestRender = await renderThumbnailComposition({
+            jobId,
+            plan,
+            bgBuffer,
+            bgDataUrl,
+            characters,
+          });
+        }
+
+        if (latestCritique) {
+          latestCritique.fixesApplied = appliedFixes;
+        }
+
+        const finalScore = latestCritique?.score ?? 85;
         updateThumb({
           status: 'completed',
-          phaseNote: 'اكتملت الصورة المصغرة وجاهزة للمعاينة والتعديل والإرسال!',
+          phaseNote: `اكتملت الصورة المصغرة بعد المقارنة مع يوتيوب (الدرجة: ${finalScore}/100)!`,
           progress: 100,
           title: plan.title,
-          previewDataUrl,
-          projectJson: JSON.stringify(editableDoc),
+          previewDataUrl: latestRender.previewDataUrl,
+          projectJson: JSON.stringify(latestRender.editableDoc),
+          youtubeRefsJson: JSON.stringify(ytRefs),
+          critiqueJson: JSON.stringify(latestCritique || {}),
+          characterNamesJson: JSON.stringify(characters.map((c) => c.name)),
         });
 
         // STEP 4: Automatic Discord Delivery if requested
         if (targetChannelId) {
-          appendThumbJobLog(jobId, 'discord', 'جاري إرسال الصورة المصغرة إلى ديسكورد...');
+          appendThumbJobLog(jobId, 'discord', 'جاري إرسال الصورة المصغرة النهائية إلى ديسكورد...');
           const sent = await sendAssetToDiscordTarget({
             channelId: targetChannelId,
-            content: `🖼️ **صورة مصغرة جاهزة من استوديو TIRO:** ${plan.title}`,
-            file: { buffer: finalPng, filename: `${sanitizeDownloadName(plan.title)}.png` },
+            content: `🖼️ **صورة مصغرة محسّنة ومقارنة بيوتيوب (${finalScore}/100):** ${plan.title}`,
+            file: { buffer: latestRender.pngBuffer, filename: `${sanitizeDownloadName(plan.title)}.png` },
           });
           if (sent.ok) {
             updateThumb({ discordStatus: 'sent' });
