@@ -18,6 +18,7 @@ import {
 import { getAiCascadeStatus } from './server/aiCascade.ts';
 import { registerLifeOsRoutes } from './server/lifeOsRoutes.ts';
 import { registerForgeRoutes } from './server/discordForge.ts';
+import { registerGameStudioRoutes } from './server/gameStudioRoutes.ts';
 import { registerGithubForgeWebhookRoute } from './server/discordForgeGithub.ts';
 import {
   purgeExpiredEphemeralVideos,
@@ -126,6 +127,8 @@ function formatUptime(seconds: number): string {
 registerLifeOsRoutes(app);
 // Register TIRO Forge live game play (/play/:id/), DB API (/api/app-db/:id/*) & file/ZIP download (/download/:id) routes
 registerForgeRoutes(app);
+// Register In-Website Universal Game Studio API routes (/api/game-studio/*)
+registerGameStudioRoutes(app);
 registerGithubForgeWebhookRoute(app, () => {
   const raw = process.env['APP_URL'];
   return raw && raw !== 'MY_APP_URL'

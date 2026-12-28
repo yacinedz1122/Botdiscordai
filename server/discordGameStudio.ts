@@ -15,6 +15,20 @@ import {
   type ForgeVirtualFile,
 } from './discordForge.ts';
 import { forgeNativeExeGame } from './tiroEngine/nativeGameForge.ts';
+import {
+  buildUniversalGameEngineTrainingBlock,
+  buildWorldScaleDirective,
+  detectUniversalEngineStyle,
+  type UniversalEngineStyle,
+  type WorldScaleTier,
+} from './tiroEngine/gameEngineKnowledge.ts';
+import {
+  generateGlslShaderAssets,
+  generatePbrTexturePng,
+  generateProceduralGltfAsset,
+  generateProceduralObjAsset,
+  generateWorldStreamingManifest,
+} from './tiroEngine/universalAssets.ts';
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS discord_forge_jobs (
@@ -39,7 +53,49 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_discord_forge_jobs_owner
     ON discord_forge_jobs (owner_id, created_at DESC);
+
+  CREATE TABLE IF NOT EXISTS discord_forge_job_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    phase TEXT NOT NULL DEFAULT 'info',
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_discord_forge_job_logs_job
+    ON discord_forge_job_logs (job_id, id ASC);
 `);
+
+export interface ForgeJobLogRow {
+  id: number;
+  job_id: string;
+  phase: string;
+  message: string;
+  created_at: string;
+}
+
+export function appendForgeJobLog(jobId: string, phase: string, message: string): void {
+  try {
+    db.prepare(
+      `INSERT INTO discord_forge_job_logs (job_id, phase, message, created_at)
+       VALUES (?, ?, ?, ?)`
+    ).run(jobId, phase.slice(0, 32), message.slice(0, 400), new Date().toISOString());
+  } catch {
+    // non-fatal
+  }
+}
+
+export function listForgeJobLogs(jobId: string, limit = 60): ForgeJobLogRow[] {
+  return db
+    .prepare(
+      `SELECT id, job_id, phase, message, created_at
+       FROM discord_forge_job_logs
+       WHERE job_id = ?
+       ORDER BY id ASC
+       LIMIT ?`
+    )
+    .all(jobId, Math.max(1, Math.min(200, limit))) as ForgeJobLogRow[];
+}
 
 export type ForgeJobStatus =
   | 'queued'
@@ -120,58 +176,10 @@ export function getForgeJobById(jobId: string): ForgeJobRow | null {
 
 export function detectEngineStyleHint(
   prompt: string,
-  preferredExtension?: string
-):
-  | 'tiro_native_exe'
-  | 'threejs_modular_fps'
-  | 'threejs_modular_openworld'
-  | 'threejs_modular_3d'
-  | 'pygame_project'
-  | 'godot_project'
-  | 'unity_csharp'
-  | 'cpp_raylib'
-  | 'canvas_modular_2d' {
-  const p = `${prompt || ''} ${preferredExtension || ''}`.toLowerCase();
-  const ext = (preferredExtension || '').trim().toLowerCase();
-  if (/(?:pygame|python|بايثون|\.py)/i.test(p)) return 'pygame_project';
-  if (/(?:godot|غودوت|جودوت|\.gd\b|gdscript)/i.test(p)) return 'godot_project';
-  if (/(?:unity|يونيتي|c#|csharp|\.cs\b)/i.test(p)) return 'unity_csharp';
-  if (/(?:c\+\+|cpp|raylib|sdl2|\.cpp\b)/i.test(p)) return 'cpp_raylib';
-
-  const wantsWebExplicitly =
-    ext === 'html' ||
-    ext === 'htm' ||
-    /(?:في\s*المتصفح|عبر\s*المتصفح|ملف\s*html|ويب|browser|web\s*game|three\.?js)/i.test(p);
-
-  const isOpenWorldGta =
-    /(?:عالم\s*مفتوح|open[\s-]*world|gta|san\s*andreas|جراند|قراند|سيارات|قيادة|تضاريس|شوارع|مدينة|مدن|قصة\s*(?:عملاقة|كبيرة|ضخمة|gta)|مهمات\s*قصة)/i.test(
-      p
-    );
-
-  if (!wantsWebExplicitly) {
-    if (
-      ext === 'exe' ||
-      /(?:\.exe|\bexe\b|مش\s*localhost|بدون\s*localhost|لعبة\s*حقيقية|تكتشر|textures)/i.test(p)
-    ) {
-      return 'tiro_native_exe';
-    }
-  }
-
-  if (isOpenWorldGta) {
-    return 'threejs_modular_openworld';
-  }
-
-  if (
-    /(?:cs\s*1\.?6|counter[\s-]*strike|كاونتر|fps|first[\s-]*person|تصويب\s*منظور\s*أول|شوتر\s*3d|حرب\s*تكتيكية)/i.test(
-      p
-    )
-  ) {
-    return 'threejs_modular_fps';
-  }
-  if (/(?:3d|ثلاثي\s*الأبعاد|ثلاثية\s*الأبعاد|three\.?js|سباق\s*3d|منظور\s*ثالث)/i.test(p)) {
-    return 'threejs_modular_3d';
-  }
-  return wantsWebExplicitly ? 'canvas_modular_2d' : 'tiro_native_exe';
+  preferredExtension?: string,
+  explicitStyle?: string
+): UniversalEngineStyle {
+  return detectUniversalEngineStyle(prompt, preferredExtension, explicitStyle);
 }
 
 export function shouldUseMultiFileBackgroundStudio(params: {
@@ -340,9 +348,43 @@ function buildEngineArchitectureGuide(engineStyle: ReturnType<typeof detectEngin
   10. src/ui/hudManager.js — Manages live DOM updates: circular minimap radar drawing player pos, yaw cone, mission markers, wanted stars, health/armor, dialogue subtitles with typewriter effect, and mission complete banners.
   11. src/main.js — Ties all subsystems together: Three.js WebGLRenderer, third-person trailing camera (smoothly switching to dynamic chase camera when entering cars), input handling (WASD + Mouse + Touch), physics & collision resolution, world updates, and story mission loop.`;
 
+    case 'threejs_action_rpg':
+      return `TARGET ARCHITECTURE: Open-World 3D Action RPG (Multi-File ES Modules + Three.js Importmap).
+- Required files (9-12 modules + index.html + styles/hud.css):
+  1. index.html — Clean game shell with Three.js importmap (0.170.0), RPG HUD (HP/Stamina/Mana bars, level/XP, minimap radar, active quest tracker, dialogue cutscene subtitles, inventory/gear quickbar, mobile touch controls).
+  2. styles/hud.css — Rich fantasy/dark-iron RPG UI styling.
+  3. src/textures/proceduralTextures.js — Procedural PBR CanvasTextures (stone castle brick, grass/moss, cliff rock, beach sand, wood planks, forged steel, leather/armor fabric, glowing runes).
+  4. src/world/terrainAndBiomes.js — fBM heightmap terrain (groundHeightAt(x,z)), mountains, lake/coast with animated ocean shader, castle ruins, villages, instanced trees & rocks.
+  5. src/animation/humanoidRig.js — Articulated skeletal humanoid hero & enemies with smooth velocity Blend Tree (Idle/Walk/Sprint/DodgeRoll/SwordSlash/Block/Cast/Swim) + damped secondary motion.
+  6. src/entities/combatSystem.js — Melee hitboxes, combo chain, dodge i-frames, stamina consumption, boss AI telegraph attacks, floating damage numbers.
+  7. src/story/questDirector.js — Multi-chapter story campaign with NPCs, dialogue cutscenes, quest beacons, XP/loot rewards, localStorage save.
+  8. src/audio/sfxEngine.js — Procedural Web Audio sword clashes, footsteps, wind/water ambience, spell casts, quest chime.
+  9. src/ui/hudManager.js & src/main.js — Full 3D third-person camera with damping, collision, day/night sky, weather toggle.`;
+
+    case 'threejs_survival_ocean':
+      return `TARGET ARCHITECTURE: Open-World Island Survival & Gerstner Ocean Sandbox (Multi-File ES Modules + Three.js Importmap).
+- Include terrain heightmap islands (groundHeightAt), animated Gerstner ocean waves (waterHeightAt(x,z,t) via onBeforeCompile), drivable boats with buoyancy, swimming & diving animations, resource gathering (wood/stone/berries/fish), base/shelter building, crafting UI, hunger/thirst/health survival bars, day/night storm cycle with rain, and procedural ocean/storm Web Audio.`;
+
+    case 'threejs_racing_3d':
+      return `TARGET ARCHITECTURE: Open-World 3D City & Coastal Racing / Drift Game (Multi-File ES Modules + Three.js Importmap).
+- Include procedural asphalt coastal highway + mountain switchbacks + ocean bay + multi-part skyscrapers, realistic arcade drift physics with suspension tilt & wheel steering/spin, nitro boost with FOV kick & exhaust particles, AI rivals racing waypoints, speedometer/tachometer/minimap HUD, wet rain night mode toggle, and RPM-scaled Web Audio engine synth.`;
+
+    case 'threejs_horror_stealth':
+      return `TARGET ARCHITECTURE: Cinematic 3D Horror & Stealth Investigation Game (Multi-File ES Modules + Three.js Importmap).
+- Include atmospheric rain-soaked harbor/industrial complex, flashlight spotlight with shadows, articulated stalking AI enemy (patrol/hear/chase/search state machine), crouched stealth walking animation, collectible keys/notes/story chapters, doors & hiding spots, heartbeat/thunder/footstep Web Audio, and sanity/stamina HUD.`;
+
+    case 'strategy_rts_builder':
+      return `TARGET ARCHITECTURE: 3D City-Builder & Strategy Simulation (Multi-File ES Modules + Three.js Importmap).
+- Include heightmap terrain + ocean coastline, multi-part constructible buildings (residential, power, commercial, harbor, defense, roads), economy/population/energy loop, autonomous moving vehicles/citizens/units, camera pan/orbit/zoom, day/night lights, and disaster/raid events.`;
+
+    case 'unreal_cpp':
+      return `TARGET ARCHITECTURE: Complete Multi-File Unreal Engine 5 C++ & HLSL AAA Open-World Architecture (200GB+ Scalable Blueprint, NOT HTML!).
+- Entry file: Source/TiroOpenWorld/TiroGameMode.cpp.
+- Include Build.cs, TiroGameMode.h/.cpp, TiroCharacterRig.h/.cpp (Motion Matching + Control Rig IK notes), TiroWorldPartitionManager.h/.cpp (streaming chunks), Shaders/OceanGerstner.hlsl, Shaders/TerrainBiomeBlend.hlsl, Config/DefaultEngine.ini, and data/world_manifest.json.`;
+
     case 'threejs_modular_3d':
-      return `TARGET ARCHITECTURE: Large Retro 3D Multi-File Game (Three.js Importmap + Modular ES6 Modules).
-- Organize cleanly into index.html (shell + Three.js importmap CDN 0.170.0 + DOM HUD), styles/game.css, src/textures/proceduralTextures.js (100% procedural CanvasTextures, zero external images), src/world/levelBuilder.js, src/entities/playerController.js, src/entities/enemySystem.js, src/audio/sfxEngine.js, src/ui/hudManager.js, and src/main.js.`;
+      return `TARGET ARCHITECTURE: Large Retro/Realistic 3D Multi-File Game (Three.js Importmap + Modular ES6 Modules).
+- Organize cleanly into index.html (shell + Three.js importmap CDN 0.170.0 + DOM HUD), styles/game.css, src/textures/proceduralTextures.js (100% procedural CanvasTextures, zero external images), src/world/levelBuilder.js, src/animation/humanoidRig.js, src/entities/playerController.js, src/entities/enemySystem.js, src/audio/sfxEngine.js, src/ui/hudManager.js, and src/main.js.`;
 
     case 'pygame_project':
       return `TARGET ARCHITECTURE: Complete Multi-File Python / Pygame Project (NOT HTML!).
@@ -358,7 +400,7 @@ function buildEngineArchitectureGuide(engineStyle: ReturnType<typeof detectEngin
     case 'unity_csharp':
       return `TARGET ARCHITECTURE: Complete Multi-File Unity C# Project Scripts & Setup (NOT HTML!).
 - Entry file: Assets/Scripts/GameManager.cs (plus README.md with Unity setup steps).
-- Organize into clean C# MonoBehaviour scripts under Assets/Scripts/: GameManager.cs, PlayerController.cs, WeaponArsenal.cs, EnemySquadAI.cs, MapZoneController.cs, HudController.cs, AudioManager.cs.`;
+- Organize into clean C# MonoBehaviour scripts under Assets/Scripts/: GameManager.cs, PlayerController.cs, WeaponArsenal.cs, EnemySquadAI.cs, MapZoneController.cs, HudController.cs, AudioManager.cs, OceanGerstner.hlsl.`;
 
     case 'cpp_raylib':
       return `TARGET ARCHITECTURE: Complete Multi-File C++17 / Raylib Game Project (NOT HTML!).
@@ -381,6 +423,11 @@ function buildStarterSupportFiles(
   const isWeb =
     engineStyle === 'threejs_modular_fps' ||
     engineStyle === 'threejs_modular_openworld' ||
+    engineStyle === 'threejs_action_rpg' ||
+    engineStyle === 'threejs_survival_ocean' ||
+    engineStyle === 'threejs_racing_3d' ||
+    engineStyle === 'threejs_horror_stealth' ||
+    engineStyle === 'strategy_rts_builder' ||
     engineStyle === 'threejs_modular_3d' ||
     engineStyle === 'canvas_modular_2d';
 
@@ -530,6 +577,8 @@ export async function synthesizeLargeMultiFileGame(params: {
   prompt: string;
   kind: ForgeKind;
   preferredExtension?: string;
+  explicitEngineStyle?: string;
+  worldScaleTier?: WorldScaleTier;
   reservedProjectId: string;
   guildId: string;
   channelId: string;
@@ -545,7 +594,19 @@ export async function synthesizeLargeMultiFileGame(params: {
   downloadUrl?: string;
   error?: string;
 }> {
-  let engineStyle = detectEngineStyleHint(params.prompt, params.preferredExtension);
+  let engineStyle = detectEngineStyleHint(
+    params.prompt,
+    params.preferredExtension,
+    params.explicitEngineStyle
+  );
+  const scaleTier: WorldScaleTier =
+    params.worldScaleTier ||
+    (/(?:200\s*جيجا|200gb|aaa|streaming|partition)/i.test(params.prompt)
+      ? 'aaa_200gb_streaming'
+      : /(?:ضخم|عملاق|mega|جزر|بحر|محيط)/i.test(params.prompt)
+        ? 'mega_open_world'
+        : 'gta_sa');
+
   if (engineStyle === 'tiro_native_exe') {
     const nativeRes = (await forgeNativeExeGame({
       prompt: params.prompt,
@@ -564,19 +625,17 @@ export async function synthesizeLargeMultiFileGame(params: {
     if (nativeRes.ok && nativeRes.project) {
       return nativeRes;
     }
-    // Seamless fallback to web 3D open-world / FPS engine if native compiler download/build encounters environment constraints
-    console.warn('[TIRO Forge] Native .exe build fell back to multi-file web 3D open-world engine.');
-    if (/(?:عالم\s*مفتوح|open[\s-]*world|gta|san\s*andreas|جراند|قراند|سيارات|قيادة|تضاريس|شوارع|مدينة|مدن|قصة)/i.test(params.prompt)) {
-      engineStyle = 'threejs_modular_openworld';
-    } else {
-      engineStyle = 'threejs_modular_fps';
-    }
+    console.warn('[TIRO Forge] Native .exe build fell back to multi-file web 3D engine.');
+    params.onProgress?.('planning', 'التحويل التلقائي لمحرك Three.js ثلاثي الأبعاد لضمان التشغيل الفوري على Render...');
+    engineStyle = detectUniversalEngineStyle(params.prompt, 'html');
   }
 
   const archGuide = buildEngineArchitectureGuide(engineStyle);
+  const engineTraining = buildUniversalGameEngineTrainingBlock();
+  const scaleDirective = buildWorldScaleDirective(scaleTier);
   const baseUrl = params.appBaseUrl.replace(/\/+$/, '');
 
-  params.onProgress?.('planning', 'تخطيط معمارية اللعبة وتقسيم الملفات والأنظمة...');
+  params.onProgress?.('planning', `تخطيط معمارية اللعبة (${engineStyle}) وتقسيم الملفات والأنظمة...`);
 
   // ── STAGE 1: Architecture Blueprint ─────────────────────────────────────────
   const blueprintAi = await runUnifiedAi({
@@ -586,18 +645,21 @@ export async function synthesizeLargeMultiFileGame(params: {
 Design a COMPLETE, multi-file, modular game project blueprint tailored to the user's request.
 ${archGuide}
 
+${scaleDirective}
+
+${engineTraining}
+
 CRITICAL DESIGN RULES:
-1. NEVER cram everything into one single HTML file — split cleanly into organized modules (between 6 and 12 meaningful code/UI/map/weapon/audio/AI files).
-2. In \`sharedContracts\`, specify EXACT exported function/class names, exact DOM element IDs, exact map collider & spawn structures, and exact data flow so every module generated in parallel batches compiles and connects seamlessly on first try!
-3. Keep aesthetics & complexity realistic for smooth 60fps performance (e.g., for CS 1.6 style: authentic low-poly tactical Dust arena + procedural textures + weapon viewmodels + bots + buy menu + round economy — NOT photorealistic CS2!).
-4. Omit trivial README.md / package.json / .bat / .sh from \`modules\` (those launchers will be appended cleanly automatically).`,
-    input: `User Game Request: ${params.prompt}\nRequested Kind: ${params.kind}\nPreferred Engine/Extension: ${params.preferredExtension || engineStyle}`,
+1. NEVER cram everything into one single HTML file — split cleanly into organized modules (between 8 and 14 meaningful code/UI/animation/terrain/ocean/building/story/audio/AI files).
+2. In \`sharedContracts\`, specify EXACT exported function/class names, exact DOM element IDs, exact groundHeightAt(x, z) & waterHeightAt(x, z, t) signatures, exact rig bone names, exact map collider & spawn structures, and exact data flow so every module generated in parallel batches compiles and connects seamlessly on first try!
+3. Omit trivial README.md / package.json / .bat / .sh from \`modules\` (those launchers + real .obj/.gltf/.glsl/.png/.json streaming assets will be appended automatically).`,
+    input: `User Game Request: ${params.prompt}\nRequested Kind: ${params.kind}\nEngine Style: ${engineStyle}\nScale Tier: ${scaleTier}\nPreferred Format/Extension: ${params.preferredExtension || engineStyle}`,
     response_format: {
       type: 'text',
       mime_type: 'application/json',
       schema: BLUEPRINT_SCHEMA,
     },
-    timeoutMs: 90_000,
+    timeoutMs: 95_000,
   });
 
   const bpRaw = extractJsonObject(blueprintAi.output_text);
@@ -617,7 +679,7 @@ CRITICAL DESIGN RULES:
       };
     })
     .filter((m) => m.path && !/^(readme\.md|package\.json|start_game\.(bat|sh)|run_game\.bat)$/i.test(m.path))
-    .slice(0, 12);
+    .slice(0, 14);
 
   if (modules.length === 0) {
     throw new Error('لم يتمكن المخطط من تقسيم ملفات اللعبة بشكل صحيح.');
@@ -770,10 +832,68 @@ CODE QUALITY RULES:
     }
   }
 
-  // Append clean launcher scripts & README.md
+  // Append real procedural multi-format assets (.obj/.mtl/.gltf/.glsl/.png/world_manifest.json) + launchers
+  params.onProgress?.('packaging', 'توليد ملفات المجسمات 3D (.obj/.gltf) وشيدرات البحر (.glsl) وتكسترات PBR ومخطط تدفق العالم...');
+  const extraAssets: ForgeVirtualFile[] = [];
   const existingPathSet = new Set(assembledFiles.map((f) => f.path));
+
+  try {
+    const manifest = generateWorldStreamingManifest({
+      title: blueprint.title,
+      worldScaleTier: scaleTier,
+      targetStorageGB: scaleTier === 'aaa_200gb_streaming' ? 200 : scaleTier === 'mega_open_world' ? 64 : 18,
+    });
+    if (!existingPathSet.has(manifest.path)) {
+      extraAssets.push({ path: manifest.path, content: manifest.content, encoding: 'utf8' });
+      existingPathSet.add(manifest.path);
+    }
+
+    const shaders = generateGlslShaderAssets();
+    for (const s of shaders) {
+      if (!existingPathSet.has(s.path)) {
+        extraAssets.push({ path: s.path, content: s.content, encoding: 'utf8' });
+        existingPathSet.add(s.path);
+      }
+    }
+
+    const objPresets: Array<'building' | 'character' | 'vehicle' | 'terrain'> = ['building', 'character', 'terrain'];
+    if (/سيار|مركب|سباق|درفت|gta|car|race|openworld/i.test(`${params.prompt} ${engineStyle}`)) {
+      objPresets.push('vehicle');
+    }
+    for (const preset of objPresets) {
+      const pair = generateProceduralObjAsset(preset);
+      if (!existingPathSet.has(pair.obj.path)) {
+        extraAssets.push({ path: pair.obj.path, content: pair.obj.content, encoding: 'utf8' });
+        existingPathSet.add(pair.obj.path);
+      }
+      if (!existingPathSet.has(pair.mtl.path)) {
+        extraAssets.push({ path: pair.mtl.path, content: pair.mtl.content, encoding: 'utf8' });
+        existingPathSet.add(pair.mtl.path);
+      }
+    }
+
+    const gltf = generateProceduralGltfAsset(blueprint.slug.slice(0, 20) || 'tiro_asset');
+    if (!existingPathSet.has(gltf.path)) {
+      extraAssets.push({ path: gltf.path, content: gltf.content, encoding: 'utf8' });
+      existingPathSet.add(gltf.path);
+    }
+
+    const [facadePng, asphaltPng] = await Promise.all([
+      generatePbrTexturePng('facade_glass', 128),
+      generatePbrTexturePng('asphalt', 128),
+    ]);
+    for (const png of [facadePng, asphaltPng]) {
+      if (!existingPathSet.has(png.path)) {
+        extraAssets.push({ path: png.path, content: png.content, encoding: 'base64' });
+        existingPathSet.add(png.path);
+      }
+    }
+  } catch (assetErr) {
+    console.warn('[TIRO Studio] Optional procedural extra asset generation skipped:', assetErr);
+  }
+
   const supportFiles = buildStarterSupportFiles(blueprint, engineStyle, existingPathSet);
-  const finalFiles = [...assembledFiles, ...supportFiles];
+  const finalFiles = [...assembledFiles, ...extraAssets, ...supportFiles];
 
   const entryExists = finalFiles.some(
     (f) => f.path.toLowerCase() === blueprint.entryFile.toLowerCase()
@@ -884,6 +1004,120 @@ async function deliverBackgroundGameResult(params: {
   });
 }
 
+export function launchWebStudioGameBuild(params: {
+  prompt: string;
+  kind?: ForgeKind;
+  preferredExtension?: string;
+  explicitEngineStyle?: string;
+  worldScaleTier?: WorldScaleTier;
+  ownerId?: string;
+  ownerUsername?: string;
+  appBaseUrl: string;
+}): {
+  jobId: string;
+  projectId: string;
+  engineStyle: UniversalEngineStyle;
+} {
+  const kind: ForgeKind = params.kind || 'game';
+  const jobId = `job_${crypto.randomBytes(4).toString('hex')}`;
+  const projectId = generateForgeId(kind);
+  const engineStyle = detectEngineStyleHint(
+    params.prompt,
+    params.preferredExtension,
+    params.explicitEngineStyle
+  );
+  const now = new Date().toISOString();
+
+  db.prepare(
+    `INSERT INTO discord_forge_jobs
+      (id, project_id, guild_id, channel_id, owner_id, owner_username, title, prompt, kind, engine_style, status, phase_note, file_count, error, created_at, updated_at)
+     VALUES (?, ?, 'studio_web', '', ?, ?, '', ?, ?, ?, 'queued', 'تمت جدولة البناء في استوديو الموقع...', 0, '', ?, ?)`
+  ).run(
+    jobId,
+    projectId,
+    params.ownerId || 'web_studio_owner',
+    params.ownerUsername || 'Web Studio',
+    params.prompt.slice(0, 4000),
+    kind,
+    engineStyle,
+    now,
+    now
+  );
+  appendForgeJobLog(jobId, 'queued', `بدء بناء لعبة جديدة بمحرك ${engineStyle} (حجم العالم: ${params.worldScaleTier || 'gta_sa'})`);
+
+  const updateJob = (
+    status: ForgeJobStatus,
+    phaseNote: string,
+    extra?: { title?: string; fileCount?: number; error?: string }
+  ) => {
+    const ts = new Date().toISOString();
+    const completedAt = status === 'completed' || status === 'failed' ? ts : null;
+    db.prepare(
+      `UPDATE discord_forge_jobs
+       SET status = ?,
+           phase_note = ?,
+           title = CASE WHEN ? != '' THEN ? ELSE title END,
+           file_count = CASE WHEN ? > 0 THEN ? ELSE file_count END,
+           error = CASE WHEN ? != '' THEN ? ELSE error END,
+           updated_at = ?,
+           completed_at = COALESCE(?, completed_at)
+       WHERE id = ?`
+    ).run(
+      status,
+      phaseNote.slice(0, 400),
+      extra?.title || '',
+      (extra?.title || '').slice(0, 140),
+      extra?.fileCount || 0,
+      extra?.fileCount || 0,
+      extra?.error || '',
+      (extra?.error || '').slice(0, 500),
+      ts,
+      completedAt,
+      jobId
+    );
+    appendForgeJobLog(jobId, status, extra?.error ? `${phaseNote}: ${extra.error}` : phaseNote);
+  };
+
+  void (async () => {
+    try {
+      const result = await synthesizeLargeMultiFileGame({
+        prompt: params.prompt,
+        kind,
+        preferredExtension: params.preferredExtension,
+        explicitEngineStyle: params.explicitEngineStyle,
+        worldScaleTier: params.worldScaleTier,
+        reservedProjectId: projectId,
+        guildId: 'studio_web',
+        channelId: '',
+        ownerId: params.ownerId || 'web_studio_owner',
+        ownerUsername: params.ownerUsername || 'Web Studio',
+        appBaseUrl: params.appBaseUrl,
+        onProgress: (status, note, extra) => updateJob(status, note, extra),
+      });
+
+      if (result.ok && result.project) {
+        updateJob(
+          'completed',
+          `اكتمل بناء اللعبة بنجاح! (${result.project.files.length} ملفاً جاهزاً للتجربة والتحميل والتعديل)`,
+          {
+            title: result.project.title,
+            fileCount: result.project.files.length,
+          }
+        );
+      } else {
+        updateJob('failed', 'فشل بناء ملفات اللعبة', {
+          error: result.error || 'Unknown build failure',
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+      updateJob('failed', 'حدث خطأ أثناء البناء', { error: msg });
+    }
+  })();
+
+  return { jobId, projectId, engineStyle };
+}
+
 export function launchBackgroundGameBuild(params: {
   client: Client;
   prompt: string;
@@ -921,6 +1155,7 @@ export function launchBackgroundGameBuild(params: {
     now,
     now
   );
+  appendForgeJobLog(jobId, 'queued', `بدء بناء لعبة من ديسكورد بمحرك ${engineStyle}`);
 
   const updateJob = (
     status: ForgeJobStatus,
@@ -952,6 +1187,7 @@ export function launchBackgroundGameBuild(params: {
       completedAt,
       jobId
     );
+    appendForgeJobLog(jobId, status, extra?.error ? `${phaseNote}: ${extra.error}` : phaseNote);
   };
 
   void (async () => {

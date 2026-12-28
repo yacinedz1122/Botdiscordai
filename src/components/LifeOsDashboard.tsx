@@ -3,6 +3,7 @@ import {
   Bell,
   Copy,
   Check,
+  Gamepad2,
   Hash,
   Home,
   Instagram,
@@ -19,8 +20,9 @@ import SmartHouse3D, {
   type SmartHouse3DHandle,
   type SmartHouseState,
 } from './SmartHouse3D';
+import GameStudioPanel from './GameStudioPanel';
 
-type OsMode = 'house' | 'discord' | 'instagram' | 'config';
+type OsMode = 'house' | 'studio' | 'discord' | 'instagram' | 'config';
 
 interface GuildChannel {
   id: string;
@@ -618,6 +620,19 @@ export default function LifeOsDashboard({ onOpenClassic }: LifeOsDashboardProps)
           <Home className="h-5 w-5" />
         </button>
 
+        {/* Universal Game Engine Studio */}
+        <button
+          onClick={() => setMode('studio')}
+          title="استوديو ومحرك صناعة الألعاب"
+          className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl transition-colors ${
+            mode === 'studio'
+              ? 'bg-amber-600 text-white'
+              : 'bg-[#141720] text-slate-400 hover:rounded-xl hover:bg-amber-500/20 hover:text-amber-300'
+          }`}
+        >
+          <Gamepad2 className="h-5 w-5" />
+        </button>
+
         {/* Discord Mode */}
         <button
           onClick={() => setMode('discord')}
@@ -715,6 +730,7 @@ export default function LifeOsDashboard({ onOpenClassic }: LifeOsDashboardProps)
           <div className="flex min-w-0 items-center gap-2.5 text-sm">
             <h1 className="truncate font-bold tracking-tight text-white">
               {mode === 'house' && 'البيت الذكي — تيرو'}
+              {mode === 'studio' && 'استوديو ومحرك الألعاب — TIRO'}
               {mode === 'discord' && 'ديسكورد'}
               {mode === 'instagram' && 'إنستغرام DM'}
               {mode === 'config' && 'الربط والمفاتيح'}
@@ -782,6 +798,9 @@ export default function LifeOsDashboard({ onOpenClassic }: LifeOsDashboardProps)
             </div>
           </div>
         )}
+
+        {/* ── VIEW 0: UNIVERSAL GAME ENGINE STUDIO ── */}
+        {mode === 'studio' && <GameStudioPanel />}
 
         {/* ── VIEW 1: INTERACTIVE 3D SMART HOUSE + AI RESIDENT CHAT ── */}
         {mode === 'house' && (
