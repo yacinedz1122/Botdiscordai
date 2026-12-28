@@ -571,6 +571,45 @@ export function registerLifeOsRoutes(app: Express): void {
     });
   });
 
+  // Helper to send via Meta Graph API with exact error logging
+  async function sendInstagramMessage(recipientId: string, text: string): Promise<boolean> {
+    const token = LIFE_OS_CONFIG.INSTAGRAM_GRAPH_TOKEN;
+    if (!token || !recipientId || recipientId.startsWith('sim_')) return false;
+
+    const endpoints = [
+      'https://graph.instagram.com/v21.0/me/messages',
+      ...(LIFE_OS_CONFIG.INSTAGRAM_ACCOUNT_ID
+        ? [`https://graph.instagram.com/v21.0/${LIFE_OS_CONFIG.INSTAGRAM_ACCOUNT_ID}/messages`]
+        : []),
+    ];
+
+    for (const url of endpoints) {
+      try {
+        const graphRes = await fetch(url, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            recipient: { id: recipientId },
+            message: { text: text.slice(0, 1000) },
+          }),
+        });
+
+        const responseData = await graphRes.json().catch(() => ({}));
+        console.log('[INSTAGRAM SEND RESULT]', url, graphRes.status, JSON.stringify(responseData));
+
+        if (graphRes.ok) {
+          return true;
+        }
+      } catch (err) {
+        console.error('[INSTAGRAM SEND EXCEPTION]', url, err);
+      }
+    }
+    return false;
+  }
+
   // 7. Send Instagram DM (live Graph API if token set, otherwise simulator)
   app.post('/api/life-os/instagram/send', async (req: Request, res: Response) => {
     const threadId = String(req.body?.threadId || 'ig_yassin').trim();
@@ -584,25 +623,8 @@ export function registerLifeOsRoutes(app: Express): void {
       return;
     }
 
-    let mode: 'live' | 'simulator' = 'simulator';
-    if (LIFE_OS_CONFIG.INSTAGRAM_GRAPH_TOKEN && recipientIgId && !recipientIgId.startsWith('sim_')) {
-      try {
-        const graphRes = await fetch('https://graph.instagram.com/v21.0/me/messages', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${LIFE_OS_CONFIG.INSTAGRAM_GRAPH_TOKEN}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            recipient: { id: recipientIgId },
-            message: { text: text.slice(0, 1000) },
-          }),
-        });
-        if (graphRes.ok) mode = 'live';
-      } catch {
-        mode = 'simulator';
-      }
-    }
+    const delivered = await sendInstagramMessage(recipientIgId, text);
+    const mode: 'live' | 'simulator' = delivered ? 'live' : 'simulator';
 
     const now = new Date().toISOString();
     db.prepare(
@@ -684,25 +706,7 @@ export function registerLifeOsRoutes(app: Express): void {
 
           // 4. Send back to user via official Instagram Graph API if token is configured
           if (LIFE_OS_CONFIG.INSTAGRAM_GRAPH_TOKEN && aiReply) {
-            try {
-              const graphRes = await fetch('https://graph.instagram.com/v21.0/me/messages', {
-                method: 'POST',
-                headers: {
-                  Authorization: `Bearer ${LIFE_OS_CONFIG.INSTAGRAM_GRAPH_TOKEN}`,
-                  'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                  recipient: { id: senderId },
-                  message: { text: aiReply },
-                }),
-              });
-              if (!graphRes.ok) {
-                const errBody = await graphRes.text().catch(() => '');
-                console.error('[LifeOS Instagram] Graph API send failed:', graphRes.status, errBody);
-              }
-            } catch (netErr) {
-              console.error('[LifeOS Instagram] Network error sending via Graph API:', netErr);
-            }
+            await sendInstagramMessage(senderId, aiReply);
           }
 
           // 5. Save Tiro's outgoing reply
