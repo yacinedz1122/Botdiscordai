@@ -16,6 +16,7 @@ import {
   type ForgeVirtualFile,
 } from './discordForge.ts';
 import { sendAssetToDiscordTarget } from './discordDelivery.ts';
+import { buildProceduralOpenWorldGame } from './proceduralGameFallback.ts';
 import { forgeNativeExeGame } from './tiroEngine/nativeGameForge.ts';
 import {
   buildUniversalGameEngineTrainingBlock,
@@ -639,12 +640,17 @@ export async function synthesizeLargeMultiFileGame(params: {
 
   params.onProgress?.('planning', `تخطيط معمارية اللعبة (${engineStyle}) باستخدام Grok (ثم ChatGPT تلقائياً عند الحاجة)...`);
 
-  // ── STAGE 1: Architecture Blueprint (Grok -> ChatGPT -> Gemini) ─────────────
-  const blueprintAi = await runUnifiedAi({
-    providerOrder: ['grok', 'openai', 'gemini'],
-    startGeminiModel: 'gemini-4-hydrogen',
-    thinking_level: 'medium',
-    system_instruction: `You are TIRO Game Studio Lead Architect.
+  // ── STAGE 1: Architecture Blueprint (Grok -> ChatGPT -> Gemini -> Built-in Engine) ──
+  let blueprint: GameBlueprint | null = null;
+  let generatedFilesMap = new Map<string, ForgeVirtualFile>();
+  let usedBuiltInFallback = false;
+
+  try {
+    const blueprintAi = await runUnifiedAi({
+      providerOrder: ['grok', 'openai', 'gemini'],
+      startGeminiModel: 'gemini-3.5-flash-lite',
+      thinking_level: 'low',
+      system_instruction: `You are TIRO Game Studio Lead Architect.
 Design a COMPLETE, multi-file, modular game project blueprint tailored to the user's request.
 ${archGuide}
 
@@ -656,156 +662,202 @@ CRITICAL DESIGN RULES:
 1. NEVER cram everything into one single HTML file — split cleanly into organized modules (between 8 and 14 meaningful code/UI/animation/terrain/ocean/building/story/audio/AI files).
 2. In \`sharedContracts\`, specify EXACT exported function/class names, exact DOM element IDs, exact groundHeightAt(x, z) & waterHeightAt(x, z, t) signatures, exact rig bone names, exact map collider & spawn structures, and exact data flow so every module generated in parallel batches compiles and connects seamlessly on first try!
 3. Omit trivial README.md / package.json / .bat / .sh from \`modules\` (those launchers + real .obj/.gltf/.glsl/.png/.json streaming assets will be appended automatically).`,
-    input: `User Game Request: ${params.prompt}\nRequested Kind: ${params.kind}\nEngine Style: ${engineStyle}\nScale Tier: ${scaleTier}\nPreferred Format/Extension: ${params.preferredExtension || engineStyle}`,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: BLUEPRINT_SCHEMA,
-    },
-    timeoutMs: 95_000,
-  });
+      input: `User Game Request: ${params.prompt}\nRequested Kind: ${params.kind}\nEngine Style: ${engineStyle}\nScale Tier: ${scaleTier}\nPreferred Format/Extension: ${params.preferredExtension || engineStyle}`,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: BLUEPRINT_SCHEMA,
+      },
+      timeoutMs: 65_000,
+    });
 
-  const bpRaw = extractJsonObject(blueprintAi.output_text);
-  const rawModules = Array.isArray(bpRaw.modules) ? bpRaw.modules : [];
-  const modules: BlueprintModuleSpec[] = rawModules
-    .map((m) => {
-      const obj = (m || {}) as Record<string, unknown>;
-      return {
-        path: sanitizeArchiveEntryPath(String(obj.path || ''), ''),
-        responsibility: String(obj.responsibility || '').trim(),
-        importsFrom: Array.isArray(obj.importsFrom)
-          ? obj.importsFrom.map((x) => String(x))
-          : [],
-        exportsSymbols: Array.isArray(obj.exportsSymbols)
-          ? obj.exportsSymbols.map((x) => String(x))
-          : [],
-      };
-    })
-    .filter((m) => m.path && !/^(readme\.md|package\.json|start_game\.(bat|sh)|run_game\.bat)$/i.test(m.path))
-    .slice(0, 14);
+    const bpRaw = extractJsonObject(blueprintAi.output_text);
+    const rawModules = Array.isArray(bpRaw.modules) ? bpRaw.modules : [];
+    const modules: BlueprintModuleSpec[] = rawModules
+      .map((m) => {
+        const obj = (m || {}) as Record<string, unknown>;
+        return {
+          path: sanitizeArchiveEntryPath(String(obj.path || ''), ''),
+          responsibility: String(obj.responsibility || '').trim(),
+          importsFrom: Array.isArray(obj.importsFrom)
+            ? obj.importsFrom.map((x) => String(x))
+            : [],
+          exportsSymbols: Array.isArray(obj.exportsSymbols)
+            ? obj.exportsSymbols.map((x) => String(x))
+            : [],
+        };
+      })
+      .filter((m) => m.path && !/^(readme\.md|package\.json|start_game\.(bat|sh)|run_game\.bat)$/i.test(m.path))
+      .slice(0, 14);
 
-  if (modules.length === 0) {
-    throw new Error('لم يتمكن المخطط من تقسيم ملفات اللعبة بشكل صحيح.');
-  }
+    if (modules.length === 0) {
+      throw new Error('Empty blueprint modules');
+    }
 
-  const blueprint: GameBlueprint = {
-    title: String(bpRaw.title || 'TIRO Multi-File Game').trim() || 'TIRO Multi-File Game',
-    slug: sanitizeFilenameSlug(String(bpRaw.slug || bpRaw.title || 'tiro_game'), 'tiro_game'),
-    entryFile: sanitizeArchiveEntryPath(
-      String(bpRaw.entryFile || modules[0].path),
-      modules[0].path
-    ),
-    engineStyle: String(bpRaw.engineStyle || engineStyle),
-    summary: String(bpRaw.summary || '').trim(),
-    controls: String(bpRaw.controls || '').trim(),
-    sharedContracts: String(bpRaw.sharedContracts || '').trim(),
-    modules,
-  };
+    blueprint = {
+      title: String(bpRaw.title || 'TIRO Multi-File Game').trim() || 'TIRO Multi-File Game',
+      slug: sanitizeFilenameSlug(String(bpRaw.slug || bpRaw.title || 'tiro_game'), 'tiro_game'),
+      entryFile: sanitizeArchiveEntryPath(
+        String(bpRaw.entryFile || modules[0].path),
+        modules[0].path
+      ),
+      engineStyle: String(bpRaw.engineStyle || engineStyle),
+      summary: String(bpRaw.summary || '').trim(),
+      controls: String(bpRaw.controls || '').trim(),
+      sharedContracts: String(bpRaw.sharedContracts || '').trim(),
+      modules,
+    };
 
-  const bpProviderLabel =
-    blueprintAi.provider === 'grok'
-      ? `Grok (${blueprintAi.modelUsed})`
-      : blueprintAi.provider === 'openai'
-        ? `ChatGPT (${blueprintAi.modelUsed})`
-        : `Gemini (${blueprintAi.modelUsed})`;
+    const bpProviderLabel =
+      blueprintAi.provider === 'grok'
+        ? `Grok (${blueprintAi.modelUsed})`
+        : blueprintAi.provider === 'openai'
+          ? `ChatGPT (${blueprintAi.modelUsed})`
+          : `Gemini (${blueprintAi.modelUsed})`;
 
-  params.onProgress?.(
-    'building',
-    `المخطط اكتمل عبر ${bpProviderLabel} — جاري برمجة ${modules.length} ملفات مترابطة (${blueprint.title})...`,
-    { title: blueprint.title, fileCount: modules.length }
-  );
+    params.onProgress?.(
+      'building',
+      `المخطط اكتمل عبر ${bpProviderLabel} — جاري برمجة ${modules.length} ملفات مترابطة (${blueprint.title})...`,
+      { title: blueprint.title, fileCount: modules.length }
+    );
 
-  // ── STAGE 2: Batched Parallel Module Code Generation ────────────────────────
-  const batches: BlueprintModuleSpec[][] = [];
-  for (let i = 0; i < modules.length; i += 2) {
-    batches.push(modules.slice(i, i + 2));
-  }
+    // ── STAGE 2: Batched Code Generation (concurrency 2 to avoid 503 spikes) ──
+    const batches: BlueprintModuleSpec[][] = [];
+    for (let i = 0; i < modules.length; i += 2) {
+      batches.push(modules.slice(i, i + 2));
+    }
 
-  const moduleListText = modules
-    .map(
-      (m) =>
-        `- ${m.path}: ${m.responsibility} | imports: [${m.importsFrom.join(', ')}] | exports: [${m.exportsSymbols.join(', ')}]`
-    )
-    .join('\n');
+    const moduleListText = modules
+      .map(
+        (m) =>
+          `- ${m.path}: ${m.responsibility} | imports: [${m.importsFrom.join(', ')}] | exports: [${m.exportsSymbols.join(', ')}]`
+      )
+      .join('\n');
 
-  const generatedFilesMap = new Map<string, ForgeVirtualFile>();
-
-  // Run batches with controlled concurrency (max 3 concurrent AI calls) so large 10-file games finish in ~25-55s
-  const CONCURRENCY = 3;
-  for (let idx = 0; idx < batches.length; idx += CONCURRENCY) {
-    const chunk = batches.slice(idx, idx + CONCURRENCY);
-    const results = await Promise.all(
-      chunk.map(async (batch) => {
-        const targetPaths = batch.map((b) => b.path).join(', ');
-        const aiOut = await runUnifiedAi({
-          providerOrder: ['grok', 'openai', 'gemini'],
-          startGeminiModel: 'gemini-4-hydrogen',
-          thinking_level: 'medium',
-          system_instruction: `You are TIRO Game Studio Senior Engineer.
+    const CONCURRENCY = 2;
+    let batchFailures = 0;
+    for (let idx = 0; idx < batches.length; idx += CONCURRENCY) {
+      const chunk = batches.slice(idx, idx + CONCURRENCY);
+      const results = await Promise.all(
+        chunk.map(async (batch) => {
+          const targetPaths = batch.map((b) => b.path).join(', ');
+          try {
+            const aiOut = await runUnifiedAi({
+              providerOrder: ['grok', 'openai', 'gemini'],
+              startGeminiModel: 'gemini-3.5-flash-lite',
+              thinking_level: 'low',
+              system_instruction: `You are TIRO Game Studio Senior Engineer.
 Write the COMPLETE, production-grade code ONLY for the requested target file(s): ${targetPaths}.
 
-FULL PROJECT ARCHITECTURE (${blueprint.title}):
-Engine Style: ${blueprint.engineStyle}
-Entry File: ${blueprint.entryFile}
+FULL PROJECT ARCHITECTURE (${blueprint!.title}):
+Engine Style: ${blueprint!.engineStyle}
+Entry File: ${blueprint!.entryFile}
 User Request: ${params.prompt}
 
 ALL MODULES IN THIS PROJECT:
 ${moduleListText}
 
 STRICT SHARED CROSS-FILE CONTRACTS (MUST FOLLOW 100% EXACTLY):
-${blueprint.sharedContracts}
+${blueprint!.sharedContracts}
 
 CODE QUALITY RULES:
 1. Write COMPLETE, runnable, rich implementations — ZERO placeholders, ZERO "// TODO", ZERO abbreviated methods.
 2. Every import path between files MUST match the exact relative path from that file's directory (e.g. from \`src/main.js\` importing \`src/maps/arenaMap.js\` -> \`import ... from './maps/arenaMap.js';\`, or from \`index.html\` -> \`<script type="module" src="./src/main.js"></script>\`).
 3. If web/Three.js: use \`import * as THREE from 'three';\` (resolved by the importmap in \`index.html\`), handle null/edge checks cleanly, include procedural CanvasTextures/WebAudio rather than any external CDN image/sound URLs, and ensure BOTH PC (PointerLock + Keyboard/Mouse) AND Mobile Touch fallback controls work smoothly.
 4. Use crisp Arabic + English tactical UI labels matching the user's language.`,
-          input: `Generate the complete code for these files NOW:\n${batch
-            .map(
-              (m) =>
-                `* PATH: ${m.path}\n  Responsibility: ${m.responsibility}\n  Must import from: ${m.importsFrom.join(', ') || 'none'}\n  Must export: ${m.exportsSymbols.join(', ') || 'n/a'}`
-            )
-            .join('\n\n')}`,
-          response_format: {
-            type: 'text',
-            mime_type: 'application/json',
-            schema: FILE_BATCH_SCHEMA,
-          },
-          timeoutMs: 95_000,
-        });
+              input: `Generate the complete code for these files NOW:\n${batch
+                .map(
+                  (m) =>
+                    `* PATH: ${m.path}\n  Responsibility: ${m.responsibility}\n  Must import from: ${m.importsFrom.join(', ') || 'none'}\n  Must export: ${m.exportsSymbols.join(', ') || 'n/a'}`
+                )
+                .join('\n\n')}`,
+              response_format: {
+                type: 'text',
+                mime_type: 'application/json',
+                schema: FILE_BATCH_SCHEMA,
+              },
+              timeoutMs: 75_000,
+            });
 
-        const parsed = extractJsonObject(aiOut.output_text);
-        const batchFiles = Array.isArray(parsed.files) ? parsed.files : [];
-        const out: ForgeVirtualFile[] = [];
-        for (const item of batchFiles) {
-          if (!item || typeof item !== 'object') continue;
-          const obj = item as { path?: unknown; content?: unknown };
-          const cleanPath = sanitizeArchiveEntryPath(String(obj.path || ''), '');
-          const content = typeof obj.content === 'string' ? obj.content : String(obj.content ?? '');
-          if (cleanPath && content.trim()) {
-            out.push({ path: cleanPath, content });
+            const parsed = extractJsonObject(aiOut.output_text);
+            const batchFiles = Array.isArray(parsed.files) ? parsed.files : [];
+            const out: ForgeVirtualFile[] = [];
+            for (const item of batchFiles) {
+              if (!item || typeof item !== 'object') continue;
+              const obj = item as { path?: unknown; content?: unknown };
+              const cleanPath = sanitizeArchiveEntryPath(String(obj.path || ''), '');
+              const content = typeof obj.content === 'string' ? obj.content : String(obj.content ?? '');
+              if (cleanPath && content.trim()) {
+                out.push({ path: cleanPath, content });
+              }
+            }
+            const batchProvider =
+              aiOut.provider === 'grok'
+                ? `Grok (${aiOut.modelUsed})`
+                : aiOut.provider === 'openai'
+                  ? `ChatGPT (${aiOut.modelUsed})`
+                  : `Gemini (${aiOut.modelUsed})`;
+            params.onProgress?.('building', `اكتمل توليد (${targetPaths}) عبر ${batchProvider}`);
+            return out;
+          } catch (batchErr) {
+            batchFailures += 1;
+            const shortMsg = batchErr instanceof Error ? batchErr.message.slice(0, 90) : '503';
+            params.onProgress?.('building', `⚠️ تعذر توليد (${targetPaths}) مؤقتاً (${shortMsg}) — جاري الاستكمال...`);
+            return [] as ForgeVirtualFile[];
           }
-        }
-        const batchProvider =
-          aiOut.provider === 'grok'
-            ? `Grok (${aiOut.modelUsed})`
-            : aiOut.provider === 'openai'
-              ? `ChatGPT (${aiOut.modelUsed})`
-              : `Gemini (${aiOut.modelUsed})`;
-        params.onProgress?.('building', `اكتمل توليد (${targetPaths}) عبر ${batchProvider}`);
-        return out;
-      })
-    );
+        })
+      );
 
-    for (const fileArr of results) {
-      for (const f of fileArr) {
-        generatedFilesMap.set(f.path, f);
+      for (const fileArr of results) {
+        for (const f of fileArr) {
+          generatedFilesMap.set(f.path, f);
+        }
       }
     }
+
+    // If AI batches failed to produce a playable entry file, fall back cleanly to built-in 3D engine
+    if (generatedFilesMap.size === 0 || (!generatedFilesMap.has('index.html') && batchFailures > 0)) {
+      usedBuiltInFallback = true;
+    }
+  } catch (aiErr) {
+    const reason = aiErr instanceof Error ? aiErr.message.slice(0, 120) : '503 High Demand';
+    params.onProgress?.(
+      'building',
+      `خوادم الذكاء الاصطناعي تواجه ضغطاً مؤقتاً (${reason}) — التبديل التلقائي لمحرك TIRO الداخلي لبناء لعبتك 3D كاملة وقابلة للعب فوراً!`
+    );
+    usedBuiltInFallback = true;
+  }
+
+  if (usedBuiltInFallback || generatedFilesMap.size === 0) {
+    const procGame = buildProceduralOpenWorldGame({
+      prompt: params.prompt,
+      engineStyle,
+    });
+    blueprint = {
+      title: procGame.title,
+      slug: procGame.slug,
+      entryFile: procGame.entryFile,
+      engineStyle: procGame.engineStyle,
+      summary: procGame.summary,
+      controls: procGame.controls,
+      sharedContracts: 'TIRO Built-in Modular Three.js Engine',
+      modules: procGame.files.map((f) => ({
+        path: f.path,
+        responsibility: f.path,
+        importsFrom: [],
+        exportsSymbols: [],
+      })),
+    };
+    generatedFilesMap = new Map(procGame.files.map((f) => [f.path, f]));
+    params.onProgress?.(
+      'building',
+      `✅ تم بناء ${procGame.files.length} ملفات مترابطة عبر محرك TIRO الداخلي (${procGame.title})!`,
+      { title: procGame.title, fileCount: procGame.files.length }
+    );
   }
 
   let assembledFiles = Array.from(generatedFilesMap.values());
-  if (assembledFiles.length === 0) {
+  if (assembledFiles.length === 0 || !blueprint) {
     throw new Error('لم يتم توليد أي ملفات للعبة.');
   }
 

@@ -411,12 +411,17 @@ export async function withAiTimeout<T>(promise: Promise<T>, timeoutMs = 12_000, 
 }
 
 export function markModelCooldown(key: string, err: unknown): void {
-  const isFlashLite = key.includes('gemini-3.5-flash-lite');
+  const isFastStable =
+    key.includes('gemini-3.5-flash-lite') ||
+    key.includes('gemini-helium') ||
+    key.includes('gemini-3-flash-preview');
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  const isTransient503 = /\b50[0-4]\b|high demand|overloaded|unavailable/i.test(raw);
   const rawMs = getCooldownMs(err);
-  // Never sideline our fastest reliable Gemini model for long on transient bursts/timeouts
-  const ms = isFlashLite ? Math.min(rawMs, 10_000) : rawMs;
+  // Never sideline reliable Gemini models for long on transient 503 spikes/timeouts
+  const ms = isTransient503 ? Math.min(rawMs, 5_000) : isFastStable ? Math.min(rawMs, 8_000) : rawMs;
   modelCooldownUntil.set(key, Date.now() + ms);
-  if (ms >= 60_000 && !isFlashLite) {
+  if (ms >= 60_000 && !isFastStable) {
     savePersistedCooldowns();
   }
 }
@@ -964,43 +969,46 @@ export async function runUnifiedAi(req: UnifiedAiRequest): Promise<UnifiedAiResp
     if (result) return result;
   }
 
-  // Last-chance Gemini Flash-Lite rescue
+  // Last-chance multi-model Gemini rescue with short jittered backoff on transient 503 spikes
   if (!req.skipGemini) {
-    try {
-      const rescueAi = getGeminiClient();
-      await new Promise((r) => setTimeout(r, 1200));
-      const rescueModel: GeminiTextModel = 'gemini-3.5-flash-lite';
-      const rescuePayload: Record<string, unknown> = {
-        model: rescueModel,
-        input: req.input,
-        system_instruction: req.system_instruction,
-        generation_config: {
-          thinking_level: resolveThinkingLevelForModel(rescueModel, req.thinking_level),
-        },
-        store: false,
-      };
-      if (req.response_format) rescuePayload.response_format = req.response_format;
-      if (req.tools && req.tools.length > 0) rescuePayload.tools = req.tools;
-      const res = await withAiTimeout(
-        rescueAi.interactions.create(
-          sanitizeJsonValue(rescuePayload) as Parameters<typeof rescueAi.interactions.create>[0],
-          { maxRetries: 0 }
-        ),
-        req.timeoutMs || 22_000,
-        `gemini:${rescueModel}:rescue`
-      );
-      clearSingleModelCooldown(`gemini:${rescueModel}`);
-      const typed = res as { output_text?: string; steps?: Array<Record<string, unknown>> };
-      return {
-        output_text: typed.output_text?.trim() || '',
-        provider: 'gemini',
-        modelUsed: rescueModel,
-        toolCalls: parseToolCallsFromGeminiSteps(typed.steps),
-        rawInteraction: typed as Record<string, unknown>,
-        steps: typed.steps,
-      };
-    } catch {
-      // fall through to combined error
+    const rescueModels: GeminiTextModel[] = ['gemini-3.5-flash-lite', 'gemini-helium', 'gemini-3-flash-preview'];
+    for (let i = 0; i < rescueModels.length; i++) {
+      const rescueModel = rescueModels[i];
+      try {
+        const rescueAi = getGeminiClient();
+        await new Promise((r) => setTimeout(r, 900 + i * 700));
+        const rescuePayload: Record<string, unknown> = {
+          model: rescueModel,
+          input: req.input,
+          system_instruction: req.system_instruction,
+          generation_config: {
+            thinking_level: resolveThinkingLevelForModel(rescueModel, 'low'),
+          },
+          store: false,
+        };
+        if (req.response_format) rescuePayload.response_format = req.response_format;
+        if (req.tools && req.tools.length > 0) rescuePayload.tools = req.tools;
+        const res = await withAiTimeout(
+          rescueAi.interactions.create(
+            sanitizeJsonValue(rescuePayload) as Parameters<typeof rescueAi.interactions.create>[0],
+            { maxRetries: 0 }
+          ),
+          req.timeoutMs || 24_000,
+          `gemini:${rescueModel}:rescue`
+        );
+        clearSingleModelCooldown(`gemini:${rescueModel}`);
+        const typed = res as { output_text?: string; steps?: Array<Record<string, unknown>> };
+        return {
+          output_text: typed.output_text?.trim() || '',
+          provider: 'gemini',
+          modelUsed: rescueModel,
+          toolCalls: parseToolCallsFromGeminiSteps(typed.steps),
+          rawInteraction: typed as Record<string, unknown>,
+          steps: typed.steps,
+        };
+      } catch (rescueErr) {
+        lastErr = rescueErr;
+      }
     }
   }
 

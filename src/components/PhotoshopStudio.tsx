@@ -944,6 +944,7 @@ export default function PhotoshopStudio() {
       const data = await res.json();
       if (data?.ok && data.dataUrl) {
         const img = new Image();
+        img.crossOrigin = 'anonymous';
         img.onload = () => {
           imgCacheRef.current.set(data.dataUrl, img);
           const id = makeLayerId('thumb_bg');
@@ -953,7 +954,7 @@ export default function PhotoshopStudio() {
             layers: [
               {
                 id,
-                name: 'خلفية ثامبنيل AI',
+                name: data.fallbackUsed ? 'خلفية ثامبنيل (ويب)' : 'خلفية ثامبنيل AI',
                 type: 'image',
                 visible: true,
                 locked: false,
@@ -971,12 +972,15 @@ export default function PhotoshopStudio() {
             ],
           }));
           setSelectedId(id);
-          flash('تم توليد خلفية الصورة المصغرة بنجاح!');
+          flash(data.notice || 'تم توليد خلفية الصورة المصغرة بنجاح!');
         };
+        img.onerror = () => flash('تعذر تحميل الصورة الناتجة.');
         img.src = data.dataUrl;
       } else {
         flash(data?.error || 'تعذر توليد الصورة المصغرة.');
       }
+    } catch {
+      flash('تعذر الاتصال بالخادم أثناء تجهيز الصورة المصغرة.');
     } finally {
       setGeneratingThumb(false);
     }

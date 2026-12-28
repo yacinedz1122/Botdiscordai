@@ -1126,13 +1126,21 @@ async function renderThumbnailComposition(opts: {
     plan.hasVs || charCount === 2
       ? `<g transform="translate(640, 290)">
            <circle cx="0" cy="0" r="66" fill="${plan.accentColor}" stroke="#ffffff" stroke-width="8" />
-           <text x="0" y="22" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="62" font-weight="900" fill="#ffffff" stroke="#000000" stroke-width="6" paint-order="stroke fill">VS</text>
+           <text x="0" y="22" text-anchor="middle" font-family="Noto Sans Arabic, Noto Kufi Arabic, DejaVu Sans, Arial, sans-serif" font-size="62" font-weight="900" fill="#ffffff" stroke="#000000" stroke-width="6" paint-order="stroke fill">VS</text>
          </g>`
       : '';
 
-  const titleFontSize = Math.round(86 * Math.max(0.85, Math.min(1.25, plan.extras.titleScale)));
+  const titleLen = Math.max(1, (plan.title || '').length);
+  const titleLenFactor = titleLen > 34 ? 0.58 : titleLen > 24 ? 0.72 : titleLen > 16 ? 0.86 : 1.0;
+  const titleFontSize = Math.round(86 * titleLenFactor * Math.max(0.85, Math.min(1.25, plan.extras.titleScale)));
   const titleCenterX = charCount === 1 ? 420 : 640;
   const titleY = charCount === 1 ? 375 : charCount >= 2 ? 565 : 375;
+  const titleIsRtl = /[\u0600-\u06FF]/.test(plan.title || '');
+  const badgeIsRtl = /[\u0600-\u06FF]/.test(plan.badge || '');
+  const subIsRtl = /[\u0600-\u06FF]/.test(plan.subtitle || '');
+  const subLen = (plan.subtitle || '').length;
+  const subFontSize = subLen > 36 ? 32 : subLen > 24 ? 36 : 42;
+  const svgFont = 'Noto Sans Arabic, Noto Kufi Arabic, DejaVu Sans, Arial, sans-serif';
 
   const frontSvg = Buffer.from(
     `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
@@ -1152,9 +1160,9 @@ async function renderThumbnailComposition(opts: {
       ${arrowSvg}
       ${vsSvg}
       <rect x="64" y="46" width="290" height="68" rx="16" fill="${plan.accentColor}" stroke="#ffffff" stroke-width="5" transform="rotate(-3 209 80)" />
-      <text x="209" y="93" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="34" font-weight="900" fill="#ffffff" transform="rotate(-3 209 80)">${escapeXml(plan.badge)}</text>
-      <text x="${titleCenterX}" y="${titleY}" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="${titleFontSize}" font-weight="900" fill="${plan.primaryColor}" stroke="#000000" stroke-width="18" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(plan.title)}</text>
-      ${plan.subtitle ? `<text x="${titleCenterX}" y="${Math.min(682, titleY + 84)}" text-anchor="middle" font-family="DejaVu Sans, Arial, sans-serif" font-size="42" font-weight="800" fill="#ffffff" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(plan.subtitle)}</text>` : ''}
+      <text x="209" y="93" text-anchor="middle" direction="${badgeIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="32" font-weight="900" fill="#ffffff" transform="rotate(-3 209 80)">${escapeXml(plan.badge)}</text>
+      <text x="${titleCenterX}" y="${titleY}" text-anchor="middle" direction="${titleIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="${titleFontSize}" font-weight="900" fill="${plan.primaryColor}" stroke="#000000" stroke-width="16" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(plan.title)}</text>
+      ${plan.subtitle ? `<text x="${titleCenterX}" y="${Math.min(682, titleY + 84)}" text-anchor="middle" direction="${subIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="${subFontSize}" font-weight="800" fill="#ffffff" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(plan.subtitle)}</text>` : ''}
     </svg>`,
     'utf8'
   );
@@ -1905,48 +1913,129 @@ export function registerPhotoshopRoutes(app: Express): void {
     }
 
     const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-    if (!apiKey) {
-      res.status(503).json({
-        ok: false,
-        error: 'مفتاح GEMINI_API_KEY غير مفعّل لتوليد الصور المصغرة حالياً. يمكنك استخدام بحث صور الويب مع قوالب الثامبنيل الجاهزة!',
-      });
-      return;
-    }
-
     const allowedRatios = new Set(['16:9', '9:16', '1:1', '4:3', '3:2']);
     const aspectRatio = allowedRatios.has(String(body.aspectRatio)) ? String(body.aspectRatio) : '16:9';
+    const [rw, rh] =
+      aspectRatio === '9:16'
+        ? [720, 1280]
+        : aspectRatio === '1:1'
+          ? [1024, 1024]
+          : aspectRatio === '4:3'
+            ? [1200, 900]
+            : [1280, 720];
 
+    // 1. Try Gemini thumbnail AI image generation if configured
+    if (apiKey) {
+      try {
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+        });
+        const interaction = await ai.interactions.create({
+          model: 'gemini-3.1-flash-lite-image',
+          input: `YouTube/gaming high-CTR dramatic thumbnail background scene, clean composition with open negative space for bold title text, no text/letters/watermarks: ${prompt}`,
+          response_format: {
+            type: 'image',
+            aspect_ratio: aspectRatio as '16:9' | '9:16' | '1:1' | '4:3' | '3:2',
+          },
+          store: false,
+        } as Parameters<typeof ai.interactions.create>[0]);
+
+        const img = (interaction as { output_image?: { data?: string; mime_type?: string } }).output_image;
+        if (img?.data) {
+          const mimeType = img.mime_type || 'image/png';
+          res.json({ ok: true, dataUrl: `data:${mimeType};base64,${img.data}`, fallbackUsed: false });
+          return;
+        }
+      } catch (err) {
+        console.warn('[Thumbnail AI] Falling back to web background:', err instanceof Error ? err.message.slice(0, 120) : err);
+      }
+    }
+
+    // 2. Seamless automatic fallback: fetch real dramatic web photo matching prompt and color-grade it!
     try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-      });
-      const interaction = await ai.interactions.create({
-        model: 'gemini-3.1-flash-lite-image',
-        input: `YouTube/gaming high-CTR dramatic thumbnail background scene, clean composition with open negative space for bold title text, no text/letters/watermarks: ${prompt}`,
-        response_format: {
-          type: 'image',
-          aspect_ratio: aspectRatio as '16:9' | '9:16' | '1:1' | '4:3' | '3:2',
-        },
-        store: false,
-      } as Parameters<typeof ai.interactions.create>[0]);
-
-      const img = (interaction as { output_image?: { data?: string; mime_type?: string } }).output_image;
-      if (!img?.data) {
-        res.status(502).json({
-          ok: false,
-          error: 'لم يتم إرجاع صورة من النموذج. جرب استخدام بحث صور الويب مع قوالب الثامبنيل.',
+      let searchTerms = prompt.replace(/صورة مصغرة|ثامبنيل|خلفية|اصنعلي|اريد/gi, ' ').trim();
+      if (!searchTerms || searchTerms.length < 3) searchTerms = 'epic neon dramatic gaming';
+      const [ov, wm] = await Promise.allSettled([
+        searchOpenverseImages(searchTerms, 8),
+        searchWikimediaImages(searchTerms, 6),
+      ]);
+      const candidates = [
+        ...(ov.status === 'fulfilled' ? ov.value : []),
+        ...(wm.status === 'fulfilled' ? wm.value : []),
+      ];
+      for (const cand of candidates.slice(0, 6)) {
+        const buf = await downloadSafeImageBuffer(cand.url, 14_000, 8_000_000);
+        if (!buf) continue;
+        const gradSvg = Buffer.from(
+          `<svg xmlns="http://www.w3.org/2000/svg" width="${rw}" height="${rh}">
+            <defs>
+              <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#0f172a" stop-opacity="0.32"/>
+                <stop offset="100%" stop-color="#831843" stop-opacity="0.45"/>
+              </linearGradient>
+              <radialGradient id="v" cx="50%" cy="50%" r="68%">
+                <stop offset="48%" stop-color="#000000" stop-opacity="0"/>
+                <stop offset="100%" stop-color="#000000" stop-opacity="0.68"/>
+              </radialGradient>
+            </defs>
+            <rect width="${rw}" height="${rh}" fill="url(#g)"/>
+            <rect width="${rw}" height="${rh}" fill="url(#v)"/>
+          </svg>`
+        );
+        const graded = await sharp(buf)
+          .resize(rw, rh, { fit: 'cover' })
+          .modulate({ saturation: 1.28, brightness: 0.96 })
+          .linear(1.16, -8)
+          .composite([{ input: gradSvg, top: 0, left: 0 }])
+          .jpeg({ quality: 88 })
+          .toBuffer();
+        res.json({
+          ok: true,
+          dataUrl: `data:image/jpeg;base64,${graded.toString('base64')}`,
+          fallbackUsed: true,
+          notice: `تم جلب خلفية احترافية من الويب (${cand.source}) وتجهيزها سينمائياً لأن توليد AI يتطلب مفتاحاً مدفوعاً أو مشغول حالياً.`,
         });
         return;
       }
-      const mimeType = img.mime_type || 'image/png';
-      res.json({ ok: true, dataUrl: `data:${mimeType};base64,${img.data}` });
+    } catch {
+      // fall through to synthesized dramatic backdrop
+    }
+
+    // 3. Guaranteed synthesized cinematic backdrop so thumbnail creation never errors out
+    try {
+      const backdropSvg = Buffer.from(
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${rw}" height="${rh}">
+          <defs>
+            <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#090c1d"/>
+              <stop offset="50%" stop-color="#311042"/>
+              <stop offset="100%" stop-color="#0e7490"/>
+            </linearGradient>
+            <radialGradient id="glow1" cx="24%" cy="50%" r="48%">
+              <stop offset="0%" stop-color="#f43f5e" stop-opacity="0.62"/>
+              <stop offset="100%" stop-color="#f43f5e" stop-opacity="0"/>
+            </radialGradient>
+            <radialGradient id="glow2" cx="80%" cy="42%" r="44%">
+              <stop offset="0%" stop-color="#fde047" stop-opacity="0.5"/>
+              <stop offset="100%" stop-color="#fde047" stop-opacity="0"/>
+            </radialGradient>
+          </defs>
+          <rect width="${rw}" height="${rh}" fill="url(#bg)"/>
+          <rect width="${rw}" height="${rh}" fill="url(#glow1)"/>
+          <rect width="${rw}" height="${rh}" fill="url(#glow2)"/>
+        </svg>`
+      );
+      const png = await sharp(backdropSvg).png().toBuffer();
+      res.json({
+        ok: true,
+        dataUrl: `data:image/png;base64,${png.toString('base64')}`,
+        fallbackUsed: true,
+        notice: 'تم إنشاء خلفية سينمائية جاهزة فوراً لمتابعة تصميم الصورة المصغرة.',
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Thumbnail generation failed';
-      res.status(502).json({
-        ok: false,
-        error: `تعذر توليد الصورة المصغرة (${msg.slice(0, 140)}). يمكنك استخدام بحث صور الويب وقوالب الثامبنيل الجاهزة فوراً.`,
-      });
+      res.status(500).json({ ok: false, error: msg });
     }
   });
 
