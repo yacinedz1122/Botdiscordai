@@ -840,6 +840,7 @@ Create COMPLETE, production-ready, fully functional downloadable file(s) fulfill
 
   try {
     const aiRes = await runUnifiedAi({
+      providerOrder: ['grok', 'openai', 'gemini'],
       startGeminiModel: 'gemini-4-hydrogen',
       thinking_level: 'medium',
       system_instruction: sysPrompt,
@@ -987,6 +988,7 @@ STRICT EDITING RULES:
 
   try {
     const aiRes = await runUnifiedAi({
+      providerOrder: ['grok', 'openai', 'gemini'],
       startGeminiModel: 'gemini-4-hydrogen',
       thinking_level: 'medium',
       system_instruction: editSysPrompt,

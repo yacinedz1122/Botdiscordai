@@ -635,10 +635,11 @@ export async function synthesizeLargeMultiFileGame(params: {
   const scaleDirective = buildWorldScaleDirective(scaleTier);
   const baseUrl = params.appBaseUrl.replace(/\/+$/, '');
 
-  params.onProgress?.('planning', `تخطيط معمارية اللعبة (${engineStyle}) وتقسيم الملفات والأنظمة...`);
+  params.onProgress?.('planning', `تخطيط معمارية اللعبة (${engineStyle}) باستخدام Grok (ثم ChatGPT تلقائياً عند الحاجة)...`);
 
-  // ── STAGE 1: Architecture Blueprint ─────────────────────────────────────────
+  // ── STAGE 1: Architecture Blueprint (Grok -> ChatGPT -> Gemini) ─────────────
   const blueprintAi = await runUnifiedAi({
+    providerOrder: ['grok', 'openai', 'gemini'],
     startGeminiModel: 'gemini-4-hydrogen',
     thinking_level: 'medium',
     system_instruction: `You are TIRO Game Studio Lead Architect.
@@ -699,9 +700,16 @@ CRITICAL DESIGN RULES:
     modules,
   };
 
+  const bpProviderLabel =
+    blueprintAi.provider === 'grok'
+      ? `Grok (${blueprintAi.modelUsed})`
+      : blueprintAi.provider === 'openai'
+        ? `ChatGPT (${blueprintAi.modelUsed})`
+        : `Gemini (${blueprintAi.modelUsed})`;
+
   params.onProgress?.(
     'building',
-    `برمجة ${modules.length} ملفات مترابطة (${blueprint.title})...`,
+    `المخطط اكتمل عبر ${bpProviderLabel} — جاري برمجة ${modules.length} ملفات مترابطة (${blueprint.title})...`,
     { title: blueprint.title, fileCount: modules.length }
   );
 
@@ -728,6 +736,7 @@ CRITICAL DESIGN RULES:
       chunk.map(async (batch) => {
         const targetPaths = batch.map((b) => b.path).join(', ');
         const aiOut = await runUnifiedAi({
+          providerOrder: ['grok', 'openai', 'gemini'],
           startGeminiModel: 'gemini-4-hydrogen',
           thinking_level: 'medium',
           system_instruction: `You are TIRO Game Studio Senior Engineer.
@@ -775,6 +784,13 @@ CODE QUALITY RULES:
             out.push({ path: cleanPath, content });
           }
         }
+        const batchProvider =
+          aiOut.provider === 'grok'
+            ? `Grok (${aiOut.modelUsed})`
+            : aiOut.provider === 'openai'
+              ? `ChatGPT (${aiOut.modelUsed})`
+              : `Gemini (${aiOut.modelUsed})`;
+        params.onProgress?.('building', `اكتمل توليد (${targetPaths}) عبر ${batchProvider}`);
         return out;
       })
     );
@@ -801,6 +817,7 @@ CODE QUALITY RULES:
       audit.brokenJsFiles.slice(0, 3).map(async ({ file, error }) => {
         try {
           const fixRes = await runUnifiedAi({
+            providerOrder: ['grok', 'openai', 'gemini'],
             startGeminiModel: 'gemini-4-hydrogen',
             thinking_level: 'low',
             system_instruction:
