@@ -525,6 +525,9 @@ export default function PhotoshopStudio() {
   const [thumbSnapshots, setThumbSnapshots] = useState<ThumbJobSnapshot[]>([]);
   const [replayingSteps, setReplayingSteps] = useState(false);
   const [activeReplayStep, setActiveReplayStep] = useState(-1);
+  const [ytTrainTopic, setYtTrainTopic] = useState('');
+  const [ytTraining, setYtTraining] = useState(false);
+  const [ytTrainNotice, setYtTrainNotice] = useState('');
   const lastLiveSyncedJsonRef = useRef('');
   const replayTimerRef = useRef<number | null>(null);
 
@@ -3008,6 +3011,52 @@ export default function PhotoshopStudio() {
                         </div>
                       );
                     })()}
+
+                    {/* Compact YouTube Style Training Box */}
+                    <div className="space-y-1.5 rounded-lg border border-indigo-500/30 bg-[#070a12] p-2">
+                      <div className="text-[10px] font-bold text-indigo-300">
+                        تدريب تيرو على تقليد صور يوتيوب
+                      </div>
+                      <div className="flex gap-1.5">
+                        <input
+                          value={ytTrainTopic}
+                          onChange={(e) => setYtTrainTopic(e.target.value)}
+                          placeholder="مثال: GTA 6 أو تحديات MrBeast"
+                          className="h-7 min-w-0 flex-1 rounded border border-slate-700 bg-[#0b0f19] px-2 text-[10px] text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+                        />
+                        <button
+                          onClick={() => {
+                            const topic = ytTrainTopic.trim();
+                            if (topic.length < 2 || ytTraining) return;
+                            setYtTraining(true);
+                            setYtTrainNotice('');
+                            void fetch('/api/photoshop/train-from-youtube', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({ topic }),
+                            })
+                              .then((r) => r.json())
+                              .then((d) => {
+                                if (d?.ok) {
+                                  setYtTrainNotice(`✅ تدرب على ${d.analyzedCount} صورة من يوتيوب لـ "${topic}"!`);
+                                  setYtTrainTopic('');
+                                } else {
+                                  setYtTrainNotice(d?.error || 'تعذر التدريب الآن.');
+                                }
+                              })
+                              .catch(() => setYtTrainNotice('تعذر الاتصال بالسيرفر.'))
+                              .finally(() => setYtTraining(false));
+                          }}
+                          disabled={ytTraining || ytTrainTopic.trim().length < 2}
+                          className="h-7 shrink-0 rounded bg-indigo-600 px-2.5 text-[10px] font-bold text-white hover:bg-indigo-500 disabled:opacity-45"
+                        >
+                          {ytTraining ? 'جاري...' : 'تعلّم'}
+                        </button>
+                      </div>
+                      {ytTrainNotice && (
+                        <div className="text-[10px] text-emerald-300">{ytTrainNotice}</div>
+                      )}
+                    </div>
 
                     {activeThumbJob.error && (
                       <div className="rounded-lg border border-rose-500/30 bg-rose-950/30 p-2 text-[10px] text-rose-300">

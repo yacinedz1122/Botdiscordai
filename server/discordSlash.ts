@@ -50,8 +50,10 @@ import {
   setAutoBanTrapChannel,
   setBotSleepMode,
   setPresenceMirrorTarget,
+  syncMirroredPresenceNow,
   updatePersistentStatusMessage,
 } from './discordUpgrades';
+import { attachLatestUnboundCountdownMessageId } from './discordCountdowns';
 import { createGuildGiveaway, parseGiveawayDurationMs } from './discordGiveaways';
 import { generateCustomVideoMp4, type VideoAspect } from './discordVideoStudio';
 import {
@@ -330,6 +332,10 @@ export const BOT_SLASH_DEFINITIONS = [
   new SlashCommandBuilder()
     .setName('daily')
     .setDescription('Claim your daily Tiki reward (strict 24h cooldown)'),
+
+  new SlashCommandBuilder()
+    .setName('dily')
+    .setDescription('استلم مكافأتك اليومية أو اعرف كم باقي من الوقت (بديل /daily)'),
 
   new SlashCommandBuilder()
     .setName('pay')
@@ -763,12 +769,12 @@ export async function handleSlashCommandInteraction(interaction: ChatInputComman
     return;
   }
 
-  if (commandName === 'daily') {
+  if (commandName === 'daily' || commandName === 'dily') {
     const claim = claimDailyReward(interaction.user.id, interaction.user.username, interaction.guildId || undefined);
     await interaction.reply({
       content: claim.ok
         ? `🎁 استلمت مكافأتك اليومية: **+${claim.reward?.toLocaleString()} ${claim.currencyName}** (سلسلة: **${claim.streak ?? 1}** أيام)!\n💳 رصيدك الجديد: **${claim.newBalance?.toLocaleString()} ${claim.currencyName}**`
-        : `⏳ ${claim.error || 'استلمت مكافأتك اليومية بالفعل — حاول بعد انتهاء 24 ساعة.'}`,
+        : `⏳ ${claim.error || 'انت استلمت المكافأة اليومية بالفعل، انتظر 24 ساعة.'}`,
       ephemeral: !claim.ok,
       allowedMentions: { parse: [] },
     });
@@ -1033,11 +1039,14 @@ export async function handleSlashCommandInteraction(interaction: ChatInputComman
       await interaction.reply({ content: '❌ حدد الشخص الذي تريد تقليد حالته.', ephemeral: true });
       return;
     }
-    setPresenceMirrorTarget(target?.id || '', interaction.guildId || '', enabled);
+    setPresenceMirrorTarget(target?.id || '', interaction.guildId || '', enabled, interaction.client);
+    const synced = enabled ? await syncMirroredPresenceNow(interaction.client).catch(() => null) : null;
     await interaction.reply({
       content: enabled
-        ? `🪞 تم تفعيل **مرآة الحالة**! سأغيّر حالتي ونشاطي تلقائياً مثل <@${target!.id}>.`
-        : '✅ تم إيقاف مرآة الحالة.',
+        ? `🪞 تم تفعيل **مرآة الحالة**! سأغيّر حالتي ونشاطي تلقائياً مثل <@${target!.id}>${
+            synced?.mappedStatus ? ` (حالتي الآن: **${synced.mappedStatus === 'invisible' ? 'أوفلاين/مخفي' : synced.mappedStatus}** وأظل أتكلم بشكل طبيعي)` : ''
+          }.`
+        : '✅ تم إيقاف مرآة الحالة واستعادة حالتي الطبيعية.',
       ephemeral: true,
       allowedMentions: { parse: [] },
     });
@@ -1112,7 +1121,7 @@ export async function handleSlashCommandInteraction(interaction: ChatInputComman
         channel: interaction.channel ?? null,
         mentionedUserIds: [],
       });
-      await interaction.editReply({
+      const sentAskMsg = await interaction.editReply({
         content: redactPrivateEmails(agentRes.replyText || 'Done.'),
         ...(agentRes.embeds && agentRes.embeds.length > 0 ? { embeds: agentRes.embeds.slice(0, 10) } : {}),
         ...(agentRes.components && agentRes.components.length > 0 ? { components: agentRes.components.slice(0, 5) } : {}),
@@ -1120,6 +1129,9 @@ export async function handleSlashCommandInteraction(interaction: ChatInputComman
           ? { allowedMentions: { users: agentRes.allowedMentionUserIds } }
           : { allowedMentions: { parse: [] } }),
       });
+      if (sentAskMsg?.id) {
+        attachLatestUnboundCountdownMessageId(interaction.channelId, interaction.user.id, sentAskMsg.id);
+      }
     } catch (err) {
       await interaction.editReply(`❌ Error executing request: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -1295,7 +1307,7 @@ export async function handleSlashCommandInteraction(interaction: ChatInputComman
       channel: interaction.channel ?? null,
       mentionedUserIds: [],
     });
-    await interaction.editReply({
+    const sentCmdMsg = await interaction.editReply({
       content: redactPrivateEmails(agentRes.replyText || 'Command executed successfully.'),
       ...(agentRes.embeds && agentRes.embeds.length > 0 ? { embeds: agentRes.embeds.slice(0, 10) } : {}),
       ...(agentRes.components && agentRes.components.length > 0 ? { components: agentRes.components.slice(0, 5) } : {}),
@@ -1303,6 +1315,9 @@ export async function handleSlashCommandInteraction(interaction: ChatInputComman
         ? { allowedMentions: { users: agentRes.allowedMentionUserIds } }
         : { allowedMentions: { parse: [] } }),
     });
+    if (sentCmdMsg?.id) {
+      attachLatestUnboundCountdownMessageId(interaction.channelId, interaction.user.id, sentCmdMsg.id);
+    }
   } catch (err) {
     const errText = err instanceof Error ? err.message : String(err);
     const isQuota = errText.includes('429') || errText.includes('RESOURCE_EXHAUSTED') || errText.toLowerCase().includes('quota');

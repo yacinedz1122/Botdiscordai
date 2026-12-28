@@ -4,6 +4,10 @@ import type { Express, Request, Response } from 'express';
 import { db, getSetting, setSetting } from './db.ts';
 import { runUnifiedAi } from './aiCascade.ts';
 import { compileWin32OpenGlExe } from './tiroEngine/win32Compiler.ts';
+import {
+  buildLearnedGameLessonsPromptBlock,
+  recordGameLessonFromFeedback,
+} from './tiroEngine/gameLearning.ts';
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS discord_forge_projects (
@@ -971,9 +975,21 @@ export async function editForgedGameOrFile(params: {
     )
     .join('\n\n');
 
+  // Automatically learn from user-reported bugs & fixes so future games improve continuously
+  void recordGameLessonFromFeedback({
+    text: params.editInstruction,
+    engineStyle: isNativeExeProject ? 'tiro_native_exe' : 'web_threejs_gta',
+    source: params.actorId === 'web_studio_owner' ? 'studio_feedback' : 'discord_feedback',
+  }).catch(() => {});
+
+  const learnedBlock = buildLearnedGameLessonsPromptBlock(
+    isNativeExeProject ? 'tiro_native_exe' : 'all'
+  );
+
   const editSysPrompt = `You are TIRO Forge — an expert code & game modifier.
 You are updating an EXISTING complete deliverable ("${targetProject.title}", v${targetProject.currentVersion}, kind=${targetProject.kind}).
 
+${learnedBlock}
 STRICT EDITING RULES:
 1. Preserve ALL existing working features, physics, graphics, audio, UI, and controls unless explicitly changed by the user's edit request.
 2. Implement EVERY requested change thoroughly, cleanly, and without breaking existing functionality or leaving placeholders/TODOs.

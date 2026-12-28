@@ -27,6 +27,7 @@ import {
   type UniversalEngineStyle,
   type WorldScaleTier,
 } from './tiroEngine/gameEngineKnowledge.ts';
+import { buildLearnedGameLessonsPromptBlock } from './tiroEngine/gameLearning.ts';
 import {
   generateGlslShaderAssets,
   generatePbrTexturePng,
@@ -657,6 +658,7 @@ export async function synthesizeLargeMultiFileGame(params: {
 
   const archGuide = buildEngineArchitectureGuide(engineStyle);
   const engineTraining = buildUniversalGameEngineTrainingBlock();
+  const learnedLessonsBlock = buildLearnedGameLessonsPromptBlock(engineStyle);
   const scaleDirective = buildWorldScaleDirective(scaleTier);
   const baseUrl = params.appBaseUrl.replace(/\/+$/, '');
 
@@ -695,6 +697,7 @@ ${archGuide}
 ${scaleDirective}
 
 ${engineTraining}
+${learnedLessonsBlock}
 
 CRITICAL DESIGN RULES:
 1. NEVER cram everything into one single HTML file — split cleanly into organized modules (between 8 and 14 meaningful code/UI/animation/terrain/ocean/building/story/audio/AI files).
@@ -797,6 +800,7 @@ ${moduleListText}
 
 STRICT SHARED CROSS-FILE CONTRACTS (MUST FOLLOW 100% EXACTLY):
 ${blueprint!.sharedContracts}
+${learnedLessonsBlock}
 
 CODE QUALITY RULES:
 1. Write COMPLETE, runnable, rich implementations — ZERO placeholders, ZERO "// TODO", ZERO abbreviated methods.
@@ -1414,6 +1418,7 @@ export function launchBackgroundGameBuild(params: {
   ownerId: string;
   ownerUsername: string;
   appBaseUrl: string;
+  deliverToDm?: boolean;
 }): {
   jobId: string;
   projectId: string;
@@ -1510,7 +1515,7 @@ export function launchBackgroundGameBuild(params: {
 
       await deliverBackgroundGameResult({
         client: params.client,
-        channelId: params.channelId,
+        channelId: params.deliverToDm ? '' : params.channelId,
         ownerId: params.ownerId,
         jobId,
         result,
@@ -1520,7 +1525,7 @@ export function launchBackgroundGameBuild(params: {
       updateJob('failed', 'حدث خطأ أثناء البناء', { error: msg });
       await deliverBackgroundGameResult({
         client: params.client,
-        channelId: params.channelId,
+        channelId: params.deliverToDm ? '' : params.channelId,
         ownerId: params.ownerId,
         jobId,
         result: { ok: false, error: msg },

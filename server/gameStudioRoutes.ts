@@ -29,6 +29,7 @@ import {
   type WorldScaleTier,
 } from './tiroEngine/gameEngineKnowledge.ts';
 import { generateRequestedStudioAsset } from './tiroEngine/universalAssets.ts';
+import { addGameLesson, deleteGameLesson, listGameLessons } from './tiroEngine/gameLearning.ts';
 
 const ALLOWED_ASSET_TYPES = new Set([
   'obj_building',
@@ -248,6 +249,7 @@ export function registerGameStudioRoutes(app: Express): void {
         formats: SUPPORTED_FILE_FORMATS,
         presets: ENGINE_GENRE_PRESETS,
         trainingModules: ENGINE_TRAINING_MODULES,
+        learnedLessons: listGameLessons(40),
         jobs,
         projects,
       });
@@ -682,6 +684,57 @@ export function registerGameStudioRoutes(app: Express): void {
       res.send(artifact.buffer);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'ZIP export failed';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // ── Self-Learning Game Dev Lessons (Feedback & Auto-Improvement) ───────────
+  app.get('/api/game-studio/lessons', (_req: Request, res: Response) => {
+    try {
+      res.json({ ok: true, lessons: listGameLessons(80) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to list lessons';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/game-studio/lessons', (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        engineStyle?: string;
+        errorPattern?: string;
+        fixRule?: string;
+      };
+      const errorPattern = String(body.errorPattern || '').trim();
+      const fixRule = String(body.fixRule || '').trim();
+      if (errorPattern.length < 4 || fixRule.length < 4) {
+        res.status(400).json({ ok: false, error: 'اكتب الخطأ والقاعدة الصحيحة لتعليم تيرو.' });
+        return;
+      }
+      const lesson = addGameLesson({
+        engineStyle: body.engineStyle || 'all',
+        errorPattern,
+        fixRule,
+        source: 'manual_training',
+      });
+      res.json({ ok: true, lesson, lessons: listGameLessons(80) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save lesson';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.delete('/api/game-studio/lessons/:id', (req: Request, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isFinite(id) || id <= 0) {
+        res.status(400).json({ ok: false, error: 'معرّف الدرس غير صالح.' });
+        return;
+      }
+      const deleted = deleteGameLesson(id);
+      res.json({ ok: deleted, lessons: listGameLessons(80) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete lesson';
       res.status(500).json({ ok: false, error: msg });
     }
   });

@@ -54,6 +54,16 @@ interface TrainingModule {
   targetFile: string;
 }
 
+interface LearnedGameLesson {
+  id: number;
+  engine_style: string;
+  error_pattern: string;
+  fix_rule: string;
+  source: string;
+  times_applied: number;
+  created_at: string;
+}
+
 interface ForgeJobLog {
   id: number;
   phase: string;
@@ -200,6 +210,10 @@ export default function GameStudioPanel() {
   const [formats, setFormats] = useState<SupportedFormat[]>([]);
   const [presets, setPresets] = useState<GenrePreset[]>([]);
   const [trainingModules, setTrainingModules] = useState<TrainingModule[]>([]);
+  const [learnedLessons, setLearnedLessons] = useState<LearnedGameLesson[]>([]);
+  const [newLessonError, setNewLessonError] = useState('');
+  const [newLessonFix, setNewLessonFix] = useState('');
+  const [savingLesson, setSavingLesson] = useState(false);
   const [jobs, setJobs] = useState<ForgeJobItem[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
 
@@ -259,6 +273,7 @@ export default function GameStudioPanel() {
         setFormats(Array.isArray(data.formats) ? data.formats : []);
         setPresets(Array.isArray(data.presets) ? data.presets : []);
         setTrainingModules(Array.isArray(data.trainingModules) ? data.trainingModules : []);
+        setLearnedLessons(Array.isArray(data.learnedLessons) ? data.learnedLessons : []);
         const nextJobs: ForgeJobItem[] = Array.isArray(data.jobs) ? data.jobs : [];
         setJobs(nextJobs);
         setActiveJobId((prev) => {
@@ -664,6 +679,41 @@ export default function GameStudioPanel() {
       setDirty(false);
       setTab('editor');
       flashNotice(`تم حقن "${mod.titleAr}" داخل ${mod.targetFile}`);
+    }
+  };
+
+  const handleAddGameLesson = async () => {
+    const errTxt = newLessonError.trim();
+    const fixTxt = newLessonFix.trim();
+    if (errTxt.length < 4 || fixTxt.length < 4) {
+      flashNotice('اكتب الخطأ والحل المطلوب لتعليم تيرو.');
+      return;
+    }
+    setSavingLesson(true);
+    try {
+      const res = await fetch('/api/game-studio/lessons', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ errorPattern: errTxt, fixRule: fixTxt, engineStyle: 'all' }),
+      });
+      const data = await res.json();
+      if (data?.ok) {
+        setLearnedLessons(Array.isArray(data.lessons) ? data.lessons : []);
+        setNewLessonError('');
+        setNewLessonFix('');
+        flashNotice('تم حفظ الدرس — تيرو سيتجنّب هذا الخطأ في كل الألعاب القادمة!');
+      }
+    } finally {
+      setSavingLesson(false);
+    }
+  };
+
+  const handleDeleteGameLesson = async (id: number) => {
+    const res = await fetch(`/api/game-studio/lessons/${id}`, { method: 'DELETE' });
+    const data = await res.json();
+    if (data?.ok) {
+      setLearnedLessons(Array.isArray(data.lessons) ? data.lessons : []);
+      flashNotice('تم حذف الدرس.');
     }
   };
 
@@ -1512,6 +1562,62 @@ export default function GameStudioPanel() {
       {/* ── TAB 4: TRAINING CURRICULUM & ALL FILE FORMATS ───────────────────── */}
       {tab === 'training' && (
         <div className="flex-1 space-y-5 overflow-y-auto p-4">
+          {/* Self-Learning Mistakes & Fixes Memory */}
+          <section className="rounded-2xl border border-emerald-500/30 bg-[#0f121a] p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-white">التعلم الذاتي من أخطاء الألعاب ({learnedLessons.length} درس)</h2>
+                <p className="text-xs text-slate-400">
+                  كل مرة تبلغ تيرو عن خطأ أو تطلب إصلاحه في ديسكورد أو هنا، يحفظ القاعدة تلقائياً ليتطور ولا يكررها في الألعاب القادمة.
+                </p>
+              </div>
+            </div>
+            <div className="mb-3 grid grid-cols-1 gap-2 md:grid-cols-12">
+              <input
+                value={newLessonError}
+                onChange={(e) => setNewLessonError(e.target.value)}
+                placeholder="الخطأ الذي حصل (مثال: السيارة تطير فوق الأرضية)"
+                className="h-9 rounded-lg border border-slate-800 bg-[#090b10] px-3 text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-500/60 focus:outline-none md:col-span-5"
+              />
+              <input
+                value={newLessonFix}
+                onChange={(e) => setNewLessonFix(e.target.value)}
+                placeholder="القاعدة الصحيحة (مثال: اربط ارتفاع السيارة بـ groundHeightAt دائماً)"
+                className="h-9 rounded-lg border border-slate-800 bg-[#090b10] px-3 text-xs text-slate-100 placeholder-slate-500 focus:border-emerald-500/60 focus:outline-none md:col-span-5"
+              />
+              <button
+                onClick={() => void handleAddGameLesson()}
+                disabled={savingLesson}
+                className="h-9 rounded-lg bg-emerald-600 px-3 text-xs font-bold text-white hover:bg-emerald-500 disabled:opacity-50 md:col-span-2"
+              >
+                {savingLesson ? 'حفظ...' : 'علّم تيرو'}
+              </button>
+            </div>
+            <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+              {learnedLessons.map((ls) => (
+                <div
+                  key={ls.id}
+                  className="flex items-start justify-between gap-2 rounded-xl border border-slate-800 bg-[#0b0e15] p-2.5 text-[11px]"
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-semibold text-amber-300">الخطأ: {ls.error_pattern}</div>
+                    <div className="text-slate-300">القاعدة: {ls.fix_rule}</div>
+                    <div className="font-mono text-[10px] text-slate-500">
+                      طُبّق {ls.times_applied} مرة · {ls.source}
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => void handleDeleteGameLesson(ls.id)}
+                    title="حذف الدرس"
+                    className="shrink-0 rounded p-1 text-slate-500 hover:bg-rose-950/50 hover:text-rose-400"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+
           <section>
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <div>

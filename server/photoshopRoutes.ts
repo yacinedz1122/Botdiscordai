@@ -8,6 +8,17 @@ import { db } from './db.ts';
 import { runUnifiedAi } from './aiCascade.ts';
 import { buildZipBuffer } from './discordForge.ts';
 import { sendAssetToDiscordTarget } from './discordDelivery.ts';
+import {
+  addManualThumbnailLesson,
+  buildThumbnailLessonsPromptBlock,
+  bumpThumbnailLessonScore,
+  deleteThumbnailLesson,
+  listThumbnailLessons,
+  pickBestThumbnailLessonForPrompt,
+  recordThumbnailStyleFromYouTube,
+  wrapThumbnailTitleLines,
+  type ThumbnailLayoutArchetype,
+} from './tiroEngine/thumbnailTrainer.ts';
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS tiro_photoshop_projects (
@@ -700,9 +711,12 @@ interface ThumbnailPlan {
   bgStart: string;
   bgEnd: string;
   fontFamily: string;
+  layoutArchetype?: ThumbnailLayoutArchetype;
+  styleKey?: string;
   hasVs: boolean;
   extras: {
     arrow: boolean;
+    circle?: boolean;
     sparks: boolean;
     lightning: boolean;
     speedlines: boolean;
@@ -1013,16 +1027,17 @@ async function renderThumbnailComposition(opts: {
   const W = 1280;
   const H = 720;
 
-  // Base background with contrast/saturation boost
+  // Base background: Pro YouTube Depth-of-Field blur + punchy saturation/contrast grading
   let basePng: Buffer;
   if (bgBuffer) {
     basePng = await sharp(bgBuffer)
       .resize(W, H, { fit: 'cover' })
+      .blur(showFx ? 3.2 : 0.6)
       .modulate({
-        saturation: Math.max(0.8, Math.min(2.0, showFx ? plan.extras.satBoost : 1.05)),
-        brightness: 0.96,
+        saturation: Math.max(0.95, Math.min(2.1, showFx ? plan.extras.satBoost * 1.12 : 1.08)),
+        brightness: showFx ? 0.88 : 0.96,
       })
-      .linear(Math.max(1.0, Math.min(1.45, showFx ? plan.extras.contrastBoost : 1.02)), showFx ? -10 : 0)
+      .linear(Math.max(1.05, Math.min(1.5, showFx ? plan.extras.contrastBoost * 1.06 : 1.04)), showFx ? -14 : 0)
       .png()
       .toBuffer();
   } else {
@@ -1057,19 +1072,26 @@ async function renderThumbnailComposition(opts: {
        <path d="M645 0 L610 190 L665 215 L600 410 L655 435 L590 720" fill="none" stroke="#ffffff" stroke-width="5" stroke-opacity="0.9" stroke-linejoin="round" />`
     : '';
 
+  const isSplitVs = showFx && (plan.hasVs || plan.layoutArchetype === 'split_vs_diagonal' || characters.length === 2);
+  const splitBarSvg = isSplitVs
+    ? `<polygon points="602,0 698,0 598,720 502,720" fill="${plan.primaryColor}" fill-opacity="0.24" />
+       <line x1="650" y1="0" x2="550" y2="720" stroke="#ffffff" stroke-width="10" stroke-opacity="0.88" />
+       <line x1="650" y1="0" x2="550" y2="720" stroke="${plan.primaryColor}" stroke-width="22" stroke-opacity="0.32" />`
+    : '';
+
   const backFxSvg = Buffer.from(
     `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
       <defs>
         <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stop-color="${plan.bgStart}" stop-opacity="${bgBuffer ? (showFx ? '0.46' : '0.18') : '1'}" />
-          <stop offset="100%" stop-color="${plan.bgEnd}" stop-opacity="${bgBuffer ? (showFx ? '0.62' : '0.24') : '1'}" />
+          <stop offset="0%" stop-color="${plan.bgStart}" stop-opacity="${bgBuffer ? (showFx ? '0.54' : '0.18') : '1'}" />
+          <stop offset="100%" stop-color="${plan.bgEnd}" stop-opacity="${bgBuffer ? (showFx ? '0.68' : '0.24') : '1'}" />
         </linearGradient>
-        <radialGradient id="glowLeft" cx="20%" cy="55%" r="42%">
-          <stop offset="0%" stop-color="${plan.accentColor}" stop-opacity="${showFx ? '0.52' : '0.12'}" />
+        <radialGradient id="glowLeft" cx="${isSplitVs ? '22%' : '26%'}" cy="48%" r="48%">
+          <stop offset="0%" stop-color="${plan.accentColor}" stop-opacity="${showFx ? '0.64' : '0.14'}" />
           <stop offset="100%" stop-color="${plan.accentColor}" stop-opacity="0" />
         </radialGradient>
-        <radialGradient id="glowRight" cx="80%" cy="55%" r="42%">
-          <stop offset="0%" stop-color="${plan.primaryColor}" stop-opacity="${showFx ? '0.45' : '0.12'}" />
+        <radialGradient id="glowRight" cx="${isSplitVs ? '78%' : '76%'}" cy="48%" r="48%">
+          <stop offset="0%" stop-color="${plan.primaryColor}" stop-opacity="${showFx ? '0.56' : '0.14'}" />
           <stop offset="100%" stop-color="${plan.primaryColor}" stop-opacity="0" />
         </radialGradient>
       </defs>
@@ -1078,6 +1100,7 @@ async function renderThumbnailComposition(opts: {
       <rect width="${W}" height="${H}" fill="url(#glowRight)" />
       ${starburstSvg}
       ${speedlinesSvg}
+      ${splitBarSvg}
       ${lightningSvg}
     </svg>`,
     'utf8'
@@ -1118,16 +1141,16 @@ async function renderThumbnailComposition(opts: {
   const charCount = characters.length;
   const slots =
     charCount === 1
-      ? [{ cx: 960, bottomY: 720, scale: 1.08 }]
+      ? [{ cx: 955, bottomY: 730, scale: 1.24 }]
       : charCount === 2
         ? [
-            { cx: 290, bottomY: 720, scale: 1.04 },
-            { cx: 990, bottomY: 720, scale: 1.04 },
+            { cx: 285, bottomY: 732, scale: 1.18 },
+            { cx: 995, bottomY: 732, scale: 1.18 },
           ]
         : [
-            { cx: 230, bottomY: 720, scale: 0.92 },
-            { cx: 1050, bottomY: 720, scale: 0.92 },
-            { cx: 640, bottomY: 730, scale: 0.98 },
+            { cx: 225, bottomY: 732, scale: 1.05 },
+            { cx: 1055, bottomY: 732, scale: 1.05 },
+            { cx: 640, bottomY: 738, scale: 1.1 },
           ];
 
   for (let i = 0; i < Math.min(charCount, slots.length); i++) {
@@ -1135,10 +1158,10 @@ async function renderThumbnailComposition(opts: {
     const slot = slots[i];
     const mode = charModes[i] || 'cutout';
     const isRaw = mode === 'raw';
-    const drawH = Math.round(Math.min(isRaw ? 460 : 620, ch.height * slot.scale));
+    const drawH = Math.round(Math.min(isRaw ? 460 : 675, ch.height * slot.scale));
     const drawW = Math.round((ch.width / Math.max(1, ch.height)) * drawH);
     const left = Math.round(slot.cx - drawW / 2);
-    const top = Math.round(isRaw ? 360 - drawH / 2 : slot.bottomY - drawH + 10);
+    const top = Math.round(isRaw ? 360 - drawH / 2 : slot.bottomY - drawH + 14);
 
     if (isRaw) {
       const rawBuf = await sharp(ch.rawBuffer)
@@ -1155,15 +1178,18 @@ async function renderThumbnailComposition(opts: {
       composites.push({ input: frameSvg, left: Math.max(-80, left - 6), top: Math.max(-60, top - 6) });
     } else {
       const glowBuf = await sharp(ch.glowPng)
-        .resize(drawW + 38, drawH + 38, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
+        .resize(drawW + 56, drawH + 56, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
         .png()
         .toBuffer();
       const charBuf = await sharp(ch.cutoutPng)
         .resize(drawW, drawH, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
+        .modulate({ saturation: 1.2, brightness: 1.07 })
+        .linear(1.12, -6)
+        .sharpen({ sigma: 0.9 })
         .png()
         .toBuffer();
-      composites.push({ input: glowBuf, left: Math.max(-80, left - 19), top: Math.max(-60, top - 19) });
-      composites.push({ input: charBuf, left: Math.max(-80, left), top: Math.max(-60, top) });
+      composites.push({ input: glowBuf, left: Math.max(-90, left - 28), top: Math.max(-70, top - 28) });
+      composites.push({ input: charBuf, left: Math.max(-90, left), top: Math.max(-70, top) });
     }
 
     editableLayers.push({
@@ -1200,54 +1226,102 @@ async function renderThumbnailComposition(opts: {
     : '';
 
   const arrowSvg = plan.extras.arrow
-    ? `<g transform="translate(${charCount === 1 ? 710 : 540}, ${charCount === 1 ? 260 : 190}) rotate(${charCount === 1 ? 28 : 15})">
-         <path d="M-80 -22 L10 -22 L10 -48 L88 0 L10 48 L10 22 L-80 22 Z" fill="#ef4444" stroke="#ffffff" stroke-width="7" stroke-linejoin="round" />
+    ? `<g transform="translate(${charCount === 1 ? 690 : 540}, ${charCount === 1 ? 260 : 185}) rotate(${charCount === 1 ? 24 : 14})">
+         <path d="M-86 -24 L12 -24 L12 -52 L96 0 L12 52 L12 24 L-86 24 Z" fill="#000000" fill-opacity="0.48" transform="translate(8, 10)" />
+         <path d="M-86 -24 L12 -24 L12 -52 L96 0 L12 52 L12 24 L-86 24 Z" fill="#FF1E2D" stroke="#ffffff" stroke-width="8" stroke-linejoin="round" />
        </g>`
+    : '';
+
+  const circleCalloutSvg = plan.extras.circle
+    ? `<circle cx="${charCount === 1 ? 940 : 640}" cy="${charCount === 1 ? 255 : 275}" r="118" fill="none" stroke="#FF1E2D" stroke-width="14" stroke-opacity="0.95" />
+       <circle cx="${charCount === 1 ? 940 : 640}" cy="${charCount === 1 ? 255 : 275}" r="127" fill="none" stroke="#ffffff" stroke-width="4" stroke-opacity="0.82" />`
     : '';
 
   const vsSvg =
     plan.hasVs || charCount === 2
-      ? `<g transform="translate(640, 290)">
-           <circle cx="0" cy="0" r="66" fill="${plan.accentColor}" stroke="#ffffff" stroke-width="8" />
-           <text x="0" y="22" text-anchor="middle" font-family="Noto Sans Arabic, Noto Kufi Arabic, DejaVu Sans, Arial, sans-serif" font-size="62" font-weight="900" fill="#ffffff" stroke="#000000" stroke-width="6" paint-order="stroke fill">VS</text>
+      ? `<g transform="translate(610, 290)">
+           <circle cx="4" cy="8" r="72" fill="#000000" fill-opacity="0.55" />
+           <circle cx="0" cy="0" r="72" fill="${plan.accentColor}" stroke="#ffffff" stroke-width="9" />
+           <text x="0" y="24" text-anchor="middle" font-family="Noto Sans Arabic, Noto Kufi Arabic, DejaVu Sans, Arial, sans-serif" font-size="66" font-weight="900" fill="#FFE600" stroke="#000000" stroke-width="10" paint-order="stroke fill">VS</text>
          </g>`
       : '';
 
-  const titleLen = Math.max(1, (plan.title || '').length);
-  const titleLenFactor = titleLen > 34 ? 0.58 : titleLen > 24 ? 0.72 : titleLen > 16 ? 0.86 : 1.0;
-  const titleFontSize = Math.round(86 * titleLenFactor * Math.max(0.85, Math.min(1.25, plan.extras.titleScale)));
-  const titleCenterX = charCount === 1 ? 420 : 640;
-  const titleY = charCount === 1 ? 375 : charCount >= 2 ? 565 : 375;
+  // Stacked 1–2 line ultra-bold Arabic/English typography (NEVER tiny 1-line text!)
+  const titleLines = wrapThumbnailTitleLines(plan.title, charCount === 1 ? 12 : 16);
+  const longestLine = Math.max(...titleLines.map((l) => l.length), 1);
+  const lineFactor = longestLine > 20 ? 0.68 : longestLine > 15 ? 0.8 : longestLine > 11 ? 0.92 : 1.04;
+  const titleFontSize = Math.round(
+    (titleLines.length > 1 ? 92 : 104) * lineFactor * Math.max(0.88, Math.min(1.26, plan.extras.titleScale))
+  );
+  const titleCenterX = charCount === 1 ? 395 : 640;
+  const baseTitleY = charCount === 1 ? (titleLines.length > 1 ? 330 : 385) : titleLines.length > 1 ? 500 : 560;
+  const lineGap = Math.round(titleFontSize * 1.08);
   const titleIsRtl = /[\u0600-\u06FF]/.test(plan.title || '');
   const badgeIsRtl = /[\u0600-\u06FF]/.test(plan.badge || '');
   const subIsRtl = /[\u0600-\u06FF]/.test(plan.subtitle || '');
   const subLen = (plan.subtitle || '').length;
-  const subFontSize = subLen > 36 ? 32 : subLen > 24 ? 36 : 42;
+  const subFontSize = subLen > 34 ? 34 : subLen > 22 ? 38 : 44;
   const svgFont = 'Noto Sans Arabic, Noto Kufi Arabic, DejaVu Sans, Arial, sans-serif';
+
+  const titleSvgBlock = titleLines
+    .map((line, idx) => {
+      const yPos = baseTitleY + idx * lineGap;
+      const fillRef = idx === 0 ? 'url(#titleGoldGrad)' : '#FFFFFF';
+      return `<g transform="rotate(-2.4 ${titleCenterX} ${yPos})">
+        <text x="${titleCenterX + 6}" y="${yPos + 8}" text-anchor="middle" direction="${titleIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="${titleFontSize}" font-weight="900" fill="#000000" fill-opacity="0.72" stroke="#000000" stroke-width="22" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(line)}</text>
+        <text x="${titleCenterX}" y="${yPos}" text-anchor="middle" direction="${titleIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="${titleFontSize}" font-weight="900" fill="${fillRef}" stroke="#000000" stroke-width="20" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(line)}</text>
+      </g>`;
+    })
+    .join('');
+
+  const ribbonTop = Math.max(210, baseTitleY - titleFontSize - 10);
+  const ribbonHeight = Math.min(340, titleLines.length * lineGap + (plan.subtitle ? 98 : 40));
 
   const frontSvg = Buffer.from(
     `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">
       <defs>
-        <radialGradient id="vig" cx="50%" cy="50%" r="68%">
-          <stop offset="48%" stop-color="#000000" stop-opacity="0" />
-          <stop offset="100%" stop-color="#000000" stop-opacity="${showFx ? '0.72' : '0.2'}" />
+        <linearGradient id="titleGoldGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#FFF78A" />
+          <stop offset="52%" stop-color="${plan.primaryColor}" />
+          <stop offset="100%" stop-color="#FF9500" />
+        </linearGradient>
+        <radialGradient id="vig" cx="50%" cy="48%" r="66%">
+          <stop offset="44%" stop-color="#000000" stop-opacity="0" />
+          <stop offset="100%" stop-color="#000000" stop-opacity="${showFx ? '0.78' : '0.2'}" />
         </radialGradient>
         <linearGradient id="bottomShade" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="#000000" stop-opacity="0" />
-          <stop offset="100%" stop-color="#000000" stop-opacity="${showText ? '0.78' : '0.18'}" />
+          <stop offset="100%" stop-color="#000000" stop-opacity="${showText ? '0.86' : '0.18'}" />
+        </linearGradient>
+        <linearGradient id="leftTextBacking" x1="0" y1="0" x2="1" y2="0">
+          <stop offset="0%" stop-color="#000000" stop-opacity="0.72" />
+          <stop offset="72%" stop-color="#000000" stop-opacity="0.48" />
+          <stop offset="100%" stop-color="#000000" stop-opacity="0" />
         </linearGradient>
       </defs>
       <rect width="${W}" height="${H}" fill="url(#vig)" />
-      <rect x="0" y="420" width="${W}" height="300" fill="url(#bottomShade)" />
+      <rect x="0" y="380" width="${W}" height="340" fill="url(#bottomShade)" />
       ${showFx ? sparksSvg : ''}
+      ${showFx ? circleCalloutSvg : ''}
       ${showFx ? arrowSvg : ''}
       ${showFx ? vsSvg : ''}
       ${
         showText
-          ? `<rect x="64" y="46" width="290" height="68" rx="16" fill="${plan.accentColor}" stroke="#ffffff" stroke-width="5" transform="rotate(-3 209 80)" />
-             <text x="209" y="93" text-anchor="middle" direction="${badgeIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="32" font-weight="900" fill="#ffffff" transform="rotate(-3 209 80)">${escapeXml(plan.badge)}</text>
-             <text x="${titleCenterX}" y="${titleY}" text-anchor="middle" direction="${titleIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="${titleFontSize}" font-weight="900" fill="${plan.primaryColor}" stroke="#000000" stroke-width="16" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(plan.title)}</text>
-             ${plan.subtitle ? `<text x="${titleCenterX}" y="${Math.min(682, titleY + 84)}" text-anchor="middle" direction="${subIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="${subFontSize}" font-weight="800" fill="#ffffff" stroke="#000000" stroke-width="10" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(plan.subtitle)}</text>` : ''}`
+          ? `${charCount === 1 ? `<rect x="0" y="${ribbonTop}" width="760" height="${ribbonHeight}" fill="url(#leftTextBacking)" />` : ''}
+             <g transform="rotate(-3.5 215 80)">
+               <rect x="64" y="48" width="302" height="72" rx="16" fill="#000000" fill-opacity="0.55" transform="translate(5, 7)" />
+               <rect x="64" y="48" width="302" height="72" rx="16" fill="${plan.accentColor}" stroke="#ffffff" stroke-width="6" />
+               <text x="215" y="96" text-anchor="middle" direction="${badgeIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="35" font-weight="900" fill="#ffffff" stroke="#000000" stroke-width="6" paint-order="stroke fill">${escapeXml(plan.badge)}</text>
+             </g>
+             ${titleSvgBlock}
+             ${
+               plan.subtitle
+                 ? `<g transform="translate(${titleCenterX}, ${Math.min(676, baseTitleY + (titleLines.length - 1) * lineGap + 78)})">
+                      <rect x="-320" y="-38" width="640" height="54" rx="14" fill="#000000" fill-opacity="0.62" stroke="${plan.primaryColor}" stroke-opacity="0.45" stroke-width="2" />
+                      <text x="0" y="1" text-anchor="middle" direction="${subIsRtl ? 'rtl' : 'ltr'}" unicode-bidi="plaintext" font-family="${svgFont}" font-size="${subFontSize}" font-weight="900" fill="#ffffff" stroke="#000000" stroke-width="8" stroke-linejoin="round" paint-order="stroke fill">${escapeXml(plan.subtitle)}</text>
+                    </g>`
+                 : ''
+             }`
           : ''
       }
     </svg>`,
@@ -1343,10 +1417,10 @@ async function renderThumbnailComposition(opts: {
         opacity: 1,
         blendMode: 'source-over',
         x: titleCenterX,
-        y: titleY - 12,
+        y: baseTitleY - 12,
         width: 960,
         height: 150,
-        rotation: -1.5,
+        rotation: -2.4,
         filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
         text: plan.title,
         fontFamily: plan.fontFamily || 'Lalezar',
@@ -1354,10 +1428,10 @@ async function renderThumbnailComposition(opts: {
         fontWeight: '900',
         color: plan.primaryColor,
         strokeColor: '#000000',
-        strokeWidth: 16,
-        shadowColor: plan.accentColor,
-        shadowBlur: 32,
-        shadowOffsetX: 0,
+        strokeWidth: 20,
+        shadowColor: '#000000',
+        shadowBlur: 24,
+        shadowOffsetX: 6,
         shadowOffsetY: 8,
         align: 'center',
         dir: /[\u0600-\u06FF]/.test(plan.title) ? 'rtl' : 'ltr',
@@ -1375,14 +1449,14 @@ async function renderThumbnailComposition(opts: {
         opacity: 1,
         blendMode: 'source-over',
         x: titleCenterX,
-        y: Math.min(668, titleY + 72),
+        y: Math.min(676, baseTitleY + (titleLines.length - 1) * lineGap + 78),
         width: 840,
         height: 80,
         rotation: 0,
         filters: { brightness: 100, contrast: 100, saturate: 100, hueRotate: 0, blur: 0, grayscale: 0, sepia: 0, invert: 0 },
         text: plan.subtitle,
         fontFamily: 'Tajawal',
-        fontSize: 42,
+        fontSize: subFontSize,
         fontWeight: '900',
         color: '#ffffff',
         strokeColor: '#000000',
@@ -1615,6 +1689,99 @@ export function registerPhotoshopRoutes(app: Express): void {
       res.json({ ok: true, query: q, results: merged.slice(0, 28) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Web image search failed';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  // ── 1b. YouTube Thumbnail Training & Learned Lessons API ───────────────────
+  app.get('/api/photoshop/lessons', (_req: Request, res: Response) => {
+    try {
+      res.json({ ok: true, lessons: listThumbnailLessons(60) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to list thumbnail lessons';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/photoshop/lessons', (req: Request, res: Response) => {
+    try {
+      const body = (req.body || {}) as {
+        titleAr?: string;
+        patternNotes?: string;
+        layoutArchetype?: ThumbnailLayoutArchetype;
+        primaryColor?: string;
+        accentColor?: string;
+      };
+      const titleAr = String(body.titleAr || '').trim();
+      const patternNotes = String(body.patternNotes || '').trim();
+      if (titleAr.length < 3 || patternNotes.length < 4) {
+        res.status(400).json({ ok: false, error: 'اكتب عنوان القاعدة والملاحظة لتدريب تيرو على الصور المصغرة.' });
+        return;
+      }
+      const lesson = addManualThumbnailLesson({
+        titleAr,
+        patternNotes,
+        layoutArchetype: body.layoutArchetype,
+        primaryColor: body.primaryColor,
+        accentColor: body.accentColor,
+      });
+      res.json({ ok: true, lesson, lessons: listThumbnailLessons(60) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to save thumbnail lesson';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.delete('/api/photoshop/lessons/:id', (req: Request, res: Response) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isFinite(id) || id <= 0) {
+        res.status(400).json({ ok: false, error: 'معرّف غير صالح.' });
+        return;
+      }
+      deleteThumbnailLesson(id);
+      res.json({ ok: true, lessons: listThumbnailLessons(60) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to delete thumbnail lesson';
+      res.status(500).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/photoshop/train-from-youtube', async (req: Request, res: Response) => {
+    try {
+      const topic = String((req.body || {}).topic || '').trim();
+      if (topic.length < 2) {
+        res.status(400).json({ ok: false, error: 'اكتب موضوع أو نوع صور يوتيوب للتدريب عليه.' });
+        return;
+      }
+      const refs = await searchYouTubeThumbnails(`${topic} thumbnail`, 6);
+      const metrics: VisualMetrics[] = [];
+      for (const r of refs.slice(0, 4)) {
+        const b = await downloadSafeImageBuffer(r.thumbnailUrl, 4_000, 3_000_000);
+        if (b) metrics.push(await measureVisualMetrics(b));
+      }
+      const avgContrast = metrics.length
+        ? Math.round(metrics.reduce((s, m) => s + m.contrast, 0) / metrics.length)
+        : 72;
+      const avgSaturation = metrics.length
+        ? Math.round(metrics.reduce((s, m) => s + m.saturation, 0) / metrics.length)
+        : 66;
+      const learned = recordThumbnailStyleFromYouTube({
+        topicQuery: topic,
+        avgContrast: Math.max(66, avgContrast),
+        avgSaturation: Math.max(58, avgSaturation),
+        layoutArchetype: /vs|ضد|مواجهة/i.test(topic) ? 'split_vs_diagonal' : 'hero_right_stack',
+        notes: `تدريب مباشر على ${refs.length} صورة مصغرة من يوتيوب لموضوع "${topic}" — متوسط التباين ${avgContrast} والتشبع ${avgSaturation}.`,
+      });
+      res.json({
+        ok: true,
+        analyzedCount: refs.length,
+        learned,
+        refs: refs.slice(0, 4),
+        lessons: listThumbnailLessons(60),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'YouTube training failed';
       res.status(500).json({ ok: false, error: msg });
     }
   });
@@ -2410,12 +2577,16 @@ export function launchPhotoshopThumbnailJob(params: {
   useAiBackground?: boolean;
   discordChannelId?: string;
   sendToDiscord?: boolean;
+  deliverToDm?: boolean;
+  dmUserId?: string;
 }): { jobId: string } {
   const prompt = String(params.prompt || '').trim();
   const jobId = `thm_${crypto.randomBytes(4).toString('hex')}`;
   const now = new Date().toISOString();
+  const dmTarget = params.deliverToDm && params.dmUserId ? `dm:${params.dmUserId.trim()}` : '';
   const targetChannelId =
-    params.sendToDiscord && params.discordChannelId ? String(params.discordChannelId).trim() : '';
+    dmTarget ||
+    (params.sendToDiscord && params.discordChannelId ? String(params.discordChannelId).trim() : '');
 
   db.prepare(
     `INSERT INTO tiro_thumbnail_jobs
@@ -2425,7 +2596,9 @@ export function launchPhotoshopThumbnailJob(params: {
   appendThumbJobLog(
     jobId,
     'queued',
-    `تم فتح مشروع جديد داخل الفوتوشوب${targetChannelId ? ' · إرسال تلقائي لديسكورد عند الاكتمال' : ''}`
+    `تم فتح مشروع جديد داخل الفوتوشوب${
+      dmTarget ? ' · إرسال تلقائي في الخاص عند الاكتمال' : targetChannelId ? ' · إرسال تلقائي لديسكورد عند الاكتمال' : ''
+    }`
   );
 
   const updateThumb = (patch: {
@@ -2514,29 +2687,34 @@ export function launchPhotoshopThumbnailJob(params: {
       });
 
       const hasArabicVs = /ضد|مقابل|vs|مواجهة|صراع|بين/i.test(prompt);
+      const matchedLesson = pickBestThumbnailLessonForPrompt(prompt);
+      const lessonsBlock = buildThumbnailLessonsPromptBlock();
       let plan: ThumbnailPlan = {
         title: prompt.slice(0, 42),
-        badge: hasArabicVs ? 'مواجهة!' : 'جديد!',
+        badge: hasArabicVs ? 'مواجهة!' : 'حصري!',
         subtitle: '',
         characters: [],
         backgroundQuery: 'dramatic cinematic fire neon background',
         youtubeQuery: `${prompt.slice(0, 60)} thumbnail`,
-        primaryColor: '#fde047',
-        accentColor: '#ec4899',
-        bgStart: '#0c0f1e',
-        bgEnd: '#881337',
-        fontFamily: 'Lalezar',
-        hasVs: hasArabicVs,
+        primaryColor: matchedLesson.primary_color || '#FFE600',
+        accentColor: matchedLesson.accent_color || '#FF2E4D',
+        bgStart: matchedLesson.bg_start || '#081226',
+        bgEnd: matchedLesson.bg_end || '#2B142F',
+        fontFamily: matchedLesson.font_family || 'Lalezar',
+        layoutArchetype: matchedLesson.layout_archetype,
+        styleKey: matchedLesson.style_key,
+        hasVs: hasArabicVs || matchedLesson.uses_split_vs === 1,
         extras: {
-          arrow: false,
+          arrow: matchedLesson.uses_arrow === 1,
+          circle: matchedLesson.uses_circle === 1,
           sparks: true,
-          lightning: hasArabicVs,
-          speedlines: hasArabicVs,
+          lightning: hasArabicVs || matchedLesson.uses_split_vs === 1,
+          speedlines: hasArabicVs || matchedLesson.uses_split_vs === 1,
           starburst: true,
-          contrastBoost: 1.15,
-          satBoost: 1.24,
-          titleScale: 1.0,
-          rimGlowStrength: 1.0,
+          contrastBoost: Math.max(1.2, Math.min(1.4, matchedLesson.target_contrast / 56)),
+          satBoost: Math.max(1.32, Math.min(1.62, matchedLesson.target_saturation / 44)),
+          titleScale: 1.08,
+          rimGlowStrength: 1.25,
         },
       };
 
@@ -2544,22 +2722,24 @@ export function launchPhotoshopThumbnailJob(params: {
         const aiPlan = await runUnifiedAi({
           providerOrder: ['grok', 'openai', 'gemini'],
           startGeminiModel: 'gemini-3.5-flash-lite',
-          system_instruction: `You are a top YouTube Thumbnail Art Director working inside Photoshop.
-Analyze the user's request carefully and output ONLY strict JSON:
+          system_instruction: `You are a world-class viral YouTube Thumbnail Art Director working inside Photoshop.
+${lessonsBlock}
+Analyze the user's request carefully and output ONLY strict JSON mimicking top viral YouTube thumbnails (short punchy 2-4 word hook, strong contrast palette, clear focal subject):
 {
-  "title": "punchy 2-4 words in the user's language",
+  "title": "punchy 2-4 words in the user's language (SHORT & explosive!)",
   "badge": "1-2 word hook badge in user's language",
-  "subtitle": "optional 2-5 words in user's language",
+  "subtitle": "optional 2-4 words in user's language",
   "characters": [{"name": "character name in user's language", "searchQuery": "exact English name for web image search"}],
   "backgroundQuery": "4-6 English keywords for a dramatic background scene matching the prompt mood (no text)",
   "youtubeQuery": "4-6 English or Arabic search keywords to find top competing YouTube thumbnails for this exact topic",
   "hasVs": boolean,
-  "primaryColor": "#fde047",
-  "accentColor": "#ef4444",
-  "bgStart": "#0c0f1e",
-  "bgEnd": "#9d174d",
+  "primaryColor": "#FFE600",
+  "accentColor": "#FF2E4D",
+  "bgStart": "#081226",
+  "bgEnd": "#2B142F",
   "fontFamily": "Lalezar or Cairo or Anton",
   "arrow": boolean,
+  "circle": boolean,
   "sparks": boolean,
   "lightning": boolean,
   "speedlines": boolean,
@@ -2595,17 +2775,20 @@ Max 3 items in characters (include every named person, hero, villain, anime/game
           bgStart: /^#[0-9a-f]{6}$/i.test(String(raw.bgStart)) ? String(raw.bgStart) : plan.bgStart,
           bgEnd: /^#[0-9a-f]{6}$/i.test(String(raw.bgEnd)) ? String(raw.bgEnd) : plan.bgEnd,
           fontFamily: String(raw.fontFamily || 'Lalezar').slice(0, 28),
+          layoutArchetype: matchedLesson.layout_archetype,
+          styleKey: matchedLesson.style_key,
           hasVs: Boolean(raw.hasVs ?? hasArabicVs),
           extras: {
-            arrow: Boolean(raw.arrow ?? false),
+            arrow: Boolean(raw.arrow ?? matchedLesson.uses_arrow === 1),
+            circle: Boolean(raw.circle ?? matchedLesson.uses_circle === 1),
             sparks: Boolean(raw.sparks ?? true),
             lightning: Boolean(raw.lightning ?? hasArabicVs),
             speedlines: Boolean(raw.speedlines ?? hasArabicVs),
             starburst: Boolean(raw.starburst ?? true),
-            contrastBoost: 1.15,
-            satBoost: 1.24,
-            titleScale: 1.0,
-            rimGlowStrength: 1.0,
+            contrastBoost: Math.max(1.2, Math.min(1.42, matchedLesson.target_contrast / 56)),
+            satBoost: Math.max(1.32, Math.min(1.62, matchedLesson.target_saturation / 44)),
+            titleScale: 1.08,
+            rimGlowStrength: 1.25,
           },
         };
         appendThumbJobLog(
@@ -2939,9 +3122,24 @@ Max 3 items in characters (include every named person, hero, villain, anime/game
       }
 
       const finalScore = latestCritique?.score ?? 85;
+      // Continuously learn from the YouTube comparison & update style blueprint average score!
+      if (plan.styleKey) {
+        bumpThumbnailLessonScore(plan.styleKey, finalScore);
+      }
+      if (ytRefBuffers.length > 0 && latestCritique?.ytAvgContrast && latestCritique?.ytAvgSaturation) {
+        recordThumbnailStyleFromYouTube({
+          topicQuery: plan.youtubeQuery.slice(0, 42),
+          avgContrast: latestCritique.ytAvgContrast,
+          avgSaturation: latestCritique.ytAvgSaturation,
+          primaryColor: plan.primaryColor,
+          accentColor: plan.accentColor,
+          layoutArchetype: plan.layoutArchetype,
+          notes: `تعلم تلقائي من مقارنة "${plan.title}" مع ${ytRefBuffers.length} صور يوتيوب (تباين ${latestCritique.ytAvgContrast} / تشبع ${latestCritique.ytAvgSaturation}).`,
+        });
+      }
       updateThumb({
         status: 'completed',
-        phaseNote: `اكتملت الصورة المصغرة داخل الفوتوشوب بعد المقارنة مع يوتيوب (الدرجة: ${finalScore}/100)!`,
+        phaseNote: `اكتملت الصورة المصغرة داخل الفوتوشوب بعد المقارنة والتدريب على يوتيوب (الدرجة: ${finalScore}/100)!`,
         progress: 100,
         title: plan.title,
         previewDataUrl: latestRender.previewDataUrl,

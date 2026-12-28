@@ -62,7 +62,8 @@ export function listDiscordDeliveryTargets(): {
 }
 
 export async function sendAssetToDiscordTarget(params: {
-  channelId: string;
+  channelId?: string;
+  dmUserId?: string;
   content: string;
   file?: {
     buffer: Buffer;
@@ -77,7 +78,31 @@ export async function sendAssetToDiscordTarget(params: {
     };
   }
 
-  const cleanChannelId = String(params.channelId || '').trim();
+  const rawChannel = String(params.channelId || '').trim();
+  const explicitDmUser =
+    String(params.dmUserId || '').trim() ||
+    (rawChannel.startsWith('dm:') ? rawChannel.slice(3).trim() : '');
+
+  if (explicitDmUser) {
+    try {
+      const user = await client.users.fetch(explicitDmUser);
+      const dm = await user.createDM();
+      const canAttach = Boolean(params.file && params.file.buffer.length <= 9.4 * 1024 * 1024);
+      const sent = await dm.send({
+        content: params.content.slice(0, 1950),
+        files:
+          canAttach && params.file
+            ? [{ attachment: params.file.buffer, name: params.file.filename }]
+            : [],
+      });
+      return { ok: true, messageId: sent.id };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? 'Discord DM error');
+      return { ok: false, error: `تعذر الإرسال في الخاص: ${msg.slice(0, 140)}` };
+    }
+  }
+
+  const cleanChannelId = rawChannel;
   if (!cleanChannelId) {
     return { ok: false, error: 'اختر قناة ديسكورد للإرسال.' };
   }

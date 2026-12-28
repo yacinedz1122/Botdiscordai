@@ -1,7 +1,9 @@
 import type { Request } from 'express';
 import multer from 'multer';
+import sharp from 'sharp';
 import { Routes, type Client, type Guild } from 'discord.js';
 import { db, getSetting, setSetting, recordImageHistory } from './db.ts';
+import { runUnifiedAi, stripLoneSurrogates, type ContentBlock } from './aiCascade.ts';
 import { getDiscordClient, restartDiscordBot } from './discordBot.ts';
 import { getLastGeneratedImage } from './discordStudio.ts';
 import { isBotSleeping } from './discordUpgrades.ts';
@@ -248,6 +250,7 @@ export async function setGlobalBotAvatar(
     await client.user.setAvatar(avatarBuffer);
     const dataUri = `data:image/png;base64,${avatarBuffer.toString('base64')}`;
     setSetting('global_bot_avatar', dataUri);
+    setSetting('bot_self_visual_desc_cache', '');
     if (!options?.skipHistory) {
       recordImageHistory('bot_global_avatar', 'global', dataUri, 'صورة بروفايل البوت الجديدة', appliedBy);
     }
@@ -283,6 +286,7 @@ export async function setGlobalBotBanner(
     } else {
       setSetting('global_bot_banner', '');
     }
+    setSetting('bot_self_visual_desc_cache', '');
     return { ok: true };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -361,7 +365,15 @@ export function setGlobalBotPresence(input: {
   }
 
   const isStreaming = Boolean(finalActivityUrl) || activityType === 'streaming';
-  const finalType = isStreaming ? 'streaming' : activityType;
+  const finalType: BotActivityKind = isStreaming ? 'streaming' : activityType;
+  if (isStreaming && !finalActivityUrl) {
+    finalActivityUrl = 'https://www.twitch.tv/starvice';
+  }
+  if (isStreaming && !activityText) {
+    activityText = 'بث مباشر • STAR VICE';
+  }
+  const effectiveStatus: BotPresenceStatus =
+    isStreaming && (status === 'invisible' || !input.status) ? 'online' : status;
 
   const activities = activityText
     ? [
@@ -376,15 +388,15 @@ export function setGlobalBotPresence(input: {
     : [];
 
   try {
-    client.user.setPresence({ status, activities });
-    setSetting('global_bot_status', status);
+    client.user.setPresence({ status: effectiveStatus, activities });
+    setSetting('global_bot_status', effectiveStatus);
     setSetting('global_bot_activity_type', finalType);
     setSetting('global_bot_activity_text', activityText);
     setSetting('global_bot_activity_url', finalActivityUrl || '');
     const mobileChanged = input.isMobile !== undefined;
     return {
       ok: true,
-      status,
+      status: effectiveStatus,
       activityText,
       ...(mobileChanged
         ? {
@@ -642,5 +654,150 @@ export async function setPerGuildBotProfile(input: {
       error: `تعذر تحديث البروفايل في السيرفر: ${msg}`,
     };
   }
+}
+
+// ── Bot Self-Vision (Tiro sees his own Avatar, Banner & Visual Persona) ──────
+
+let cachedBotBannerUrl: string | null = null;
+let cachedBotBannerFetchedAt = 0;
+
+async function classifyDominantColorsAr(buf: Buffer): Promise<string> {
+  try {
+    const { channels, dominant } = await sharp(buf).stats();
+    const r = dominant?.r ?? Math.round(channels[0]?.mean ?? 128);
+    const g = dominant?.g ?? Math.round(channels[1]?.mean ?? 128);
+    const b = dominant?.b ?? Math.round(channels[2]?.mean ?? 128);
+    const brightness = (r * 299 + g * 587 + b * 114) / 1000;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const sat = max === 0 ? 0 : (max - min) / max;
+
+    const shade = brightness < 55 ? 'داكن جداً / أسود' : brightness < 110 ? 'غامق' : brightness > 205 ? 'أبيض / فاتح جداً' : 'متوسط الإضاءة';
+    let hueName = 'رمادي/محايد';
+    if (sat >= 0.18) {
+      if (r >= g && r >= b) hueName = g > b + 35 ? 'أصفر/ذهبي/برتقالي' : b > g + 20 ? 'وردي/أرجواني' : 'أحمر';
+      else if (g >= r && g >= b) hueName = b > r + 25 ? 'تركواز/سماوي' : 'أخضر';
+      else hueName = r > g + 25 ? 'بنفسجي' : 'أزرق';
+    }
+    return `${hueName} (${shade})`;
+  } catch {
+    return '';
+  }
+}
+
+export async function getBotSelfVisualProfile(params: {
+  client: Client;
+  guild?: Guild | null;
+  includeVisionBlocks?: boolean;
+}): Promise<{
+  summaryText: string;
+  blocks: ContentBlock[];
+  avatarUrl: string | null;
+  bannerUrl: string | null;
+}> {
+  const { client, guild, includeVisionBlocks } = params;
+  if (!client.user) {
+    return { summaryText: '', blocks: [], avatarUrl: null, bannerUrl: null };
+  }
+
+  const guildAvatar = guild?.members.me?.avatarURL({ size: 512, extension: 'png' }) || null;
+  const globalAvatar = client.user.displayAvatarURL({ size: 512, extension: 'png' }) || null;
+  const avatarUrl = guildAvatar || globalAvatar;
+
+  if (Date.now() - cachedBotBannerFetchedAt > 5 * 60_000) {
+    try {
+      const fetchedSelf = await client.user.fetch(true);
+      cachedBotBannerUrl = fetchedSelf.bannerURL({ size: 1024, extension: 'png' }) || null;
+    } catch {
+      cachedBotBannerUrl = client.user.bannerURL({ size: 1024, extension: 'png' }) || null;
+    }
+    cachedBotBannerFetchedAt = Date.now();
+  }
+  const bannerUrl = cachedBotBannerUrl;
+
+  const cacheKey = `${avatarUrl || 'none'}|${bannerUrl || 'none'}`;
+  const rawCache = getSetting('bot_self_visual_desc_cache') || '';
+  let parsedCache: { key?: string; desc?: string } = {};
+  try {
+    if (rawCache) parsedCache = JSON.parse(rawCache) as { key?: string; desc?: string };
+  } catch {
+    parsedCache = {};
+  }
+
+  const blocks: ContentBlock[] = [];
+  let avatarBuf: Buffer | null = null;
+  let bannerBuf: Buffer | null = null;
+
+  const needFetchBuffers = Boolean(includeVisionBlocks) || parsedCache.key !== cacheKey;
+  if (needFetchBuffers) {
+    const [aRes, bRes] = await Promise.all([
+      avatarUrl ? fetch(avatarUrl, { signal: AbortSignal.timeout(4500) }).catch(() => null) : Promise.resolve(null),
+      bannerUrl ? fetch(bannerUrl, { signal: AbortSignal.timeout(4500) }).catch(() => null) : Promise.resolve(null),
+    ]);
+    if (aRes?.ok) {
+      avatarBuf = Buffer.from(await aRes.arrayBuffer());
+    }
+    if (bRes?.ok) {
+      bannerBuf = Buffer.from(await bRes.arrayBuffer());
+    }
+  }
+
+  if (includeVisionBlocks) {
+    if (avatarBuf && avatarBuf.length > 0) {
+      blocks.push({
+        type: 'image',
+        mime_type: 'image/png',
+        data: avatarBuf.toString('base64'),
+      });
+    }
+    if (bannerBuf && bannerBuf.length > 0) {
+      blocks.push({
+        type: 'image',
+        mime_type: 'image/png',
+        data: bannerBuf.toString('base64'),
+      });
+    }
+  }
+
+  let visualDescription = parsedCache.key === cacheKey ? (parsedCache.desc || '') : '';
+  if (!visualDescription && (avatarBuf || bannerBuf)) {
+    const avTone = avatarBuf ? await classifyDominantColorsAr(avatarBuf) : '';
+    const bnTone = bannerBuf ? await classifyDominantColorsAr(bannerBuf) : '';
+    try {
+      const visionBlocks: ContentBlock[] = [];
+      if (avatarBuf) visionBlocks.push({ type: 'image', mime_type: 'image/png', data: avatarBuf.toString('base64') });
+      if (bannerBuf) visionBlocks.push({ type: 'image', mime_type: 'image/png', data: bannerBuf.toString('base64') });
+      visionBlocks.push({
+        type: 'text',
+        text: `Describe TIRO's own Discord profile appearance concisely in Arabic (2 short sentences max):
+1) Image 1 is TIRO's Avatar (dominant color signal: ${avTone || 'unknown'}): describe who/what is in the picture, main colors (e.g. black/white/blue/dark/light), vibe/style.
+2) ${bannerBuf ? `Image 2 is TIRO's Banner (dominant color signal: ${bnTone || 'unknown'}): describe the banner image & colors.` : 'No banner set.'}`,
+      });
+      const aiRes = await runUnifiedAi({
+        providerOrder: ['gemini', 'openai', 'grok'],
+        startGeminiModel: 'gemini-3.5-flash-lite',
+        thinking_level: 'low',
+        input: visionBlocks,
+        timeoutMs: 12_000,
+      });
+      const cleaned = stripLoneSurrogates(aiRes.output_text || '').replace(/\s+/g, ' ').trim();
+      if (cleaned) {
+        visualDescription = cleaned.slice(0, 420);
+        setSetting('bot_self_visual_desc_cache', JSON.stringify({ key: cacheKey, desc: visualDescription }));
+      }
+    } catch {
+      const fallbackParts = [
+        avTone ? `صورتي الشخصية يغلب عليها اللون ${avTone}` : '',
+        bnTone ? `والبنر يغلب عليه اللون ${bnTone}` : !bannerUrl ? 'ولا يوجد بنر موضوع حالياً' : '',
+      ].filter(Boolean);
+      visualDescription = fallbackParts.join('، ');
+    }
+  }
+
+  const summaryText = visualDescription
+    ? `\nBotSelfVisualIdentity (YOU CAN SEE YOUR OWN CURRENT AVATAR & BANNER — adopt their colors, character vibe & details naturally when asked about yourself, e.g. if your avatar/banner is black, white, anime, dark, cyberpunk, etc.):\n${visualDescription}${avatarUrl ? ` | AvatarSet=YES` : ''}${bannerUrl ? ` | BannerSet=YES` : ' | BannerSet=NO'}`
+    : '';
+
+  return { summaryText, blocks, avatarUrl, bannerUrl };
 }
 

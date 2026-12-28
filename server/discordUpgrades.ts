@@ -342,8 +342,20 @@ export function getPresenceMirrorConfig(): PresenceMirrorConfig {
   };
 }
 
-export function setPresenceMirrorTarget(targetUserId: string, guildId: string, enabled: boolean): void {
+export function setPresenceMirrorTarget(
+  targetUserId: string,
+  guildId: string,
+  enabled: boolean,
+  client?: Client | null
+): void {
   const now = new Date().toISOString();
+  const prevCfg = getPresenceMirrorConfig();
+  if (enabled && !prevCfg.enabled) {
+    const curStatus = getSetting('global_bot_status') || 'online';
+    const curAct = getSetting('global_bot_activity_text') || '';
+    setSetting('pre_mirror_bot_status', curStatus === 'invisible' ? 'online' : curStatus);
+    setSetting('pre_mirror_bot_activity', curAct);
+  }
   db.prepare(
     `INSERT INTO tiro_presence_mirror (id, target_user_id, guild_id, enabled, updated_at)
      VALUES (1, ?, ?, ?, ?)
@@ -353,21 +365,35 @@ export function setPresenceMirrorTarget(targetUserId: string, guildId: string, e
        enabled = excluded.enabled,
        updated_at = excluded.updated_at`
   ).run(targetUserId, guildId, enabled ? 1 : 0, now);
+
+  if (!enabled && client?.user && !isBotSleeping()) {
+    const restoreStatus = (getSetting('pre_mirror_bot_status') || 'online') as 'online' | 'idle' | 'dnd' | 'invisible';
+    const restoreAct = (getSetting('pre_mirror_bot_activity') || '').trim();
+    const safeStatus = restoreStatus === 'invisible' ? 'online' : restoreStatus;
+    try {
+      client.user.setPresence({
+        status: safeStatus,
+        activities: restoreAct ? [{ name: restoreAct, state: restoreAct, type: 4 }] : [],
+      });
+      setSetting('global_bot_status', safeStatus);
+      setSetting('global_bot_activity_text', restoreAct);
+    } catch {
+      // non-fatal
+    }
+  }
 }
 
-export function applyMirroredPresence(client: Client, presence: Presence | null | undefined): void {
-  if (!client.user || !presence || isBotSleeping()) return;
-  const cfg = getPresenceMirrorConfig();
-  if (!cfg.enabled || !cfg.targetUserId) return;
-  if (presence.userId !== cfg.targetUserId) return;
-
-  const rawStatus = presence.status;
+function applyRawStatusAndActivities(
+  client: Client,
+  rawStatus: string,
+  rawActivities: Presence['activities'] | null | undefined
+): { mappedStatus: 'online' | 'idle' | 'dnd' | 'invisible'; activityName: string | null } {
   const mappedStatus: 'online' | 'idle' | 'dnd' | 'invisible' =
     rawStatus === 'online' || rawStatus === 'idle' || rawStatus === 'dnd'
       ? rawStatus
       : 'invisible';
 
-  const activities = presence.activities
+  const activities = (rawActivities || [])
     .slice(0, 1)
     .map((a) => ({
       name: a.name || (a.state ?? ''),
@@ -378,14 +404,99 @@ export function applyMirroredPresence(client: Client, presence: Presence | null 
     .filter((a) => a.name);
 
   try {
-    client.user.setPresence({ status: mappedStatus, activities });
+    // Note: setting status to 'invisible' only changes Discord appearance;
+    // isBotSleeping() stays false so Tiro keeps chatting and replying normally!
+    client.user?.setPresence({ status: mappedStatus, activities });
     setSetting('global_bot_status', mappedStatus);
-    if (activities[0]?.name) {
-      setSetting('global_bot_activity_text', activities[0].name.slice(0, 128));
-    }
+    setSetting('global_bot_activity_text', activities[0]?.name ? activities[0].name.slice(0, 128) : '');
   } catch {
     // non-fatal
   }
+  return { mappedStatus, activityName: activities[0]?.name || null };
+}
+
+export function applyMirroredPresence(client: Client, presence: Presence | null | undefined): void {
+  if (!client.user || !presence || isBotSleeping()) return;
+  const cfg = getPresenceMirrorConfig();
+  if (!cfg.enabled || !cfg.targetUserId) return;
+  if (presence.userId !== cfg.targetUserId) return;
+
+  applyRawStatusAndActivities(client, presence.status, presence.activities);
+}
+
+export async function syncMirroredPresenceNow(client: Client): Promise<{
+  ok: boolean;
+  synced: boolean;
+  targetUserId?: string;
+  mappedStatus?: 'online' | 'idle' | 'dnd' | 'invisible';
+  activityName?: string | null;
+}> {
+  const cfg = getPresenceMirrorConfig();
+  if (!cfg.enabled || !cfg.targetUserId || !client.user || isBotSleeping()) {
+    return { ok: true, synced: false };
+  }
+
+  let matchedPresence: Presence | null = null;
+  let memberFoundInAnyGuild = false;
+
+  const guildsToCheck = Array.from(client.guilds.cache.values()).sort((a, b) =>
+    a.id === cfg.guildId ? -1 : b.id === cfg.guildId ? 1 : 0
+  );
+
+  for (const guild of guildsToCheck) {
+    const cachedPresence = guild.presences.cache.get(cfg.targetUserId);
+    if (cachedPresence) {
+      matchedPresence = cachedPresence;
+      memberFoundInAnyGuild = true;
+      break;
+    }
+    const cachedMember = guild.members.cache.get(cfg.targetUserId);
+    if (cachedMember) {
+      memberFoundInAnyGuild = true;
+      if (cachedMember.presence) {
+        matchedPresence = cachedMember.presence;
+        break;
+      }
+    }
+  }
+
+  if (!matchedPresence) {
+    for (const guild of guildsToCheck.slice(0, 4)) {
+      const fetched = await guild.members.fetch({ user: cfg.targetUserId, force: false }).catch(() => null);
+      if (fetched) {
+        memberFoundInAnyGuild = true;
+        if (fetched.presence) {
+          matchedPresence = fetched.presence;
+          break;
+        }
+      }
+    }
+  }
+
+  if (matchedPresence) {
+    const applied = applyRawStatusAndActivities(client, matchedPresence.status, matchedPresence.activities);
+    return {
+      ok: true,
+      synced: true,
+      targetUserId: cfg.targetUserId,
+      mappedStatus: applied.mappedStatus,
+      activityName: applied.activityName,
+    };
+  }
+
+  if (memberFoundInAnyGuild) {
+    // User is in a shared guild with no active presence -> Discord reports them as offline
+    const applied = applyRawStatusAndActivities(client, 'offline', []);
+    return {
+      ok: true,
+      synced: true,
+      targetUserId: cfg.targetUserId,
+      mappedStatus: applied.mappedStatus,
+      activityName: null,
+    };
+  }
+
+  return { ok: true, synced: false, targetUserId: cfg.targetUserId };
 }
 
 // ── 5. Auto-Ban Trap Channels ────────────────────────────────────────────────

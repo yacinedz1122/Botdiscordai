@@ -121,6 +121,55 @@ export function addCoins(userId: string, username: string, amount: number): Wall
   };
 }
 
+export function formatDurationHmsAr(ms: number): string {
+  const safe = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = safe % 60;
+  const parts: string[] = [];
+  if (hours > 0) parts.push(`${hours} ساعة`);
+  if (minutes > 0 || hours > 0) parts.push(`${minutes} دقيقة`);
+  parts.push(`${seconds} ثانية`);
+  return parts.join(' و ');
+}
+
+export function getUserEconomyStatus(
+  userId: string,
+  username: string,
+  guildId?: string | null
+): {
+  balance: number;
+  currencyName: string;
+  rankTitle: string;
+  canClaimDaily: boolean;
+  dailyRemainingMs: number;
+  dailyRemainingFormatted: string;
+  streak: number;
+  dailyRewardAmount: number;
+} {
+  const cfg = getServerCurrencyConfig(guildId);
+  const wallet = getUserWallet(userId, username);
+  const nowMs = Date.now();
+  const row = db
+    .prepare('SELECT last_claimed_at, streak FROM tiro_daily_claims WHERE user_id = ?')
+    .get(userId) as { last_claimed_at: number; streak: number } | undefined;
+
+  const elapsed = row ? nowMs - row.last_claimed_at : DAILY_COOLDOWN_MS + 1;
+  const canClaimDaily = !row || elapsed >= DAILY_COOLDOWN_MS;
+  const dailyRemainingMs = canClaimDaily ? 0 : Math.max(0, DAILY_COOLDOWN_MS - elapsed);
+
+  return {
+    balance: wallet.balance,
+    currencyName: cfg.currencyName,
+    rankTitle: wallet.rank_title,
+    canClaimDaily,
+    dailyRemainingMs,
+    dailyRemainingFormatted: canClaimDaily ? 'جاهزة للاستلام الآن' : formatDurationHmsAr(dailyRemainingMs),
+    streak: row?.streak || 0,
+    dailyRewardAmount: cfg.dailyAmount,
+  };
+}
+
 export function claimDailyReward(
   userId: string,
   username: string,
@@ -132,6 +181,7 @@ export function claimDailyReward(
   newBalance?: number;
   currencyName: string;
   remainingMs?: number;
+  remainingFormatted?: string;
   error?: string;
 } {
   const cfg = getServerCurrencyConfig(guildId);
@@ -142,13 +192,13 @@ export function claimDailyReward(
 
   if (row && nowMs - row.last_claimed_at < DAILY_COOLDOWN_MS) {
     const remainingMs = DAILY_COOLDOWN_MS - (nowMs - row.last_claimed_at);
-    const hours = Math.floor(remainingMs / 3_600_000);
-    const minutes = Math.floor((remainingMs % 3_600_000) / 60_000);
+    const remainingFormatted = formatDurationHmsAr(remainingMs);
     return {
       ok: false,
       currencyName: cfg.currencyName,
       remainingMs,
-      error: `أخذت مكافأتك اليومية بالفعل! تقدر تطلبها مرة ثانية بعد **${hours} ساعة و ${minutes} دقيقة** (مرة واحدة فقط كل 24 ساعة ولا يمكن استلامها بالطلب أو التوسل).`,
+      remainingFormatted,
+      error: `انت استلمت المكافأة اليومية بالفعل! انتظر **${remainingFormatted}** قبل ما تقدر تستلمها مرة ثانية.`,
     };
   }
 

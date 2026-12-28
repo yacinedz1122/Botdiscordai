@@ -19,12 +19,33 @@ import {
 import vm from 'node:vm';
 import {
   finishServerBuildTrack,
+  fuzzyFindDiscordUsers,
+  getPresenceMirrorConfig,
   isServerBuildAborted,
   matchSilenceCommand,
   matchUnsilenceCommand,
+  setPresenceMirrorTarget,
   setVoiceSilenced,
   startServerBuildTrack,
+  syncMirroredPresenceNow,
 } from './discordUpgrades.ts';
+import {
+  activateCountdownChoice,
+  buildCountdownChoiceRows,
+  buildCountdownPromptEmbed,
+  buildRunningCountdownEmbed,
+  buildRunningCountdownRows,
+  createAwaitingCountdown,
+  formatCountdownParts,
+  getCountdownById,
+  getPendingCountdownForUserInChannel,
+  listCountdownsForScope,
+  parseCountdownChoiceFromText,
+  registerCountdownCustomActionRunner,
+  resolveCountdownTarget,
+  stopCountdownById,
+  type CountdownNotifyMode,
+} from './discordCountdowns.ts';
 import { askStarViceAssistant, formatGeminiError } from './aiEngine.ts';
 import { generateCustomVideoMp4, type VideoAspect } from './discordVideoStudio.ts';
 import { launchPhotoshopThumbnailJob } from './photoshopRoutes.ts';
@@ -281,6 +302,7 @@ import {
 } from './discordStudio.ts';
 import {
   getBotMasterInfo,
+  getBotSelfVisualProfile,
   isCallerBotMaster,
   redactPrivateEmails,
   resolveImageBufferFromSource,
@@ -405,6 +427,15 @@ import {
   listGuildStickers,
   searchWebSoundboardSounds,
 } from './discordMediaAssets.ts';
+import { claimDailyReward, getUserEconomyStatus } from './discordEconomy.ts';
+import {
+  formatGuildMembersActivitiesContext,
+  getLiveUserActivitySummary,
+} from './discordPresenceCheckin.ts';
+import {
+  findEvidenceMessagesForScreenshot,
+  renderDiscordMessagesScreenshotPng,
+} from './discordScreenshots.ts';
 
 const lastEmailListCache = new Map<
   string,
@@ -641,6 +672,7 @@ export interface DiscordAgentResponse {
   embeds: EmbedBuilder[];
   privateDmMessages: string[];
   privateDmEmbeds?: EmbedBuilder[];
+  privateDmFiles?: Array<{ attachment: Buffer; name: string }>;
   files?: Array<{ attachment: Buffer; name: string }>;
   components?: ActionRowBuilder<ButtonBuilder>[];
   allowedMentionUserIds?: string[];
@@ -651,11 +683,20 @@ export interface DiscordAgentResponse {
 
 interface DiscordToolExtras {
   files: Array<{ attachment: Buffer; name: string }>;
+  privateDmFiles: Array<{ attachment: Buffer; name: string }>;
   components: ActionRowBuilder<ButtonBuilder>[];
   allowedMentionUserIds: string[];
   replyToMessageId?: string;
   alreadyPostedToCurrentChannel?: boolean;
   currentChannelDeleted?: boolean;
+}
+
+function detectDeliverToDmIntent(rawText: string): boolean {
+  const t = String(rawText || '').trim();
+  if (!t) return false;
+  return /(?:ارسل\s*(?:لي|ه|ها|هم|ياها|ياه|ها\s*لي)?|ابعت\s*(?:لي|ه|ها|هم|ياها)?|ابعث\s*(?:لي|ه|ها)?|دز\s*(?:لي|ه|ها)?|حط\s*(?:ها|ه|لي)?|سيف\s*(?:لي)?|اعطيني\s*(?:ياها)?|وري\s*ني\s*(?:ياها)?|send\s*(?:it|them|this|to\s*me)?)\s*(?:على|ع|في|ف|ب|لـ?|to|in|on)?\s*(?:الخاص|خاص|الـ?\s*dm|my\s+dm|dms|private)/i.test(
+    t
+  ) || /(?:ف\s*الخاص|في\s*الخاص|بالخاص|ع\s*الخاص|على\s*الخاص|عالخاص|in\s+(?:my\s+)?dm)\b/i.test(t);
 }
 
 function getAppBaseUrl(): string {
@@ -852,17 +893,26 @@ async function sendPrivateDm(
   client: Client,
   userId: string,
   text?: string,
-  embeds?: EmbedBuilder[]
+  embeds?: EmbedBuilder[],
+  files?: Array<{ attachment: Buffer; name: string }>
 ): Promise<boolean> {
   try {
     const user = await client.users.fetch(userId);
     const dm = await user.createDM();
-    if (embeds && embeds.length > 0) {
-      for (let i = 0; i < embeds.length; i += 10) {
-        const chunk = embeds.slice(i, i + 10);
+    const hasEmbeds = Boolean(embeds && embeds.length > 0);
+    const hasFiles = Boolean(files && files.length > 0);
+
+    if (hasEmbeds || hasFiles) {
+      const embedCount = embeds?.length || 0;
+      const fileCount = files?.length || 0;
+      const batches = Math.max(Math.ceil(embedCount / 10), Math.ceil(fileCount / 10), 1);
+      for (let i = 0; i < batches; i++) {
+        const embChunk = embeds ? embeds.slice(i * 10, (i + 1) * 10) : [];
+        const fileChunk = files ? files.slice(i * 10, (i + 1) * 10) : [];
         await dm.send({
           ...(i === 0 && text ? { content: text.slice(0, 1950) } : {}),
-          embeds: chunk,
+          ...(embChunk.length > 0 ? { embeds: embChunk } : {}),
+          ...(fileChunk.length > 0 ? { files: fileChunk } : {}),
           allowedMentions: { parse: [] },
         });
       }
@@ -2312,11 +2362,24 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'get_user_avatar_banner',
     description:
-      'Fetch a mentioned user high-resolution avatar (global + server) and profile banner image to display in Discord.',
+      'Fetch ONLY what was explicitly requested (avatar ONLY, banner ONLY, or both ONLY if explicitly asked for both) and send it DIRECTLY as a clean image attachment (NO embed card by default, and NEVER bundle the banner when only the photo/avatar was requested, and vice-versa!). CRITICAL: DO NOT call this tool if the user is merely talking/commenting about a banner or picture without requesting to get/see/download/send one! Supports deliverToDm=true when user asks to receive it in Private DM ("في الخاص").',
     parameters: {
       type: 'object',
       properties: {
-        targetUserId: { type: 'string', description: 'Mentioned user ID, or omit for caller' },
+        targetUserId: { type: 'string', description: 'Target user mention, name, or ID (or omit for caller)' },
+        target: {
+          type: 'string',
+          enum: ['avatar', 'banner', 'both'],
+          description: 'What was specifically asked for: "avatar" (صورة فقط), "banner" (بنر فقط), or "both" (ONLY if both were requested).',
+        },
+        useEmbed: {
+          type: 'boolean',
+          description: 'Defaults to FALSE — sends the image directly with NO embed box. Set true ONLY if user explicitly asked for an embed.',
+        },
+        deliverToDm: {
+          type: 'boolean',
+          description: 'Set true if caller asked to send it to their Private DM ("في الخاص").',
+        },
       },
     },
   },
@@ -2690,6 +2753,10 @@ const BOT_TOOLS = [
           type: 'boolean',
           description: 'Set true if user asks to create an image AND set it as the server icon.',
         },
+        deliverToDm: {
+          type: 'boolean',
+          description: 'Set true if user asked to send the generated image/thumbnail directly to their Private DM ("في الخاص").',
+        },
         channelNameOrId: { type: 'string', description: 'Optional target channel to post the generated image into.' },
       },
       required: ['prompt'],
@@ -2785,11 +2852,11 @@ const BOT_TOOLS = [
         activityType: {
           type: 'string',
           enum: ['playing', 'streaming', 'watching', 'listening', 'competing', 'custom'],
-          description: 'Activity type: streaming (بث مباشر تويتش), watching (واتشينغ / يشاهد قناة أو فيديو), playing (يلعب), listening (يستمع), custom (حالة مخصصة).',
+          description: 'Activity type: streaming (بث مباشر / ستريمينق — turns Discord status icon PURPLE / بنفسجي), watching (واتشينغ / يشاهد قناة أو فيديو), playing (يلعب), listening (يستمع), custom (حالة مخصصة).',
         },
         activityUrl: {
           type: 'string',
-          description: 'Direct Twitch stream or channel URL (e.g. https://www.twitch.tv/username) when setting streaming or watching presence.',
+          description: 'Direct Twitch stream or channel URL (e.g. https://www.twitch.tv/starvice) when setting streaming or watching presence (optional for streaming — defaults cleanly).',
         },
         isMobile: {
           type: 'boolean',
@@ -3555,6 +3622,56 @@ const BOT_TOOLS = [
   },
   {
     type: 'function' as const,
+    name: 'manage_live_countdown',
+    description:
+      'Create, configure, list, or stop a LIVE updating web-synced countdown timer (e.g. Ramadan, Eid, New Year, website event, or custom duration/date) showing months, days, hours, minutes, and seconds. IMPORTANT: On action="create", ALWAYS present the pre-start interactive prompt asking the user BEFORE ticking if they want a Private DM alert, @everyone mention, channel ping, custom action, or no notification!',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['create', 'set_choice', 'list', 'stop'],
+          description: 'Use "create" when asked for a countdown; "set_choice" when user answers how to notify on finish; "list" or "stop".',
+        },
+        title: { type: 'string', description: 'Display title for the countdown (e.g. "شهر رمضان المبارك").' },
+        targetText: {
+          type: 'string',
+          description: 'Event name ("رمضان", "عيد الفطر"), relative duration ("بعد 10 دقائق"), or target ISO/YYYY-MM-DD date.',
+        },
+        sourceUrl: { type: 'string', description: 'Optional website URL to fetch/track countdown date from.' },
+        countdownId: { type: 'string', description: 'Countdown ID for set_choice or stop.' },
+        notifyMode: {
+          type: 'string',
+          enum: ['dm', 'everyone', 'channel_ping', 'custom_action', 'none'],
+          description: 'Completion mode (only for set_choice).',
+        },
+        customActionPrompt: {
+          type: 'string',
+          description: 'When notifyMode="custom_action", the exact action Tiro should run when the countdown ends.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'mirror_user_presence',
+    description:
+      'Mirror/copy another Discord user live status (online, idle, dnd, or offline/invisible) and current activity in real time ("قلد حالة شخص", "خلي حالتك مثل فلان", "وقف تقليد الحالة"). Even when mirrored as offline/invisible, Tiro keeps chatting normally!',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['enable', 'disable', 'status'] },
+        targetUserQuery: {
+          type: 'string',
+          description: 'Target user @mention, user ID, username, or nickname.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
     name: 'configure_auto_join_rules',
     description:
       'Configure automatic actions when a new member joins the server: assign existing role(s), auto-create a personal role named after the member, and/or auto-create a private text/voice channel visible ONLY to that member (and optional staff role).',
@@ -4201,6 +4318,10 @@ const BOT_TOOLS = [
           enum: ['standard', 'large'],
           description: 'Set "large" for big multi-system 3D/tactical/RPG games (e.g., CS 1.6 style 3D FPS with maps, weapons, bot squad, buy menu, HUD, audio).',
         },
+        deliverToDm: {
+          type: 'boolean',
+          description: 'Set true when user asked to send the finished game/app/file to their Private DM ("في الخاص").',
+        },
       },
       required: ['prompt', 'kind'],
     },
@@ -4314,6 +4435,67 @@ const BOT_TOOLS = [
       required: [],
     },
   },
+  {
+    type: 'function' as const,
+    name: 'capture_chat_proof_screenshot',
+    description:
+      'Render a realistic Discord dark-mode PNG screenshot of real chat message(s) (including current channel messages AND deleted/edited history logs!) as visual evidence! Call whenever someone denies saying something ("أنا ما قلت هيك", "اثبت لي", "كذاب") OR explicitly asks for a screenshot/proof in chat, DM, or the log channel ("سوي سكرين شوت", "صورة في اللوق أو الشات", "دليل بالصورة").',
+    parameters: {
+      type: 'object',
+      properties: {
+        targetUserQuery: {
+          type: 'string',
+          description: 'Name, @mention, or ID of the user whose message(s) to screenshot.',
+        },
+        keyword: {
+          type: 'string',
+          description: 'Specific word or phrase from the denied/target message to highlight.',
+        },
+        messageId: {
+          type: 'string',
+          description: 'Specific message ID if known (e.g. replied-to message).',
+        },
+        channelNameOrId: {
+          type: 'string',
+          description: 'Optional room name/ID to capture from (defaults to current channel).',
+        },
+        sendToLogChannel: {
+          type: 'boolean',
+          description: 'Set true to also send this proof screenshot PNG directly into the server log channel ("في اللوق").',
+        },
+        deliverToDm: {
+          type: 'boolean',
+          description: 'Set true to send the screenshot PNG to the caller Private DM ("في الخاص").',
+        },
+        limit: {
+          type: 'number',
+          description: 'Number of surrounding context messages to include (1-6, default 3).',
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'check_user_economy_or_daily',
+    description:
+      'Check a user live balance/coins/rank and exact remaining /daily (/dily) cooldown (hours, minutes, seconds), OR attempt to claim /daily when asked in natural chat.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['status', 'claim_daily', 'balance'],
+          description: '"status" or "balance" to inspect balance & /daily wait time; "claim_daily" to claim /daily reward.',
+        },
+        targetUserQuery: {
+          type: 'string',
+          description: 'Optional user mention/name/ID (omit for caller).',
+        },
+      },
+      required: ['action'],
+    },
+  },
 ];
 
 function pickDefaultTextChannelInGuild(
@@ -4344,7 +4526,7 @@ async function executeDiscordTool(
   embeds: EmbedBuilder[],
   privateDmMessages: string[],
   privateDmEmbeds: EmbedBuilder[] = [],
-  extras: DiscordToolExtras = { files: [], components: [], allowedMentionUserIds: [] }
+  extras: DiscordToolExtras = { files: [], privateDmFiles: [], components: [], allowedMentionUserIds: [] }
 ): Promise<Record<string, unknown>> {
   const guild = ctx.guild;
   const member = ctx.callerMember;
@@ -6349,6 +6531,7 @@ async function executeDiscordTool(
           });
         }
 
+        const liveAct = getLiveUserActivitySummary(ctx.client, targetId);
         const embed = new EmbedBuilder()
           .setColor(p.accentColorHex ? parseEmbedColor(p.accentColorHex) : 0x8b5cf6)
           .setTitle(p.nickname || p.globalName || p.username)
@@ -6357,6 +6540,7 @@ async function executeDiscordTool(
             { name: 'المعرف', value: `@${p.username} (\`${p.id}\`)`, inline: true },
             { name: 'تاريخ إنشاء الحساب', value: p.accountCreatedAt, inline: true },
             ...(p.joinedServerAt ? [{ name: 'انضم للسيرفر', value: p.joinedServerAt, inline: true }] : []),
+            ...(liveAct && liveAct.labelAr ? [{ name: 'النشاط الحالي', value: liveAct.labelAr, inline: true }] : []),
             ...(p.roles.length > 0 ? [{ name: `الرتب (${p.roles.length})`, value: p.roles.slice(0, 10).join('، '), inline: false }] : []),
             ...(p.bio ? [{ name: 'البايو', value: p.bio.slice(0, 1000), inline: false }] : []),
             ...(savedFacts.length > 0
@@ -6369,6 +6553,7 @@ async function executeDiscordTool(
         return {
           ok: true,
           profile: p,
+          liveActivity: liveAct,
           savedFacts: savedFacts.map((f) => ({ id: f.id, key: f.fact_key, value: f.fact_value })),
           visualTarget,
           visualCommentary,
@@ -7699,37 +7884,98 @@ async function executeDiscordTool(
         const user = await ctx.client.users.fetch(targetId, { force: true });
         const guildMember = guild ? await guild.members.fetch(targetId).catch(() => null) : null;
 
+        const qText = ctx.originalQuery || '';
+        let targetKind: 'avatar' | 'banner' | 'both' =
+          args.target === 'avatar' || args.target === 'banner' || args.target === 'both'
+            ? args.target
+            : 'avatar';
+        if (!args.target) {
+          const askedBanner = /(?:بنر|بانر|غلاف|banner)/i.test(qText);
+          const askedAvatar = /(?:صور(?:ة|ه)|افاتار|أفاتار|بروفايل|avatar|pfp|icon|pic)/i.test(qText);
+          if (askedBanner && askedAvatar) targetKind = 'both';
+          else if (askedBanner) targetKind = 'banner';
+          else targetKind = 'avatar';
+        }
+
+        const useEmbed = args.useEmbed === true;
+        const deliverToDm =
+          args.deliverToDm === true || detectDeliverToDmIntent(ctx.originalQuery || '');
+
         const globalAvatar = user.displayAvatarURL({ size: 1024, extension: 'png' });
         const serverAvatar = guildMember?.avatarURL({ size: 1024, extension: 'png' });
+        const bestAvatarUrl = serverAvatar || globalAvatar;
         const bannerUrl = user.bannerURL({ size: 1024, extension: 'png' });
 
-        const avatarEmbed = new EmbedBuilder()
-          .setColor(user.accentColor || 0x9333ea)
-          .setTitle(`🖼️ صورة الحساب — ${user.globalName || user.username}`)
-          .setImage(serverAvatar || globalAvatar)
-          .setDescription(
-            [
-              `[رابط الصورة العالمية (Global Avatar)](${globalAvatar})`,
-              ...(serverAvatar ? [`[رابط صورة السيرفر (Server Avatar)](${serverAvatar})`] : []),
-              ...(bannerUrl ? [`[رابط البنر الكامل (Profile Banner)](${bannerUrl})`] : ['ℹ️ هذا المستخدم لا يضع بنراً (Banner) حالياً في حسابه.']),
-            ].join('\n')
-          );
-        embeds.push(avatarEmbed);
+        if (targetKind === 'banner' && !bannerUrl) {
+          return {
+            ok: false,
+            error: `المستخدم **${user.globalName || user.username}** ما عنده بنر (Banner) في حسابه حالياً.`,
+          };
+        }
 
-        if (bannerUrl) {
-          const bannerEmbed = new EmbedBuilder()
-            .setColor(user.accentColor || 0x9333ea)
-            .setTitle(`🎨 البنر الشخصي — ${user.globalName || user.username}`)
-            .setImage(bannerUrl);
-          embeds.push(bannerEmbed);
+        const fetchImageFile = async (url: string, baseName: string) => {
+          const resp = await fetch(url, { signal: AbortSignal.timeout(10_000) }).catch(() => null);
+          if (!resp?.ok) return null;
+          const buf = Buffer.from(await resp.arrayBuffer());
+          const ct = (resp.headers.get('content-type') || '').toLowerCase();
+          const ext = url.includes('.gif') || ct.includes('gif') ? 'gif' : 'png';
+          return { attachment: buf, name: `${baseName}.${ext}` };
+        };
+
+        const sentFiles: Array<{ attachment: Buffer; name: string }> = [];
+        if (targetKind === 'avatar' || targetKind === 'both') {
+          const avFile = await fetchImageFile(bestAvatarUrl, `avatar_${user.username.replace(/[^a-z0-9_-]/gi, '') || user.id}`);
+          if (avFile) sentFiles.push(avFile);
+        }
+        if ((targetKind === 'banner' || targetKind === 'both') && bannerUrl) {
+          const bnFile = await fetchImageFile(bannerUrl, `banner_${user.username.replace(/[^a-z0-9_-]/gi, '') || user.id}`);
+          if (bnFile) sentFiles.push(bnFile);
+        }
+
+        if (useEmbed) {
+          if (targetKind === 'avatar' || targetKind === 'both') {
+            embeds.push(
+              new EmbedBuilder()
+                .setColor(user.accentColor || 0x9333ea)
+                .setTitle(`🖼️ صورة الحساب — ${user.globalName || user.username}`)
+                .setImage(bestAvatarUrl)
+            );
+          }
+          if ((targetKind === 'banner' || targetKind === 'both') && bannerUrl) {
+            embeds.push(
+              new EmbedBuilder()
+                .setColor(user.accentColor || 0x9333ea)
+                .setTitle(`🎨 البنر الشخصي — ${user.globalName || user.username}`)
+                .setImage(bannerUrl)
+            );
+          }
+        } else {
+          if (deliverToDm && !ctx.isDm) {
+            for (const f of sentFiles) extras.privateDmFiles.push(f);
+            privateDmMessages.push(
+              targetKind === 'banner'
+                ? `🎨 تفضل بنر **${user.globalName || user.username}**:`
+                : targetKind === 'both'
+                  ? `🖼️ تفضل صورة وبنر **${user.globalName || user.username}**:`
+                  : `🖼️ تفضل صورة **${user.globalName || user.username}**:`
+            );
+          } else {
+            for (const f of sentFiles) extras.files.push(f);
+          }
         }
 
         return {
           ok: true,
+          target: targetKind,
+          directImage: !useEmbed,
+          deliveredToDm: Boolean(deliverToDm && !ctx.isDm),
           username: user.tag,
-          globalAvatar,
-          serverAvatar: serverAvatar || null,
-          bannerUrl: bannerUrl || null,
+          displayName: user.globalName || user.username,
+          avatarAttached: targetKind === 'avatar' || targetKind === 'both',
+          bannerAttached: (targetKind === 'banner' || targetKind === 'both') && Boolean(bannerUrl),
+          hasBanner: Boolean(bannerUrl),
+          avatarUrl: targetKind !== 'banner' ? bestAvatarUrl : undefined,
+          bannerUrl: targetKind !== 'avatar' ? bannerUrl || null : undefined,
         };
       }
 
@@ -9832,9 +10078,12 @@ async function executeDiscordTool(
           (Boolean(preset && /^(?:thumbnail|youtube|yt|yt_thumb|صورة\s*مصغرة|مصغرة|ثامبنيل|يوتيوب|بنر\s*يوتيوب)$/i.test(preset)) ||
             /(?:صورة\s*مصغرة|صوره\s*مصغره|ثامبنيل|ثمنيل|ثمبنيل|\bthumbnail\b|\byt\s*thumb\b)/i.test(prompt));
 
+        const deliverToDm =
+          args.deliverToDm === true || detectDeliverToDmIntent(ctx.originalQuery || '');
+
         if (isThumbnailRequest) {
-          let targetChId = ctx.channel?.id || '';
-          if (guild) {
+          let targetChId = deliverToDm ? `dm:${ctx.callerId}` : ctx.channel?.id || `dm:${ctx.callerId}`;
+          if (!deliverToDm && guild) {
             const resolvedThumbCh = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, {
               requireText: true,
             });
@@ -9848,6 +10097,8 @@ async function executeDiscordTool(
             useAiBackground: false,
             discordChannelId: targetChId,
             sendToDiscord: Boolean(targetChId),
+            deliverToDm,
+            dmUserId: ctx.callerId,
           });
           const rawBase =
             process.env.RENDER_EXTERNAL_URL ||
@@ -9857,10 +10108,13 @@ async function executeDiscordTool(
           return {
             ok: true,
             routedToPhotoshop: true,
+            deliveredToDm: deliverToDm,
             jobId,
             watchUrl,
             targetChannelId: targetChId || undefined,
-            note: 'بدأ تيرو تصميم الصورة المصغرة داخل استوديو الفوتوشوب طبقة بطبقة (جلب الصور من الويب ← إزالة الخلفية مباشرة ← المؤثرات والخط والنص ← مقارنة يوتيوب). سيتم إرسال النسخة النهائية هنا تلقائياً عند الانتهاء!',
+            note: deliverToDm
+              ? 'بدأ تيرو تصميم الصورة المصغرة داخل استوديو الفوتوشوب وسيتم إرسال النتيجة النهائية مباشرة إلى الخاص عند الانتهاء!'
+              : 'بدأ تيرو تصميم الصورة المصغرة داخل استوديو الفوتوشوب طبقة بطبقة (جلب الصور من الويب ← إزالة الخلفية مباشرة ← المؤثرات والخط والنص ← مقارنة يوتيوب). سيتم إرسال النسخة النهائية هنا تلقائياً عند الانتهاء!',
           };
         }
 
@@ -9896,6 +10150,24 @@ async function executeDiscordTool(
             await guild.setIcon(art.buffer, `AI icon by ${ctx.callerUsername}`);
             iconApplied = true;
           }
+        }
+
+        if (deliverToDm && !ctx.isDm) {
+          extras.privateDmFiles.push({ attachment: art.buffer, name: art.filename });
+          privateDmMessages.push(`🎨 تفضل التصميم المطلوب: **${prompt.slice(0, 140)}**`);
+          return {
+            ok: true,
+            deliveredToDm: true,
+            generatedFilename: art.filename,
+            width: art.width,
+            height: art.height,
+            preset: art.preset,
+            transparent: Boolean(art.transparent),
+            directImage: !useEmbed,
+            provider: gen.provider,
+            iconApplied,
+            iconNote: iconNote || undefined,
+          };
         }
 
         let targetCh: ReturnType<typeof smartFindChannel> = null;
@@ -10218,24 +10490,35 @@ async function executeDiscordTool(
           changes.push(bioVal ? `تم تحديث بايو البوت في ديسكورد إلى "${bioVal}"` : 'تم مسح بايو البوت');
         }
 
+        const asksStreamingPurple = /(?:ستريمينق|ستريمنق|بنفسجي|بث\s*مباشر|streaming|purple)/i.test(
+          ctx.originalQuery || ''
+        );
+        const resolvedActivityType =
+          typeof args.activityType === 'string'
+            ? (args.activityType as BotActivityKind)
+            : asksStreamingPurple
+              ? 'streaming'
+              : undefined;
+        const resolvedStatus =
+          resolvedActivityType === 'streaming'
+            ? 'online'
+            : typeof args.botStatus === 'string'
+              ? (args.botStatus as BotPresenceStatus)
+              : undefined;
+
         const hasPresenceChange =
           typeof args.botStatus === 'string' ||
           typeof args.activityText === 'string' ||
           typeof args.activityType === 'string' ||
           typeof args.activityUrl === 'string' ||
-          typeof args.isMobile === 'boolean';
+          typeof args.isMobile === 'boolean' ||
+          asksStreamingPurple;
         if (hasPresenceChange) {
           const presRes = setGlobalBotPresence({
-            status:
-              typeof args.botStatus === 'string'
-                ? (args.botStatus as BotPresenceStatus)
-                : undefined,
+            status: resolvedStatus,
             activityText:
               typeof args.activityText === 'string' ? args.activityText : undefined,
-            activityType:
-              typeof args.activityType === 'string'
-                ? (args.activityType as BotActivityKind)
-                : undefined,
+            activityType: resolvedActivityType,
             activityUrl:
               typeof args.activityUrl === 'string' ? args.activityUrl : undefined,
             isMobile:
@@ -10249,7 +10532,7 @@ async function executeDiscordTool(
                 : ' + تعطيل وضع الهاتف (كمبيوتر)'
               : '';
           changes.push(
-            `تم تحديث حالة البوت إلى ${presRes.status}${presRes.activityText ? ` (${presRes.activityText})` : ''}${mobileNote}`
+            `تم تحديث حالة البوت إلى ${resolvedActivityType === 'streaming' ? 'Streaming (الشعار البنفسجي 🟣)' : presRes.status}${presRes.activityText ? ` (${presRes.activityText})` : ''}${mobileNote}`
           );
         }
 
@@ -12206,6 +12489,218 @@ async function executeDiscordTool(
         return { ok: true, ...getIslamicEventsCountdown() };
       }
 
+      case 'manage_live_countdown': {
+        const act = String(args.action || 'create');
+        const chId = ctx.channel?.id || ctx.callerId;
+        const gId = guild?.id || '';
+
+        if (act === 'list') {
+          const rows = listCountdownsForScope(gId, chId);
+          return {
+            ok: true,
+            count: rows.length,
+            countdowns: rows.map((r) => ({
+              id: r.id,
+              title: r.title,
+              status: r.status,
+              notifyMode: r.notify_mode,
+              targetIso: r.target_iso,
+              remaining: formatCountdownParts(r.target_iso),
+              sourceUrl: r.source_url,
+            })),
+          };
+        }
+
+        if (act === 'stop') {
+          const targetId = String(args.countdownId || '').trim();
+          let row = targetId ? getCountdownById(targetId) : null;
+          if (!row) {
+            row =
+              listCountdownsForScope(gId, chId).find(
+                (r) => r.owner_id === ctx.callerId || isCallerBotMaster(ctx.callerId, ctx.callerUsername)
+              ) || null;
+          }
+          if (!row) return { ok: false, error: 'لا يوجد عدّاد نشط لإيقافه.' };
+          const isAllowed =
+            row.owner_id === ctx.callerId ||
+            isCallerBotMaster(ctx.callerId, ctx.callerUsername) ||
+            Boolean(member?.permissions.has(PermissionFlagsBits.Administrator));
+          if (!isAllowed) return { ok: false, error: 'هذا العدّاد يخص شخصاً آخر.' };
+          stopCountdownById(row.id);
+          return { ok: true, stoppedId: row.id, title: row.title };
+        }
+
+        if (act === 'set_choice') {
+          const pending =
+            (typeof args.countdownId === 'string' && args.countdownId.trim()
+              ? getCountdownById(args.countdownId.trim())
+              : null) || getPendingCountdownForUserInChannel(chId, ctx.callerId);
+          if (!pending) {
+            return { ok: false, error: 'لا يوجد عدّاد ينتظر اختيارك حالياً في هذه القناة.' };
+          }
+          const mode = (String(args.notifyMode || 'none') as CountdownNotifyMode) || 'none';
+          const customPrompt = String(args.customActionPrompt || '').trim();
+          const updated = activateCountdownChoice(pending.id, mode, customPrompt);
+          if (!updated) return { ok: false, error: 'تعذر تفعيل العدّاد.' };
+
+          let editedExisting = false;
+          if (updated.message_id && updated.channel_id) {
+            try {
+              const targetCh =
+                ctx.client.channels.cache.get(updated.channel_id) ??
+                (await ctx.client.channels.fetch(updated.channel_id).catch(() => null));
+              if (targetCh && targetCh.isTextBased() && 'messages' in targetCh) {
+                const origMsg = await targetCh.messages.fetch(updated.message_id).catch(() => null);
+                if (origMsg) {
+                  await origMsg.edit({
+                    embeds: [buildRunningCountdownEmbed(updated)],
+                    components: buildRunningCountdownRows(updated.id),
+                  });
+                  editedExisting = true;
+                }
+              }
+            } catch {
+              editedExisting = false;
+            }
+          }
+          if (!editedExisting) {
+            embeds.push(buildRunningCountdownEmbed(updated));
+            for (const r of buildRunningCountdownRows(updated.id)) {
+              extras.components.push(r);
+            }
+          }
+          return {
+            ok: true,
+            started: true,
+            countdownId: updated.id,
+            title: updated.title,
+            notifyMode: updated.notify_mode,
+            editedExisting,
+            remaining: formatCountdownParts(updated.target_iso),
+          };
+        }
+
+        // Default: 'create' -> look up live web date, ask user BEFORE ticking!
+        const rawTitle = String(args.title || args.targetText || '').trim();
+        const rawTarget = String(args.targetText || args.title || '').trim();
+        const rawUrl = String(args.sourceUrl || '').trim();
+
+        let resolved = await resolveCountdownTarget({
+          title: rawTitle,
+          targetText: rawTarget,
+          sourceUrl: rawUrl,
+        });
+
+        // If user named a public event whose date isn't hardcoded, try live web search and extract ISO date
+        if (!resolved.ok && rawTarget) {
+          try {
+            const webInfo = await runGoogleGroundedSearch(
+              `exact upcoming date for: ${rawTarget} (return YYYY-MM-DD and official website URL)`
+            );
+            const webText = String(webInfo.answer || '');
+            const isoMatch = webText.match(/\b(20\d{2}-\d{2}-\d{2})\b/);
+            const urlMatch = webText.match(/https?:\/\/[^\s)>\]]+/i);
+            if (isoMatch) {
+              resolved = await resolveCountdownTarget({
+                title: rawTitle || rawTarget,
+                targetText: `${isoMatch[1]}T00:00:00Z`,
+                sourceUrl: rawUrl || webInfo.links?.[0]?.url || urlMatch?.[0] || '',
+              });
+            }
+          } catch {
+            // fall through cleanly
+          }
+        }
+
+        if (!resolved.ok) {
+          return { ok: false, error: resolved.error || 'تعذر تحديد تاريخ العدّاد.' };
+        }
+
+        const created = createAwaitingCountdown({
+          guildId: gId,
+          channelId: chId,
+          ownerId: ctx.callerId,
+          ownerUsername: ctx.callerUsername,
+          title: resolved.title,
+          targetIso: resolved.targetIso,
+          sourceUrl: resolved.sourceUrl,
+          sourceLabel: resolved.sourceLabel,
+        });
+
+        embeds.push(buildCountdownPromptEmbed(created));
+        for (const r of buildCountdownChoiceRows(created.id)) {
+          extras.components.push(r);
+        }
+
+        return {
+          ok: true,
+          awaitingChoice: true,
+          countdownId: created.id,
+          title: created.title,
+          targetIso: created.target_iso,
+          sourceUrl: created.source_url,
+          sourceLabel: created.source_label,
+          remaining: formatCountdownParts(created.target_iso),
+          note: 'تم عرض العدّاد مع أزرار الاختيار قبل البدء — انتظر رد المستخدم بالزر أو الكتابة.',
+        };
+      }
+
+      case 'mirror_user_presence': {
+        const act = String(args.action || 'enable');
+        const isMaster = isCallerBotMaster(ctx.callerId, ctx.callerUsername);
+        const isGuildOwner = Boolean(guild && guild.ownerId === ctx.callerId);
+        const isAdmin = Boolean(
+          member?.permissions.has(PermissionFlagsBits.Administrator) ||
+            member?.permissions.has(PermissionFlagsBits.ManageGuild)
+        );
+        if (!isMaster && !isGuildOwner && !isAdmin) {
+          return { ok: false, error: 'هذه الميزة متاحة لصاحب السيرفر أو الإدارة أو مطور البوت فقط.' };
+        }
+
+        if (act === 'status') {
+          const cfg = getPresenceMirrorConfig();
+          return { ok: true, ...cfg };
+        }
+
+        if (act === 'disable') {
+          setPresenceMirrorTarget('', guild?.id || '', false, ctx.client);
+          return { ok: true, enabled: false, restoredNormalStatus: true };
+        }
+
+        const rawTarget = String(args.targetUserQuery || '').trim();
+        let targetId = await resolveMemberId(guild, rawTarget, ctx.mentionedUserIds);
+        if (!targetId && rawTarget) {
+          const matches = fuzzyFindDiscordUsers(ctx.client, rawTarget);
+          targetId = matches[0]?.id || null;
+        }
+        if (!targetId) {
+          return { ok: false, error: 'لم أجد هذا الشخص في السيرفرات المشتركة. اكتب منشنه أو اسمه أو الـ ID.' };
+        }
+        if (targetId === ctx.client.user?.id) {
+          return { ok: false, error: 'لا أقدر أقلّد حالة نفسي!' };
+        }
+
+        let targetName = targetId;
+        try {
+          const u = await ctx.client.users.fetch(targetId);
+          targetName = u.globalName || u.username;
+        } catch {
+          // keep id
+        }
+
+        setPresenceMirrorTarget(targetId, guild?.id || '', true, ctx.client);
+        const synced = await syncMirroredPresenceNow(ctx.client);
+        return {
+          ok: true,
+          enabled: true,
+          targetUserId: targetId,
+          targetName,
+          currentMirroredStatus: synced.mappedStatus || 'offline/invisible',
+          activity: synced.activityName || null,
+          stillChatsNormallyEvenWhenOffline: true,
+        };
+      }
+
       case 'configure_auto_join_rules': {
         if (!guild || !member) return { ok: false, error: 'هذا الأمر متاح داخل السيرفر فقط.' };
         const act = String(args.action || 'view');
@@ -14055,6 +14550,9 @@ async function executeDiscordTool(
           typeof args.backgroundBuild === 'boolean' ? args.backgroundBuild : undefined;
         const scaleArg = typeof args.scale === 'string' ? args.scale : undefined;
 
+        const deliverToDm =
+          args.deliverToDm === true || detectDeliverToDmIntent(ctx.originalQuery || '');
+
         if (
           ctx.client &&
           shouldUseMultiFileBackgroundStudio({
@@ -14076,15 +14574,18 @@ async function executeDiscordTool(
             ownerId: ctx.callerId,
             ownerUsername: ctx.callerUsername,
             appBaseUrl: getAppBaseUrl(),
+            deliverToDm,
           });
           return {
             ok: true,
             queuedInBackground: true,
+            deliveredToDm: deliverToDm,
             jobId: queued.jobId,
             projectId: queued.projectId,
             engineStyle: queued.engineStyle,
-            note:
-              'The multi-file game build has started in the BACKGROUND! Tell the user concisely in Arabic that TIRO is now building all organized game files/modules in the background (without blocking chat) and will automatically send the full downloadable ZIP package & play link here as soon as it finishes!',
+            note: deliverToDm
+              ? 'بدأ بناء اللعبة/المشروع في الخلفية وسيتم إرسال الحزمة والروابط مباشرة إلى الخاص فور الانتهاء!'
+              : 'The multi-file game build has started in the BACKGROUND! Tell the user concisely in Arabic that TIRO is now building all organized game files/modules in the background (without blocking chat) and will automatically send the full downloadable ZIP package & play link here as soon as it finishes!',
           };
         }
 
@@ -14103,12 +14604,31 @@ async function executeDiscordTool(
         if (!res.ok || !res.project || !res.artifact) {
           return { ok: false, error: res.error || 'تعذر صناعة الملف أو التطبيق.' };
         }
-        extras.files.push({
-          attachment: res.artifact.buffer,
-          name: res.artifact.filename,
-        });
+        if (deliverToDm && !ctx.isDm) {
+          extras.privateDmFiles.push({
+            attachment: res.artifact.buffer,
+            name: res.artifact.filename,
+          });
+          privateDmMessages.push(
+            [
+              `🎮 **${res.project.title}** (\`${res.project.id}\`)`,
+              res.project.summary,
+              res.playUrl ? `▶️ رابط اللعب/التشغيل: ${res.playUrl}` : '',
+              res.downloadUrl ? `📥 التحميل المباشر: ${res.downloadUrl}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n')
+              .slice(0, 1900)
+          );
+        } else {
+          extras.files.push({
+            attachment: res.artifact.buffer,
+            name: res.artifact.filename,
+          });
+        }
         return {
           ok: true,
+          deliveredToDm: Boolean(deliverToDm && !ctx.isDm),
           projectId: res.project.id,
           title: res.project.title,
           kind: res.project.kind,
@@ -14124,7 +14644,9 @@ async function executeDiscordTool(
           summary: res.project.summary,
           controls: res.project.controls || null,
           note:
-            'The complete downloadable game/app/file is ALREADY attached directly to this Discord response! Do NOT paste code blocks in chat — summarize what was built (including live database connection if app), controls/how to use, mention projectId for future edits, and share playUrl/downloadUrl cleanly.',
+            deliverToDm && !ctx.isDm
+              ? 'Delivered the built game/app/file directly to the caller Private DM!'
+              : 'The complete downloadable game/app/file is ALREADY attached directly to this Discord response! Do NOT paste code blocks in chat — summarize what was built (including live database connection if app), controls/how to use, mention projectId for future edits, and share playUrl/downloadUrl cleanly.',
         };
       }
 
@@ -14568,6 +15090,120 @@ async function executeDiscordTool(
         };
       }
 
+      case 'capture_chat_proof_screenshot': {
+        const targetUserRaw = typeof args.targetUserQuery === 'string' ? args.targetUserQuery.trim() : '';
+        const targetUserId = targetUserRaw
+          ? await resolveMemberId(guild, targetUserRaw, ctx.mentionedUserIds)
+          : ctx.mentionedUserIds[0] || undefined;
+
+        let targetChannel = ctx.channel;
+        if (guild && typeof args.channelNameOrId === 'string' && args.channelNameOrId.trim()) {
+          const resolvedCh = resolveToolTargetChannel(guild, args.channelNameOrId, ctx, { requireText: true });
+          if (resolvedCh.error) return { ok: false, error: resolvedCh.error };
+          if (resolvedCh.channel && resolvedCh.channel.isTextBased()) {
+            targetChannel = resolvedCh.channel;
+          }
+        }
+
+        const evidenceMsgs = await findEvidenceMessagesForScreenshot({
+          client: ctx.client,
+          guildId: guild?.id || 'dm',
+          channelId: targetChannel?.id,
+          liveChannel: targetChannel,
+          authorId: targetUserId || undefined,
+          keyword: typeof args.keyword === 'string' ? args.keyword.trim() : undefined,
+          messageId:
+            typeof args.messageId === 'string' && args.messageId.trim()
+              ? args.messageId.trim()
+              : ctx.referencedMessageId || undefined,
+          limit: typeof args.limit === 'number' ? args.limit : 3,
+        });
+
+        if (evidenceMsgs.length === 0) {
+          return {
+            ok: false,
+            error: 'لم أجد رسالة مطابقة في الشات الحالي أو في سجل الرسائل المحذوفة والمعدلة لأخذ سكرين شوت لها.',
+          };
+        }
+
+        const chName =
+          targetChannel && 'name' in targetChannel && typeof targetChannel.name === 'string'
+            ? targetChannel.name
+            : 'chat';
+        const pngBuf = await renderDiscordMessagesScreenshotPng({
+          channelName: chName,
+          serverName: guild?.name,
+          entries: evidenceMsgs,
+        });
+
+        const fileName = `tiro_proof_${Date.now()}.png`;
+        const sendToLog =
+          args.sendToLogChannel === true ||
+          /(?:في|ف|ب|إلى|الى)\s*(?:ال)?(?:لوق|log)/i.test(ctx.originalQuery || '');
+        const deliverToDm =
+          args.deliverToDm === true || detectDeliverToDmIntent(ctx.originalQuery || '');
+
+        let postedToLogChannelId: string | null = null;
+        if (sendToLog && guild) {
+          const gs = getGuildSettings(guild.id);
+          const logChId = gs.message_log_channel_id || gs.mod_log_channel_id;
+          if (logChId) {
+            const logCh =
+              guild.channels.cache.get(logChId) ??
+              (await guild.channels.fetch(logChId).catch(() => null));
+            if (logCh && logCh.isTextBased() && 'send' in logCh) {
+              await logCh
+                .send({
+                  content: `📸 **إثبات محادثة (سكرين شوت)** في <#${targetChannel?.id || chName}> بطلب من <@${ctx.callerId}>:`,
+                  files: [{ attachment: pngBuf, name: fileName }],
+                  allowedMentions: { parse: [] },
+                })
+                .catch(() => {});
+              postedToLogChannelId = logCh.id;
+            }
+          }
+        }
+
+        if (deliverToDm && !ctx.isDm) {
+          extras.privateDmFiles.push({ attachment: pngBuf, name: fileName });
+          privateDmMessages.push(`📸 تفضل سكرين شوت الدليل من **#${chName}**:`);
+        } else if (!postedToLogChannelId || !/(?:فقط\s*(?:في|ف)\s*(?:ال)?(?:لوق|log)|بس\s*(?:في|ف)\s*(?:ال)?(?:لوق|log))/i.test(ctx.originalQuery || '')) {
+          extras.files.push({ attachment: pngBuf, name: fileName });
+        }
+
+        return {
+          ok: true,
+          capturedCount: evidenceMsgs.length,
+          capturedAuthors: Array.from(new Set(evidenceMsgs.map((m) => m.authorName))),
+          snippets: evidenceMsgs.map((m) => `${m.authorName}: ${m.content.slice(0, 120)}`),
+          postedToLogChannelId,
+          deliveredToDm: Boolean(deliverToDm && !ctx.isDm),
+        };
+      }
+
+      case 'check_user_economy_or_daily': {
+        const action = String(args.action || 'status');
+        const targetId =
+          (await resolveMemberId(guild, String(args.targetUserQuery || ''), ctx.mentionedUserIds)) ??
+          ctx.callerId;
+        let targetName = targetId === ctx.callerId ? ctx.callerUsername : targetId;
+        try {
+          const u = await ctx.client.users.fetch(targetId);
+          targetName = u.globalName || u.username;
+        } catch {
+          // keep fallback
+        }
+        if (action === 'claim_daily') {
+          if (targetId !== ctx.callerId) {
+            return { ok: false, error: 'كل عضو يستلم مكافأته اليومية بنفسه!' };
+          }
+          const claim = claimDailyReward(targetId, targetName, guild?.id);
+          return { ...claim };
+        }
+        const st = getUserEconomyStatus(targetId, targetName, guild?.id);
+        return { ok: true, targetUserId: targetId, targetName, ...st };
+      }
+
       default:
         return { ok: false, error: `Unknown tool: ${toolName}` };
     }
@@ -14591,6 +15227,7 @@ export async function runDiscordSmartAgent(
   const privateDmEmbeds: EmbedBuilder[] = [];
   const extras: DiscordToolExtras = {
     files: [],
+    privateDmFiles: [],
     components: [],
     allowedMentionUserIds: [],
   };
@@ -14673,21 +15310,6 @@ export async function runDiscordSmartAgent(
           ? `🔔 تم منحك رتبة **${res.roleName || 'أخبار روكستار'}** لاستلام إشعارات الأخبار.`
           : `🔕 تم إزالة رتبة **${res.roleName || 'أخبار روكستار'}** من حسابك.`
         : `⚠️ ${String(res.error || 'تعذر تعديل رتبة الإشعارات.')}`,
-      embeds,
-      privateDmMessages,
-    };
-  }
-  if (
-    /(صورة|افاتار|أفاتار|بنر|بانر|avatar|banner)/i.test(qNorm) &&
-    (ctx.mentionedUserIds.length > 0 || /(صورتي|بنري|my\s+avatar|my\s+banner)/i.test(qNorm)) &&
-    !/(تمسخر|اتمسخر|طقطق|اطقطق|اضحك|علق|رايك|رأيك|قيم|قيّم|روست|roast|rate|comment|describe|حلل|شوف|وش\s*في|ماذا|بروفايل|profile|بايو|bio)/i.test(
-      qNorm
-    )
-  ) {
-    const targetId = ctx.mentionedUserIds[0] || ctx.callerId;
-    const res = await executeDiscordTool('get_user_avatar_banner', { targetUserId: targetId }, ctx, embeds, privateDmMessages);
-    return {
-      replyText: res.ok ? `🖼️ تفضل صورة وبنر **${res.username}**:` : `⚠️ ${String(res.error || 'تعذر استخراج الصورة.')}`,
       embeds,
       privateDmMessages,
     };
@@ -14861,6 +15483,64 @@ export async function runDiscordSmartAgent(
     }
   }
 
+  // Handle direct text replies to a pending (pre-start) countdown choice in this channel/DM
+  if (!isMultiStep && ctx.channel?.id) {
+    const pendingCd = getPendingCountdownForUserInChannel(ctx.channel.id, ctx.callerId);
+    if (
+      pendingCd &&
+      !/^(?:سوي|اعمل|عدّاد\s+جديد|عداد\s+جديد|عد\s+تنازلي)/i.test(query.trim())
+    ) {
+      const parsedChoice = parseCountdownChoiceFromText(query);
+      if (parsedChoice.matched && parsedChoice.notifyMode) {
+        const activated = activateCountdownChoice(
+          pendingCd.id,
+          parsedChoice.notifyMode,
+          parsedChoice.customActionPrompt || ''
+        );
+        if (activated) {
+          let editedPrompt = false;
+          if (activated.message_id) {
+            try {
+              const targetCh =
+                ctx.client.channels.cache.get(activated.channel_id) ??
+                (await ctx.client.channels.fetch(activated.channel_id).catch(() => null));
+              if (targetCh && targetCh.isTextBased() && 'messages' in targetCh) {
+                const origMsg = await targetCh.messages.fetch(activated.message_id).catch(() => null);
+                if (origMsg) {
+                  await origMsg.edit({
+                    embeds: [buildRunningCountdownEmbed(activated)],
+                    components: buildRunningCountdownRows(activated.id),
+                  });
+                  editedPrompt = true;
+                }
+              }
+            } catch {
+              editedPrompt = false;
+            }
+          }
+          const ackEmbed = buildRunningCountdownEmbed(activated);
+          const ackRows = buildRunningCountdownRows(activated.id);
+          const modeNote =
+            activated.notify_mode === 'dm'
+              ? '📩 تمام! بدأت العدّاد وسأنبّهك في الخاص فور انتهائه.'
+              : activated.notify_mode === 'everyone'
+                ? '📢 تمام! بدأت العدّاد وسأمنشن `@everyone` هنا فور انتهائه.'
+                : activated.notify_mode === 'channel_ping'
+                  ? '🔔 تمام! بدأت العدّاد وسأمنشنك هنا فور انتهائه.'
+                  : activated.notify_mode === 'custom_action'
+                    ? `⚡ تمام! بدأت العدّاد وأول ما ينتهي بنفّذ: **"${activated.custom_action_prompt.slice(0, 120)}"**`
+                    : '⏱️ تمام! بدأت العدّاد المباشر بدون تنبيهات.';
+          return {
+            replyText: modeNote,
+            embeds: editedPrompt ? [] : [ackEmbed],
+            components: editedPrompt ? undefined : ackRows,
+            privateDmMessages,
+          };
+        }
+      }
+    }
+  }
+
   let geminiClient: ReturnType<typeof getGeminiClient> | null = null;
   try {
     geminiClient = getGeminiClient();
@@ -15011,11 +15691,11 @@ export async function runDiscordSmartAgent(
     }
   }
 
-  // Recent surrounding channel conversation (16 msgs + inter-message reply links + embeds) so Tiro connects the dots across intertwined topics
+  // Recent surrounding channel conversation (24 msgs + inter-message reply links + embeds) so Tiro connects the dots across intertwined topics and catches who said what
   let recentConversationBlock = '';
   if (ctx.channel && 'messages' in ctx.channel && typeof ctx.channel.messages?.fetch === 'function') {
     try {
-      const beforeOpt = ctx.message?.id ? { limit: 16, before: ctx.message.id } : { limit: 16 };
+      const beforeOpt = ctx.message?.id ? { limit: 24, before: ctx.message.id } : { limit: 24 };
       const nearby = await ctx.channel.messages.fetch(beforeOpt);
       const ordered = Array.from(nearby.values()).reverse();
       const byId = new Map<string, { author: string; snippet: string }>();
@@ -15041,13 +15721,13 @@ export async function runDiscordSmartAgent(
               replyNote = ` ↳رد على رسالة#${m.reference.messageId.slice(-4)}`;
             }
           }
-          const body = summarizeMessageBody(m).slice(0, 200);
+          const body = summarizeMessageBody(m).slice(0, 260);
           if (!body) return '';
-          return `- [${ageLabel}] ${n}${tag}${replyNote}: ${body}`;
+          return `- [${ageLabel}] [msg:${m.id}] ${n}${tag} (uid:${m.author.id})${replyNote}: ${body}`;
         })
         .filter((l) => l.length > 4);
       if (lines.length > 0) {
-        recentConversationBlock = `\nRecentConversationContext (connect topics, reply chains, pronouns & people across this channel):\n${lines.join('\n')}`;
+        recentConversationBlock = `\nRecentConversationContext (understand FULL surrounding chat, who said what, reply chains & pronouns):\n${lines.join('\n')}`;
       }
     } catch {
       recentConversationBlock = '';
@@ -15169,9 +15849,35 @@ export async function runDiscordSmartAgent(
       ? `\nWebControlMode: YES (Caller is operating via STAR VICE Website directly on Server "${ctx.guild.name}" [id:${ctx.guild.id}]. Execute all requested server/channel/role/member/message commands immediately using tools.)`
       : '';
 
+  const callerEcon = getUserEconomyStatus(ctx.callerId, ctx.callerUsername, ctx.guild?.id);
+  const callerEconBlock = `\nCallerEconomyAndDailyStatus (NEVER invent — answer accurately from this live data!): Balance=${callerEcon.balance} ${callerEcon.currencyName} | Rank="${callerEcon.rankTitle}" | Streak=${callerEcon.streak}d | DailyCooldown=${
+    callerEcon.canClaimDaily
+      ? `READY_NOW (can claim /daily or /dily for +${callerEcon.dailyRewardAmount} ${callerEcon.currencyName})`
+      : `ALREADY_CLAIMED -> Wait ${callerEcon.dailyRemainingFormatted}`
+  }`;
+  const guildActivitiesBlock = ctx.guild
+    ? formatGuildMembersActivitiesContext(ctx.guild, 18)
+    : '';
+  const wantsBotSelfVision =
+    /(?:صورتك|بنرك|لونك|شكلك|انت\s*(?:أبيض|ابيض|أسود|اسود|ملون)|أوصف\s*نفسك|كيف\s*تشوف\s*نفسك|تبان|شوف\s*(?:صورتك|بنرك|حالك)|(?:your|my)\s*(?:avatar|banner|profile|look|color)|تيرو\s*أسود|تيرو\s*أبيض)/i.test(
+      query
+    );
+  const botSelfVisual = await getBotSelfVisualProfile({
+    client: ctx.client,
+    guild: ctx.guild,
+    includeVisionBlocks: wantsBotSelfVision,
+  }).catch(() => ({
+    summaryText: '',
+    blocks: [] as Array<ContentBlock>,
+    avatarUrl: null,
+    bannerUrl: null,
+  }));
+  const botSelfVisualBlock = botSelfVisual.summaryText || '';
+
   const systemInstruction = `You are Tiro (تيرو) — an intelligent, crisp, ultra-concise Arabic & English Discord Server Manager and Assistant.
 CurrentTime: ${timeContext}
 Caller: ${callerPersona.preferredName ? `${callerPersona.preferredName} (${ctx.callerUsername})` : ctx.callerUsername} (ID: ${ctx.callerId}) | ${ctx.isDm ? 'Private DM' : `Server: ${ctx.guild?.name || 'Discord'}`} | Mentioned: ${ctx.mentionedUserIds.join(',') || 'none'} | RepliedMsg: ${ctx.referencedMessageId || 'none'} | MasterIdentity: SoleCreator="${masterInfo.creatorName} (${masterInfo.creatorNameEn})" Username="${masterInfo.username}" (ID: ${masterInfo.discordId}) | IsCallerCreator=${isCallerBotMaster(ctx.callerId, ctx.callerUsername) ? 'YES' : 'NO'} | MasterInThisGuild=${isMasterInGuild ? 'YES' : 'NO'}${voiceModeBlock}${webControlBlock}
+${callerEconBlock}${guildActivitiesBlock ? `\n${guildActivitiesBlock}` : ''}${botSelfVisualBlock}
 ${personaPrompt}${serverProfileBlock}${customCallNamesBlock}${routinesLine}${attachedInfo}${repliedToBlock}${recentConversationBlock}${guildTopicPrompt}${currentChannelBlock}${serverChannelsDirectory}${serverMembersBlock}${guildStructureSnapshot}${recentActionsBlock}${learnedSkillsBlock}${activePluginsBlock}${humanStyleBlock}${hiddenRelationshipBlock}${banterHintsBlock}${serverEmojisBlock}${ticketAdminHint}${peopleSnapshot ? `\n${peopleSnapshot}` : ''}${memContext}
 Rules:
 1. STRICT SINGLE MESSAGE PER REPLY & STRICT TARGET ROOM EXECUTION (CRITICAL):
@@ -15334,6 +16040,19 @@ Rules:
     37. EPHEMERAL MULTI-PLATFORM VIDEO DOWNLOADER (\`download_platform_video\`):
     - Whenever the user gives ANY video/social-media URL (YouTube, TikTok, Instagram, X/Twitter, Reddit, Facebook, Snapchat, Twitch, Pinterest, Vimeo, or direct .mp4) — or replies to a message with a video link — and asks to download it ("اعطيني الفيديو للتحميل", "حمل لي هذا الفيديو", "نزل المقطع", "حمله من تيك توك/يوتيوب/انستقرام", "download this video") -> ALWAYS call \`download_platform_video\`!
     - After sending the attached video (or one-time link), ALWAYS confirm clearly that the temporary video file and its record have been purged/deleted from TIRO's database and storage.
+    38. LIVE WEB-SYNCED COUNTDOWNS & LIVE USER PRESENCE MIRRORING (\`manage_live_countdown\`, \`mirror_user_presence\`):
+    - LIVE COUNTDOWNS (\`manage_live_countdown\`): Whenever the user asks to create a countdown ("سويلي عداد شهر رمضان", "عداد لعيد الفطر", "عد تنازلي بعد 10 دقائق", "عداد لموقع X") -> ALWAYS call \`manage_live_countdown\` with \`action: "create"\`! It fetches the live web timing, displays **الأشهر · الأيام · الساعات · الدقائق · الثواني**, and asks the user BEFORE ticking whether they want a Private DM alert, \`@everyone\` mention, channel ping, custom action on finish, or no notification! Wait for them to click a button or reply by text (or call \`action: "set_choice"\` if they reply conversationally).
+    - PRESENCE MIRRORING (\`mirror_user_presence\`): Whenever asked to copy/mirror someone's Discord online status ("قلد حالة @فلان", "خلي حالتك مثل حالة فلان", "وقف تقليد الحالة") -> call \`mirror_user_presence\`! Tiro immediately copies that person's live status & activity (including \`offline\` -> \`invisible\`) and updates whenever they change, WHILE STILL talking and replying normally even when shown as offline!
+    39. SELF-AWARENESS, CHAT PROOF SCREENSHOTS, LIVE ACTIVITIES, STREAMING PURPLE, SMART AVATAR/BANNER & UNIVERSAL DM DELIVERY:
+    - ECONOMY & /DAILY AWARENESS: Read \`CallerEconomyAndDailyStatus\` (or call \`check_user_economy_or_daily\`) whenever asked "كم عندي فلوس؟", "كم رصيدي؟", "متى أقدر آخذ الديلي؟", "كم باقي على المكافأة اليومية؟" — state the EXACT balance and remaining hours/minutes/seconds!
+    - CHAT PROOF SCREENSHOTS (\`capture_chat_proof_screenshot\`): Whenever someone denies something they previously said ("أنا ما قلت هيك", "اثبت لي", "مو أنا اللي قلتها") OR asks for a screenshot/proof ("سوي سكرين شوت", "حطلي دليل في اللوق أو الشات") -> IMMEDIATELY call \`capture_chat_proof_screenshot\` (set \`sendToLogChannel: true\` if log mentioned, or \`deliverToDm: true\` if DM mentioned) to capture & send a real Discord PNG screenshot proof from chat or deleted/edited logs!
+    - LIVE MEMBER ACTIVITIES: Read \`LiveServerMemberActivities\` to see what each server member is playing (e.g. Valorant, GTA) or working on (VS Code, Photoshop, Blender, Figma). Answer accurately when asked "وش يلعب فلان؟" / "مين شغال؟".
+    - PURPLE STREAMING STATUS (\`update_bot_global_profile\`): When asked to switch to Streaming mode / purple status badge ("خلي حالتك ستريمينق", "خلي شعار الأونلاين بنفسجي", "بث مباشر") -> call \`update_bot_global_profile\` with \`activityType: "streaming"\` and \`botStatus: "online"\`.
+    - BOT SELF-VISION: Your live Discord avatar and banner appearance is in \`BotSelfVisualIdentity\` (plus actual image frames attached when asked about your appearance/colors). Own and adopt your look naturally (e.g. dark/black aesthetic vs bright white/purple look) and describe it truthfully!
+    - SMART AVATAR vs BANNER INTENT & NO-EMBED DIRECT DELIVERY (\`get_user_avatar_banner\`):
+      * NEVER call \`get_user_avatar_banner\` if someone only *mentions or discusses* "صورة" or "بنر" casually (e.g., "صوركم حلوة", "بنرك رهيب", "شفت بنر فلان امس"). Call it ONLY when they clearly request to GET / SEE / FETCH / SEND a user's avatar or banner!
+      * STRICT SINGLE-ITEM & NO-EMBED RULE: When asked for someone's **photo/avatar** -> pass \`target: "avatar"\`, \`useEmbed: false\` (NEVER attach their banner, NEVER wrap in an embed!). When asked for someone's **banner** -> pass \`target: "banner"\`, \`useEmbed: false\` (NEVER attach their avatar, NEVER wrap in an embed!). Pass \`target: "both"\` ONLY if both were explicitly requested.
+    - UNIVERSAL PRIVATE DM DELIVERY ("ارسلي ياها فالخاص" / "ابعتها خاص"): Whenever caller asks to send ANY requested item in DM (someone's avatar/banner, a chat screenshot, a generated image, a YouTube thumbnail, or a built game/app/file), pass \`deliverToDm: true\` to the corresponding tool (\`get_user_avatar_banner\`, \`capture_chat_proof_screenshot\`, \`generate_image\`, \`create_playable_game_or_file\`)!
     ${getRecentFaceMemoryPrompt(ctx.callerId, 8)}${learnedRules}`;
 
   const allAttachmentSources: UniversalAttachmentSource[] = [
@@ -15368,6 +16087,9 @@ Rules:
     if (liveFrame) {
       blocks.push({ type: 'image', mime_type: 'image/jpeg', data: liveFrame.imageBase64 });
     }
+    for (const blk of botSelfVisual.blocks) {
+      blocks.push(blk);
+    }
     for (const blk of attachmentBundle.geminiBlocks) {
       blocks.push(blk);
     }
@@ -15388,6 +16110,14 @@ Rules:
       type: 'image_url',
       image_url: { url: `data:image/jpeg;base64,${liveFrame.imageBase64}` },
     });
+  }
+  for (const blk of botSelfVisual.blocks) {
+    if (blk.type === 'image' && blk.data) {
+      openAiUserParts.push({
+        type: 'image_url',
+        image_url: { url: `data:${blk.mime_type || 'image/png'};base64,${blk.data}` },
+      });
+    }
   }
   for (const dataUrl of attachmentBundle.openAiImageDataUrls) {
     openAiUserParts.push({
@@ -15760,17 +16490,36 @@ Rules:
     return { replyText: '', embeds: [], privateDmMessages: [] };
   }
 
-  // Deliver queued private DM embeds & text safely
-  if (privateDmEmbeds.length > 0) {
-    await sendPrivateDm(
+  // Fallback: if caller explicitly asked to deliver to DM ("في الخاص") and a tool put files into extras.files instead of privateDmFiles, route them to DM!
+  if (detectDeliverToDmIntent(query) && !ctx.isDm && extras.files.length > 0 && extras.privateDmFiles.length === 0) {
+    extras.privateDmFiles.push(...extras.files);
+    extras.files.length = 0;
+  }
+
+  // Deliver queued private DM embeds, files & text safely
+  let dmDeliveryFailed = false;
+  if (privateDmEmbeds.length > 0 || extras.privateDmFiles.length > 0) {
+    const firstCaption =
+      privateDmMessages.length > 0
+        ? privateDmMessages.shift()
+        : privateDmEmbeds.length > 0
+          ? '📬 **رسائل بريدك الخاص:**'
+          : '📩 **تفضل الملف المطلوب في الخاص:**';
+    const ok = await sendPrivateDm(
       ctx.client,
       ctx.callerId,
-      '📬 **رسائل بريدك الخاص (كل رسالة في إمبد مستقل):**',
-      privateDmEmbeds
+      firstCaption,
+      privateDmEmbeds,
+      extras.privateDmFiles
     );
+    if (!ok) dmDeliveryFailed = true;
   }
   for (const dmText of privateDmMessages) {
-    await sendPrivateDm(ctx.client, ctx.callerId, dmText);
+    const ok = await sendPrivateDm(ctx.client, ctx.callerId, dmText);
+    if (!ok) dmDeliveryFailed = true;
+  }
+  if (dmDeliveryFailed && !ctx.isDm) {
+    finalText = `${finalText ? `${finalText}\n` : ''}⚠️ تعذر إرسال الرسالة إلى الخاص — تأكد أن الرسائل الخاصة (DMs) مفتوحة عندك في هذا السيرفر.`.trim();
   }
 
   finalText =
@@ -15846,6 +16595,7 @@ Rules:
     embeds: embeds.slice(0, 10),
     privateDmMessages,
     privateDmEmbeds,
+    privateDmFiles: extras.privateDmFiles.length > 0 ? extras.privateDmFiles : undefined,
     files: extras.files.length > 0 ? extras.files : undefined,
     components: extras.components.length > 0 ? extras.components : undefined,
     allowedMentionUserIds:
@@ -15857,3 +16607,45 @@ Rules:
     currentChannelDeleted: extras.currentChannelDeleted,
   };
 }
+
+registerCountdownCustomActionRunner(async ({ client: cdClient, row }) => {
+  const guild = row.guild_id
+    ? cdClient.guilds.cache.get(row.guild_id) ?? (await cdClient.guilds.fetch(row.guild_id).catch(() => null))
+    : null;
+  const ch =
+    cdClient.channels.cache.get(row.channel_id) ??
+    (await cdClient.channels.fetch(row.channel_id).catch(() => null));
+  const callerMember = guild
+    ? guild.members.cache.get(row.owner_id) ?? (await guild.members.fetch(row.owner_id).catch(() => null))
+    : null;
+  const textChannel = ch && ch.isTextBased() ? ch : null;
+
+  const res = await runDiscordSmartAgent(row.custom_action_prompt, {
+    client: cdClient,
+    guild,
+    channel: textChannel,
+    callerId: row.owner_id,
+    callerUsername: row.owner_username || row.owner_id,
+    callerMember,
+    isDm: !guild,
+    mentionedUserIds: [row.owner_id],
+    mentionedChannelIds: textChannel ? [textChannel.id] : [],
+    originalQuery: row.custom_action_prompt,
+  });
+
+  if (textChannel && 'send' in textChannel && typeof textChannel.send === 'function' && !res.alreadyPostedToCurrentChannel) {
+    const out = redactPrivateEmails(stripRoboticCommas((res.replyText || '').trim()));
+    if (out || res.embeds.length > 0 || (res.files && res.files.length > 0)) {
+      await textChannel
+        .send({
+          ...(out ? { content: out.slice(0, 1950) } : {}),
+          ...(res.embeds.length > 0 ? { embeds: res.embeds.slice(0, 10) } : {}),
+          ...(res.files && res.files.length > 0 ? { files: res.files } : {}),
+          allowedMentions: {
+            users: Array.from(new Set([...(res.allowedMentionUserIds || []), row.owner_id])),
+          },
+        })
+        .catch(() => {});
+    }
+  }
+});
