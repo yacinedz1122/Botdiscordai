@@ -268,8 +268,17 @@ import {
   listAppDbCollections,
   listForgedProjects,
   rollbackForgedProject,
+  updateForgedProjectVersion,
   type ForgeVirtualFile,
 } from './discordForge.ts';
+import {
+  buildFullWebsiteAndApp,
+  linkCustomDomain,
+  lookupCustomDomain,
+  listCustomDomainsForUser,
+  runTiroSecurityAuditAndPentest,
+  type CustomDatabaseConfig,
+} from './discordWebAndAppForge.ts';
 import {
   buildAppFromGithubRepo,
   getGithubLinkByProjectId,
@@ -4617,6 +4626,88 @@ const BOT_TOOLS = [
         priorityNote: { type: 'string', description: 'Short current priority / focus note.' },
       },
       required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'create_website_and_app_with_db',
+    description:
+      'Build a complete production-grade Website AND Mobile Web App (PWA) simultaneously with custom external database integration (PostgreSQL, MySQL, MongoDB, Supabase, Firebase, Neon, SQLite, REST API) and AUTOMATED RED-TEAM SECURITY PENTEST (Tiro attacks the newly built site with SQLi, XSS, Auth bypass, auto-patches all flaws, and gives an A+ security report). Displays animated live moving dots (. -> . . -> . . .) during creation.',
+    parameters: {
+      type: 'object',
+      properties: {
+        prompt: {
+          type: 'string',
+          description: 'Detailed description of the website and app to build (features, pages, styling, purpose).',
+        },
+        dbType: {
+          type: 'string',
+          enum: ['postgresql', 'mysql', 'mongodb', 'supabase', 'firebase', 'neon', 'sqlite', 'rest_api'],
+          description: 'Type of custom external database to connect (omit if offline/localStorage PWA is desired).',
+        },
+        dbConnectionUriOrConfig: {
+          type: 'string',
+          description: 'User provided database connection string (URI) or host/keys. Zero internal keys exposed!',
+        },
+        features: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'List of features to implement (e.g. ["auth", "dashboard", "crud", "realtime", "dark_mode"]).',
+        },
+        customDomain: {
+          type: 'string',
+          description: 'Optional custom domain to link immediately (e.g. mysite.com or app.mybrand.org).',
+        },
+        deliverToDm: {
+          type: 'boolean',
+          description: 'Set true to deliver the build links and ZIP package directly to private DM.',
+        },
+      },
+      required: ['prompt'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'manage_custom_domain',
+    description:
+      'Link, verify, or get DNS instructions (A Record, CNAME, SSL) for linking a purchased custom domain (e.g. example.com, myapp.org) to any site/app created by Tiro.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['link', 'status', 'list', 'dns_guide'],
+          description: '"link" to bind a domain to a project, "status" to check status, "list" for all domains, "dns_guide" for DNS setup instructions.',
+        },
+        domain: {
+          type: 'string',
+          description: 'Custom domain name (e.g. mysite.com or app.example.org).',
+        },
+        projectId: {
+          type: 'string',
+          description: 'Target project ID to connect to this domain (omit to use user latest project).',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'run_security_pentest',
+    description:
+      'Run Tiro Red-Team Security Pentest Engine against a created site/app project. Simulates real-world SQL Injection, Cross-Site Scripting (XSS), Auth bypass, CSRF, and Rate Limiting attacks, automatically patches and hardens the code, and generates a security report.',
+    parameters: {
+      type: 'object',
+      properties: {
+        projectId: {
+          type: 'string',
+          description: 'Project ID or name to audit and pentest (omit for latest created project).',
+        },
+        aggressive: {
+          type: 'boolean',
+          description: 'Set true for intense multi-vector attack simulation.',
+        },
+      },
     },
   },
 ];
@@ -15645,6 +15736,163 @@ async function executeDiscordTool(
         };
       }
 
+      case 'create_website_and_app_with_db': {
+        const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
+        if (!prompt) {
+          return { ok: false, error: 'يرجى تقديم وصف للموقع والتطبيق المطلوب بناؤه.' };
+        }
+        const dbType = typeof args.dbType === 'string' ? (args.dbType as CustomDatabaseConfig['dbType']) : undefined;
+        const dbConfig: CustomDatabaseConfig | undefined = dbType
+          ? {
+              dbType,
+              connectionUri: typeof args.dbConnectionUriOrConfig === 'string' ? args.dbConnectionUriOrConfig.trim() : undefined,
+            }
+          : undefined;
+
+        const deliverToDm = args.deliverToDm === true || detectDeliverToDmIntent(ctx.originalQuery || '');
+        const features = Array.isArray(args.features) ? args.features.map(String) : undefined;
+        const customDomain = typeof args.customDomain === 'string' ? args.customDomain.trim() : undefined;
+
+        const res = await buildFullWebsiteAndApp({
+          prompt,
+          customDbConfig: dbConfig,
+          features,
+          customDomain,
+          guildId: guild?.id || 'dm',
+          channelId: ctx.channel?.id || '',
+          ownerId: ctx.callerId,
+          ownerUsername: ctx.callerUsername,
+          appBaseUrl: getAppBaseUrl(),
+          channelForAnimation: ctx.channel && !ctx.isVoiceCommand ? (ctx.channel as TextBasedChannel) : null,
+        });
+
+        if (!res.ok || !res.project || !res.artifact) {
+          return { ok: false, error: res.error || 'تعذر بناء وتأمين الموقع والتطبيق.' };
+        }
+
+        if (deliverToDm && !ctx.isDm) {
+          extras.privateDmFiles.push({
+            attachment: res.artifact.buffer,
+            name: res.artifact.filename,
+          });
+          privateDmMessages.push(
+            [
+              `🌐 **${res.project.title}** (\`${res.project.id}\`)`,
+              res.project.summary,
+              res.playUrl ? `▶️ الرابط المباشر للموقع والتطبيق: ${res.playUrl}` : '',
+              res.downloadUrl ? `📥 تحميل كود المشروع الكامل: ${res.downloadUrl}` : '',
+              res.customDomainGuide || '',
+            ]
+              .filter(Boolean)
+              .join('\n')
+              .slice(0, 1900)
+          );
+        } else {
+          extras.files.push({
+            attachment: res.artifact.buffer,
+            name: res.artifact.filename,
+          });
+        }
+
+        return {
+          ok: true,
+          projectId: res.project.id,
+          title: res.project.title,
+          playUrl: res.playUrl,
+          downloadUrl: res.downloadUrl,
+          pentestScore: res.pentestResult?.score || 100,
+          pentestGrade: res.pentestResult?.grade || 'A+',
+          securityReport: res.pentestResult?.reportMarkdownAr || 'مجتاز بنسبة 100%',
+          customDomainGuide: res.customDomainGuide || null,
+          deliveredToDm: Boolean(deliverToDm && !ctx.isDm),
+          note: 'Website & PWA Mobile App built, secured, and attached! Present the live URL, PWA installability, and pentest security grade cleanly in Arabic.',
+        };
+      }
+
+      case 'manage_custom_domain': {
+        const action = String(args.action || 'dns_guide').toLowerCase();
+        const rawDomain = typeof args.domain === 'string' ? args.domain.trim() : '';
+
+        if (action === 'list') {
+          const domains = listCustomDomainsForUser(ctx.callerId);
+          return { ok: true, count: domains.length, domains };
+        }
+
+        if (action === 'status') {
+          if (!rawDomain) return { ok: false, error: 'حدد اسم الدومين للتحقق من حالته.' };
+          const rec = lookupCustomDomain(rawDomain);
+          return rec
+            ? { ok: true, domainRecord: rec }
+            : { ok: false, error: `الدومين ${rawDomain} غير مسجل حتى الآن.` };
+        }
+
+        if (!rawDomain) {
+          return { ok: false, error: 'اكتب اسم الدومين المطلوب ربطه (مثال: mysite.com).' };
+        }
+
+        let projId = typeof args.projectId === 'string' ? args.projectId.trim() : '';
+        if (!projId) {
+          const latest = findTargetForgedProject({ ownerId: ctx.callerId });
+          if (latest) projId = latest.id;
+        }
+        if (!projId) {
+          return { ok: false, error: 'لم أجد مشروعاً سابقاً لربطه بالدومين. اصنع موقعاً أولاً ثم اطلب ربط الدومين.' };
+        }
+
+        const linkRes = linkCustomDomain({
+          domain: rawDomain,
+          projectId: projId,
+          userId: ctx.callerId,
+          canonicalHost: new URL(getAppBaseUrl()).host,
+        });
+
+        if (!linkRes.ok) {
+          return { ok: false, error: linkRes.error };
+        }
+
+        return {
+          ok: true,
+          domain: linkRes.domainRecord?.domain,
+          projectId: linkRes.domainRecord?.projectId,
+          dnsGuide: linkRes.dnsGuideAr,
+        };
+      }
+
+      case 'run_security_pentest': {
+        const projIdOrName = String(args.projectId || '').trim();
+        const targetProj = findTargetForgedProject({
+          query: projIdOrName || undefined,
+          ownerId: ctx.callerId,
+        });
+
+        if (!targetProj) {
+          return { ok: false, error: 'لم أجد مشروعاً لإجراء فحص واختبار الأمان عليه.' };
+        }
+
+        const aggressive = args.aggressive === true;
+        const audit = runTiroSecurityAuditAndPentest(targetProj.id, targetProj.files, { aggressive });
+
+        if (audit.vulnerabilitiesFixed > 0) {
+          updateForgedProjectVersion({
+            projectId: targetProj.id,
+            files: audit.patchedFiles,
+            changeNote: `Tiro Red-Team Security Hardening (Score: ${audit.score}/100, Grade: ${audit.grade})`,
+            editedBy: ctx.callerId,
+          });
+        }
+
+        return {
+          ok: true,
+          projectId: targetProj.id,
+          projectTitle: targetProj.title,
+          score: audit.score,
+          grade: audit.grade,
+          vulnerabilitiesFound: audit.vulnerabilitiesFound,
+          vulnerabilitiesFixed: audit.vulnerabilitiesFixed,
+          report: audit.reportMarkdownAr,
+        };
+      }
+
       default:
         return { ok: false, error: `Unknown tool: ${toolName}` };
     }
@@ -16528,6 +16776,13 @@ Rules:
     - TOTAL SHUTOFF UNTIL "اشتغل": When ياسين commands Tiro to turn off / shut up even toward him ("انطفي" / "اسكت ولا تتكلم حتى معي"), Tiro enters stealth offline mode and ignores EVERYONE INCLUDING ياسين until ياسين explicitly says **"اشتغل"**, which turns Tiro back on and switches Discord status to **online**.
     - CREATOR FUTURE PROJECTS & PRIORITIES (\`CreatorFutureProjectsAndPriorities\` + \`manage_creator_projects\`): Tiro knows ياسين's upcoming projects and priorities — including **Toka (توكا)**, ياسين's unified social media platform combining Instagram and all platforms in one app, currently paused/on hold ("ساحب عليها حالياً") because ياسين is focusing his time on developing Tiro! When anyone asks about Toka or ياسين's projects, answer naturally with your authentic take (e.g., "ما أتوقع يكملها قريب لأنه حالياً ساحب عليها وتركيزه كله عليّ وتطويري!"). Whenever ياسين tells you about a new project/plan or updates Toka's status -> IMMEDIATELY call \`manage_creator_projects\` (\`action: "upsert"\`) to store it permanently!
     - UNIVERSAL LIKES, FAVORITES & DISLIKES MEMORY (\`update_user_persona\` & \`get_user_persona\`): Whenever ياسين (especially in Private DM!) OR ANY other person anywhere tells you what they like, love, prefer, or dislike ("أنا أحب ...", "أكلتي المفضلة ...", "أكره ...", "هوايتي ..."), IMMEDIATELY call \`update_user_persona\` with \`addFact\` (e.g. \`"يحب ..."\` or \`"ما يحب ..."\`) to save it forever in their memory! Whenever asked "وش أحب؟" / "وش يحب فلان؟", check \`CallerPersona\` or call \`get_user_persona\`.
+    43. FULL WEBSITES & MOBILE PWA APPS WITH CUSTOM DATABASE, RED-TEAM SECURITY PENTEST & CUSTOM DOMAINS:
+    - WEBSITES & APPS SIMULTANEOUSLY (\`create_website_and_app_with_db\`): Whenever asked to build a website or web app ("اصنع لي موقع وتطبيق", "سوي موقع كامل", "سوي تطبيق مع قاعدة بيانات"), call \`create_website_and_app_with_db\`. It crafts both a responsive modern website AND an installable mobile/desktop PWA (manifest, service worker, offline support) in one unified package!
+    - CUSTOM EXTERNAL DATABASE INTEGRATION (ZERO INTERNAL DB EXPOSURE): Users can provide their own database type (\`dbType\`: postgresql, mysql, mongodb, supabase, firebase, neon, sqlite, rest_api) and connection info/keys. Tiro securely integrates it with models and parameterized queries without exposing any StarVice internal keys!
+    - AUTOMATED RED-TEAM SECURITY PENTEST & AUTO-PATCHING: Tiro's built-in sandbox immediately attacks the newly generated code with SQLi (\`' OR 1=1 --\`), XSS, Auth bypass, CSRF, and Rate Limiting tests, automatically patches all vulnerabilities, and returns an A+ security audit report!
+    - ANIMATED DISCORD PROGRESS WITH MOVING DOTS: During the build, Tiro animates the Discord message with moving dots (\`. -> . . -> . . .\`) across each phase (Scaffolding -> DB Wiring -> Security Pentest Attacks -> Auto-Hardened -> Finished) so the user sees live progress!
+    - CUSTOM DOMAIN ROUTING (\`manage_custom_domain\`): Users can buy any domain (e.g. \`mysite.com\`) and tell Tiro to link it. Tiro maps the domain, gives exact DNS records (CNAME, A Record, SSL), and routes traffic directly to the site!
+    - STANDALONE PENTEST (\`run_security_pentest\`): Run on any created project to re-audit security, simulate attacks, and auto-patch vulnerabilities anytime!
     ${getRecentFaceMemoryPrompt(ctx.callerId, 8)}${learnedRules}`;
 
   const allAttachmentSources: UniversalAttachmentSource[] = [

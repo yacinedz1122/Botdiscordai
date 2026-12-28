@@ -2050,7 +2050,7 @@ export async function startDiscordBot(): Promise<void> {
     return;
   }
 
-  const token = process.env.DISCORD_BOT_TOKEN?.trim();
+  const token = (getSetting('discord_bot_token_override') || process.env.DISCORD_BOT_TOKEN)?.trim();
   if (!token) {
     console.log('[STAR VICE Discord Bot] DISCORD_BOT_TOKEN not set; bot listener waiting for secret.');
     return;
