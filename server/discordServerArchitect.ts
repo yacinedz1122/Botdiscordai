@@ -1,5 +1,23 @@
+import { randomInt } from 'node:crypto';
 import { PermissionFlagsBits } from 'discord.js';
 import { runUnifiedAi } from './aiCascade.ts';
+import { getRecentServerStyleIds, recordUsedServerStyle } from './discordServerHistory.ts';
+
+export type ChannelSemanticRole =
+  | 'rules'
+  | 'announcements'
+  | 'welcome'
+  | 'roles'
+  | 'general'
+  | 'media'
+  | 'bots'
+  | 'giveaways'
+  | 'voice'
+  | 'tickets'
+  | 'suggestions'
+  | 'staff_apply'
+  | 'staff_chat'
+  | 'logs';
 
 export interface ArchitectRoleSpec {
   name: string;
@@ -16,6 +34,7 @@ export interface ArchitectChannelSpec {
   topic: string;
   staffOnly?: boolean;
   readOnly?: boolean;
+  semanticRole?: ChannelSemanticRole;
 }
 
 export interface ArchitectCategorySpec {
@@ -27,6 +46,8 @@ export interface ArchitectCategorySpec {
 export interface FullServerPlan {
   serverTitle: string;
   welcomeMessage: string;
+  styleId: string;
+  styleNameAr: string;
   roles: ArchitectRoleSpec[];
   categories: ArchitectCategorySpec[];
 }
@@ -628,28 +649,532 @@ function isStaffApplyRoom(name: string): boolean {
   return STAFF_APPLY_CHANNEL_RE.test(name);
 }
 
-// Generate even more unique real-world channel names via AI when user asks for 200-500 unique rooms
+// ==========================================
+// 3. 12 DISTINCT VISUAL SERVER STYLES & SHUFFLE ENGINE
+// ==========================================
+
+interface ServerStylePreset {
+  id: string;
+  arName: string;
+  keywords: string[];
+  rolePalette: string[];
+  formatCategory: (emoji: string, title: string) => string;
+  formatChannel: (emoji: string, slug: string) => string;
+  formatRole: (emoji: string, label: string) => string;
+  titleDecorator: (base: string, adj: string) => string;
+  essentialPhrases: {
+    reception: string;
+    rules: string;
+    announcements: string;
+    welcome: string;
+    roles: string;
+    community: string;
+    general: string;
+    media: string;
+    bots: string;
+    giveaways: string;
+    voiceCat: string;
+    mainVoice: string;
+    gamingVoice: string;
+    supportCat: string;
+    tickets: string;
+    suggestions: string;
+    staffApply: string;
+    adminCat: string;
+    staffChat: string;
+    logs: string;
+  };
+}
+
+const SERVER_STYLE_PRESETS: ServerStylePreset[] = [
+  {
+    id: 'royal_gold',
+    arName: 'الملكي الذهبي الفخم',
+    keywords: ['ملكي', 'ذهبي', 'فخم', 'royal', 'gold', 'luxury', 'vip', 'امبراطور'],
+    rolePalette: ['#f59e0b', '#fbbf24', '#d97706', '#eab308', '#fef08a', '#b45309', '#f97316', '#fde047', '#92400e', '#78716c'],
+    formatCategory: (e, t) => `═══【${e} ${t}】═══`,
+    formatChannel: (e, s) => `『${e}』・${s}`,
+    formatRole: (e, l) => `【${e}】${l}`,
+    titleDecorator: (b, a) => `⚜️ ${b} ✦ التاج ${a}`,
+    essentialPhrases: {
+      reception: 'الديوان الملكي والاستقبال',
+      rules: 'ميثاق-القوانين-العليا',
+      announcements: 'البلاغات-والإعلانات-الملكية',
+      welcome: 'استقبال-الضيوف-والترحيب',
+      roles: 'سجل-الأوسمة-والرتب',
+      community: 'المجلس الملكي العام',
+      general: 'صالة-الدردشة-العامة',
+      media: 'معرض-الصور-والميديا',
+      bots: 'بوابة-الأنظمة-والبوتات',
+      giveaways: 'خزينة-القيفواي-والهدايا',
+      voiceCat: 'المجالس الصوتية الفاخرة',
+      mainVoice: 'القاعة-الصوتية-الملكية',
+      gamingVoice: 'ساحة-اللعب-الصوتية',
+      supportCat: 'ديوان الدعم والتذاكر',
+      tickets: 'فتح-تذكرة-ملكية',
+      suggestions: 'صندوق-الأفكار-والاقتراحات',
+      staffApply: 'التقديم-على-طاقم-الإدارة',
+      adminCat: 'القيادة العليا (خاص)',
+      staffChat: 'مجلس-المشرفين',
+      logs: 'السجل-الذهبي-واللوق',
+    },
+  },
+  {
+    id: 'cyber_neon',
+    arName: 'سايبر نيون مستقبلي',
+    keywords: ['سايبر', 'نيون', 'تقني', 'مستقبلي', 'برمجة', 'cyber', 'neon', 'tech', 'ai'],
+    rolePalette: ['#06b6d4', '#22d3ee', '#a855f7', '#ec4899', '#3b82f6', '#14b8a6', '#8b5cf6', '#f43f5e', '#38bdf8', '#64748b'],
+    formatCategory: (e, t) => `◈──┤ ${e} ${t} ├──◈`,
+    formatChannel: (e, s) => `${e} ❯ ${s}`,
+    formatRole: (e, l) => `${e} // ${l}`,
+    titleDecorator: (b, a) => `⚡ ${b} // CYBER ${a}`,
+    essentialPhrases: {
+      reception: 'بوابة الشبكة والبيانات',
+      rules: 'بروتوكول-القوانين',
+      announcements: 'بث-الإعلانات-والإشارات',
+      welcome: 'بوابة-الترحيب-الرقمي',
+      roles: 'شرائح-الرتب-والأدوار',
+      community: 'ساحة السايبر والتواصل',
+      general: 'محطة-الدردشة-العامة',
+      media: 'شبكة-الصور-والميديا',
+      bots: 'طرفية-البوتات',
+      giveaways: 'إسقاطات-القيفواي',
+      voiceCat: 'قنوات البث الصوتي',
+      mainVoice: 'غرفة-الاتصال-الرئيسية',
+      gamingVoice: 'فويس-اللعب-التكتيكي',
+      supportCat: 'مركز الدعم والبلاغات',
+      tickets: 'بوابة-تذكرة-الدعم',
+      suggestions: 'مختبر-الاقتراحات',
+      staffApply: 'التقديم-على-الإدارة-التقنية',
+      adminCat: 'غرفة التحكم المركزية (خاص)',
+      staffChat: 'قناة-المشرفين-المشفرة',
+      logs: 'سجل-النظام-واللوق',
+    },
+  },
+  {
+    id: 'cozy_cloud',
+    arName: 'السحابة الناعمة الهادئة',
+    keywords: ['هادئ', 'ناعم', 'لطيف', 'باستيل', 'cozy', 'cloud', 'pastel', 'minimal', 'بسيط'],
+    rolePalette: ['#f9a8d4', '#c4b5fd', '#93c5fd', '#a7f3d0', '#fde68a', '#fbcfe8', '#ddd6fe', '#bae6fd', '#fed7aa', '#cbd5e1'],
+    formatCategory: (e, t) => `‧₊˚✧ ${e} ${t} ✧˚₊‧`,
+    formatChannel: (e, s) => `${e} ⸝⸝ ${s}`,
+    formatRole: (e, l) => `✿ ${e} ${l}`,
+    titleDecorator: (b, a) => `☁️ ${b} ˚₊ ${a}`,
+    essentialPhrases: {
+      reception: 'غيمة الاستقبال اللطيفة',
+      rules: 'قوانين-المكان-الهادئ',
+      announcements: 'إعلانات-وأخبار-البيت',
+      welcome: 'ترحيب-دافئ-بالجدد',
+      roles: 'بطاقات-الرتب-اللطيفة',
+      community: 'صالة السوالف والروقان',
+      general: 'الدردشة-العامة-الدافئة',
+      media: 'ألبوم-الصور-والميديا',
+      bots: 'زاوية-البوتات-واللعب',
+      giveaways: 'هدايا-وقيفواي-المجتمع',
+      voiceCat: 'مجالس القهوة والصوت',
+      mainVoice: 'جلسة-الشاي-الصوتية',
+      gamingVoice: 'فويس-اللعب-الهادئ',
+      supportCat: 'ركن المساعدة والاقتراح',
+      tickets: 'فتح-تذكرة-مساعدة',
+      suggestions: 'دفتر-الاقتراحات',
+      staffApply: 'التقديم-على-الإشراف',
+      adminCat: 'مكتب الإدارة (خاص)',
+      staffChat: 'مفكرة-المشرفين',
+      logs: 'سجل-الأحداث-واللوق',
+    },
+  },
+  {
+    id: 'crimson_arena',
+    arName: 'الساحة القرمزية التنافسية',
+    keywords: ['أحمر', 'قرمزي', 'حماس', 'بطولات', 'ايسبورت', 'اسلحة', 'red', 'crimson', 'esports', 'valorant', 'cod'],
+    rolePalette: ['#ef4444', '#dc2626', '#f97316', '#f43f5e', '#b91c1c', '#fb7185', '#ea580c', '#fda4af', '#991b1b', '#52525b'],
+    formatCategory: (e, t) => `◣── ${e} ${t} ──◢`,
+    formatChannel: (e, s) => `${e} ❘ ${s}`,
+    formatRole: (e, l) => `⚔ ${e} ${l}`,
+    titleDecorator: (b, a) => `🔥 ${b} ✖ ${a}`,
+    essentialPhrases: {
+      reception: 'معسكر البداية والتجنيد',
+      rules: 'قوانين-الحلبة-الصارمة',
+      announcements: 'بلاغات-الإعلانات-العاجلة',
+      welcome: 'ترحيب-المقاتلين-الجدد',
+      roles: 'شارات-الرتب-والفرق',
+      community: 'ساحة الأبطال والنقاش',
+      general: 'الدردشة-العامة-للمحاربين',
+      media: 'لقطات-الصور-والميديا',
+      bots: 'ساحة-البوتات-والتحدي',
+      giveaways: 'غنائم-القيفواي-والجوائز',
+      voiceCat: 'غرف العمليات الصوتية',
+      mainVoice: 'غرفة-الاجتماع-الصوتي',
+      gamingVoice: 'فويس-المواجهات-والسكواد',
+      supportCat: 'غرفة الطوارئ والتذاكر',
+      tickets: 'فتح-تذكرة-تحكيم',
+      suggestions: 'مقترحات-تطوير-الحلبة',
+      staffApply: 'التقديم-على-طاقم-الإدارة',
+      adminCat: 'قيادة الأركان (خاص)',
+      staffChat: 'مقر-المشرفين',
+      logs: 'سجل-المعركة-واللوق',
+    },
+  },
+  {
+    id: 'emerald_zen',
+    arName: 'الواحة الزمردية الطبيعية',
+    keywords: ['أخضر', 'طبيعة', 'واحة', 'زمرد', 'نبات', 'emerald', 'nature', 'green', 'oasis'],
+    rolePalette: ['#10b981', '#22c55e', '#14b8a6', '#84cc16', '#059669', '#34d399', '#2dd4bf', '#65a30d', '#047857', '#6b7280'],
+    formatCategory: (e, t) => `╭─${e} ${t} ─╮`,
+    formatChannel: (e, s) => `${e}・~・${s}`,
+    formatRole: (e, l) => `🌿 ${e} ${l}`,
+    titleDecorator: (b, a) => `🌿 ${b} ~ الواحة ${a}`,
+    essentialPhrases: {
+      reception: 'مدخل الواحة والمعلومات',
+      rules: 'قوانين-الواحة-الأخلاقية',
+      announcements: 'نشرة-الإعلانات-والأخبار',
+      welcome: 'ترحيب-بأهل-الواحة',
+      roles: 'بذور-الرتب-والاهتمامات',
+      community: 'حديقة المجتمع والسوالف',
+      general: 'مجلس-الدردشة-العامة',
+      media: 'عدسة-الصور-والميديا',
+      bots: 'واحة-البوتات',
+      giveaways: 'جوائز-القيفواي-الموسمية',
+      voiceCat: 'النسيم الصوتي والهدوء',
+      mainVoice: 'ديوانية-الحديقة-الصوتية',
+      gamingVoice: 'جلسة-اللعب-الجماعية',
+      supportCat: 'بوابة العناية والاقتراحات',
+      tickets: 'فتح-تذكرة-الدعم',
+      suggestions: 'غرسة-الاقتراحات',
+      staffApply: 'التقديم-على-الإدارة',
+      adminCat: 'حراس الواحة (خاص)',
+      staffChat: 'مجمع-المشرفين',
+      logs: 'سجل-الواحة-واللوق',
+    },
+  },
+  {
+    id: 'cosmic_observatory',
+    arName: 'المرصد الكوني والمجرات',
+    keywords: ['فضاء', 'نجوم', 'كون', 'فلك', 'ليلي', 'بنفسجي', 'space', 'cosmic', 'galaxy', 'star'],
+    rolePalette: ['#8b5cf6', '#6366f1', '#3b82f6', '#c084fc', '#818cf8', '#a855f7', '#ec4899', '#38bdf8', '#4f46e5', '#64748b'],
+    formatCategory: (e, t) => `⋆｡°✩ ${e} ${t} ✩°｡⋆`,
+    formatChannel: (e, s) => `${e} ⊹ ${s}`,
+    formatRole: (e, l) => `✦ ${e} ${l}`,
+    titleDecorator: (b, a) => `🪐 ${b} ✧ المجرة ${a}`,
+    essentialPhrases: {
+      reception: 'محطة المدار والاستقبال',
+      rules: 'قوانين-الفضاء-والمدار',
+      announcements: 'إعلانات-المرصد-الكوني',
+      welcome: 'ترحيب-بالمسافرين-الجدد',
+      roles: 'مدارات-الرتب-والكواكب',
+      community: 'تجمع المجرة والحديث',
+      general: 'الدردشة-العامة-بين-النجوم',
+      media: 'تلسكوب-الصور-والميديا',
+      bots: 'ذكاء-البوتات-المداري',
+      giveaways: 'نيازك-القيفواي-والهدايا',
+      voiceCat: 'الترددات الصوتية الكونية',
+      mainVoice: 'كبسولة-الصوت-الرئيسية',
+      gamingVoice: 'مدار-الألعاب-الصوتي',
+      supportCat: 'منصة الاستغاثة والآراء',
+      tickets: 'إشارة-تذكرة-الدعم',
+      suggestions: 'كوكب-الاقتراحات',
+      staffApply: 'التقديم-على-طاقم-الإدارة',
+      adminCat: 'قيادة المحطة (خاص)',
+      staffChat: 'مراقبة-المشرفين',
+      logs: 'الصندوق-الأسود-واللوق',
+    },
+  },
+  {
+    id: 'retro_synth',
+    arName: 'ريترو سينثويف كلاسيك',
+    keywords: ['ريترو', 'سينث', 'ثمانينات', 'بني', 'نيون وردي', 'retro', 'synth', 'vapor', 'gta'],
+    rolePalette: ['#f472b6', '#fb923c', '#2dd4bf', '#c084fc', '#fb7185', '#facc15', '#38bdf8', '#e879f9', '#f43f5e', '#94a3b8'],
+    formatCategory: (e, t) => `░▒▓ ${e} ${t} ▓▒░`,
+    formatChannel: (e, s) => `${e} // ${s}`,
+    formatRole: (e, l) => `[${e}] ${l}`,
+    titleDecorator: (b, a) => `📼 ${b} // RETRO ${a}`,
+    essentialPhrases: {
+      reception: 'شريط البداية والمعلومات',
+      rules: 'قوانين-المدينة-الكلاسيكية',
+      announcements: 'إذاعة-الإعلانات-المباشرة',
+      welcome: 'ترحيب-القادمين-للمدينة',
+      roles: 'بطاقات-الرتب-والعضويات',
+      community: 'شارع الأضواء والصحبة',
+      general: 'كافيه-الدردشة-العامة',
+      media: 'أرشيف-الصور-والميديا',
+      bots: 'أركيد-البوتات',
+      giveaways: 'جوائز-القيفواي-الذهبية',
+      voiceCat: 'أستوديوهات الراديو والصوت',
+      mainVoice: 'راديو-الديوانية-الصوتي',
+      gamingVoice: 'صالة-الأركيد-الصوتية',
+      supportCat: 'مكتب البلاغات والاقتراح',
+      tickets: 'فتح-تذكرة-مباشرة',
+      suggestions: 'صندوق-أفكار-الاقتراحات',
+      staffApply: 'التقديم-على-الإدارة',
+      adminCat: 'الإدارة السرية (خاص)',
+      staffChat: 'مكتب-المشرفين',
+      logs: 'أرشيف-السجل-واللوق',
+    },
+  },
+  {
+    id: 'arabic_diwaniya',
+    arName: 'الديوانية العربية الأصيلة',
+    keywords: ['عربي', 'ديوانية', 'تراث', 'قهوة', 'مجلس', 'اسلامي', 'عرب', 'diwaniya', 'arab'],
+    rolePalette: ['#d97706', '#0d9488', '#b45309', '#f59e0b', '#14b8a6', '#ca8a04', '#0284c7', '#fbbf24', '#0f766e', '#78716c'],
+    formatCategory: (e, t) => `✦══ ${e} ${t} ══✦`,
+    formatChannel: (e, s) => `${e}・${s}`,
+    formatRole: (e, l) => `۞ ${e} ${l}`,
+    titleDecorator: (b, a) => `🕌 ${b} ۞ الديوان ${a}`,
+    essentialPhrases: {
+      reception: 'عتبة الديوان والمعلومات',
+      rules: 'آداب-وقوانين-الديوانية',
+      announcements: 'بيانات-وإعلانات-الديوان',
+      welcome: 'مجلس-الترحيب-والضيافة',
+      roles: 'ألقاب-الرتب-والمناصب',
+      community: 'الديوان العام للسوالف',
+      general: 'الدردشة-العامة-والقهوة',
+      media: 'ركن-الصور-والميديا',
+      bots: 'خدمات-البوتات',
+      giveaways: 'عطايا-القيفواي-والهدايا',
+      voiceCat: 'المجالس الصوتية للسمار',
+      mainVoice: 'مجلس-الديوانية-الصوتي',
+      gamingVoice: 'ديوان-الألعاب-الصوتي',
+      supportCat: 'مجلس الشورى والدعم',
+      tickets: 'فتح-تذكرة-مراجعة',
+      suggestions: 'صحيفة-الاقتراحات',
+      staffApply: 'التقديم-على-الإدارة',
+      adminCat: 'أهل الحل والإشراف (خاص)',
+      staffChat: 'خلوة-المشرفين',
+      logs: 'دفتر-السجل-واللوق',
+    },
+  },
+  {
+    id: 'tactical_bunker',
+    arName: 'المخبأ التكتيكي العسكري',
+    keywords: ['عسكري', 'تكتيك', 'ببجي', 'حرب', 'شرطة', 'ار بي', 'tactical', 'military', 'rp', 'bunker'],
+    rolePalette: ['#64748b', '#ea580c', '#84cc16', '#475569', '#f97316', '#65a30d', '#0284c7', '#eab308', '#334155', '#52525b'],
+    formatCategory: (e, t) => `▬▬【${e} ${t}】▬▬`,
+    formatChannel: (e, s) => `${e}┃${s}`,
+    formatRole: (e, l) => `[${e}] ${l}`,
+    titleDecorator: (b, a) => `🛡️ ${b} [OPS-${a}]`,
+    essentialPhrases: {
+      reception: 'بوابة القاعدة والتوجيه',
+      rules: 'قوانين-الاشتباك-والانضباط',
+      announcements: 'نشرة-الإعلانات-الميدانية',
+      welcome: 'استقبال-الترحيب-بالمجندين',
+      roles: 'شعارات-الرتب-التكتيكية',
+      community: 'ثكنة التواصل والميدان',
+      general: 'الدردشة-العامة-للفرق',
+      media: 'توثيق-الصور-والميديا',
+      bots: 'أنظمة-البوتات-المساعدة',
+      giveaways: 'صناديق-القيفواي-والإمداد',
+      voiceCat: 'قنوات اللاسلكي الصوتية',
+      mainVoice: 'موجة-الاتصال-الرئيسية',
+      gamingVoice: 'لاسلكي-السكوادات-الصوتي',
+      supportCat: 'غرفة العمليات والدعم',
+      tickets: 'بلاغ-وتذكرة-دعم',
+      suggestions: 'تقارير-الاقتراحات',
+      staffApply: 'التقديم-على-الإدارة-العليا',
+      adminCat: 'غرفة القيادة (خاص)',
+      staffChat: 'تواصل-المشرفين',
+      logs: 'سجل-المراقبة-واللوق',
+    },
+  },
+  {
+    id: 'glitch_street',
+    arName: 'ستريت جليتش العصري',
+    keywords: ['ستريت', 'اسود', 'داكن', 'أنمي', 'حديث', 'glitch', 'street', 'dark', 'anime'],
+    rolePalette: ['#e11d48', '#f4f4f5', '#a1a1aa', '#9333ea', '#ef4444', '#6366f1', '#27272a', '#fb7185', '#71717a', '#3f3f46'],
+    formatCategory: (e, t) => `「 ${e} ${t} 」`,
+    formatChannel: (e, s) => `₊˚${e}・${s}`,
+    formatRole: (e, l) => `｢${e}｣ ${l}`,
+    titleDecorator: (b, a) => `🕸️ ${b} 「${a}」`,
+    essentialPhrases: {
+      reception: 'المدخل الحضري والتفاصيل',
+      rules: 'قوانين-الشارع-والاحترام',
+      announcements: 'لوحة-الإعلانات-المضيئة',
+      welcome: 'بوابة-الترحيب-الحضري',
+      roles: 'ملصقات-الرتب-والفئات',
+      community: 'تجمع الزاوية والسوالف',
+      general: 'الدردشة-العامة-المفتوحة',
+      media: 'جدار-الصور-والميديا',
+      bots: 'تحكم-البوتات',
+      giveaways: 'سحوبات-القيفواي-الحصرية',
+      voiceCat: 'سهرات الحي الصوتية',
+      mainVoice: 'استراحة-الصوت-الحضرية',
+      gamingVoice: 'فويس-اللعب-الليلي',
+      supportCat: 'خدمة الدعم والشكاوى',
+      tickets: 'فتح-تذكرة-فورية',
+      suggestions: 'لوح-الاقتراحات',
+      staffApply: 'التقديم-على-طاقم-الإدارة',
+      adminCat: 'غرفة الظل الإدارية (خاص)',
+      staffChat: 'تجمع-المشرفين',
+      logs: 'أرشيف-اللوق-والأحداث',
+    },
+  },
+  {
+    id: 'arctic_ocean',
+    arName: 'المحيط القطبي الجليدي',
+    keywords: ['أزرق', 'بحر', 'محيط', 'ثلج', 'جليد', 'سماوي', 'blue', 'ocean', 'arctic', 'ice'],
+    rolePalette: ['#0284c7', '#38bdf8', '#06b6d4', '#0369a1', '#7dd3fc', '#1d4ed8', '#22d3ee', '#bae6fd', '#0e7490', '#64748b'],
+    formatCategory: (e, t) => `～・ ${e} ${t} ・～`,
+    formatChannel: (e, s) => `${e} ≋ ${s}`,
+    formatRole: (e, l) => `❄ ${e} ${l}`,
+    titleDecorator: (b, a) => `🌊 ${b} ≋ ${a}`,
+    essentialPhrases: {
+      reception: 'ميناء الاستقبال والمعلومات',
+      rules: 'قوانين-الإبحار-والميناء',
+      announcements: 'منارة-الإعلانات-البحرية',
+      welcome: 'ترحيب-بالمسافرين-للمرفأ',
+      roles: 'شارات-الرتب-والسفن',
+      community: 'خليج المجتمع والسوالف',
+      general: 'الدردشة-العامة-على-الشاطئ',
+      media: 'أمواج-الصور-والميديا',
+      bots: 'بوصلة-البوتات',
+      giveaways: 'كنوز-القيفواي-والهدايا',
+      voiceCat: 'أصداء الأعماق الصوتية',
+      mainVoice: 'ديوانية-الميناء-الصوتية',
+      gamingVoice: 'فويس-الألعاب-والغوص',
+      supportCat: 'قارب الإنقاذ والاقتراحات',
+      tickets: 'فتح-تذكرة-الدعم',
+      suggestions: 'رسائل-الاقتراحات',
+      staffApply: 'التقديم-على-الإدارة',
+      adminCat: 'برج القيادة البحري (خاص)',
+      staffChat: 'مقصورة-المشرفين',
+      logs: 'سجل-الرحلة-واللوق',
+    },
+  },
+  {
+    id: 'fiesta_arcade',
+    arName: 'مهرجان الألوان والألعاب',
+    keywords: ['ألوان', 'قوس قزح', 'مرح', 'جيمنج', 'فعاليات', 'مهرجان', 'gaming', 'party', 'fun', 'rainbow'],
+    rolePalette: ['#f43f5e', '#f97316', '#eab308', '#22c55e', '#06b6d4', '#3b82f6', '#8b5cf6', '#ec4899', '#14b8a6', '#94a3b8'],
+    formatCategory: (e, t) => `★━━ ${e} ${t} ━━★`,
+    formatChannel: (e, s) => `${e} ▸ ${s}`,
+    formatRole: (e, l) => `★ ${e} ${l}`,
+    titleDecorator: (b, a) => `🎮 ${b} ★ ${a}`,
+    essentialPhrases: {
+      reception: 'بوابة المهرجان والترحيب',
+      rules: 'قوانين-اللعب-والمرح',
+      announcements: 'مسرح-الإعلانات-والحفلات',
+      welcome: 'ترحيب-بنجوم-المجتمع',
+      roles: 'تذاكر-الرتب-والألوان',
+      community: 'ساحة الفعاليات والسوالف',
+      general: 'الدردشة-العامة-والضحك',
+      media: 'ستوديو-الصور-والميديا',
+      bots: 'ألعاب-البوتات',
+      giveaways: 'عجلة-القيفواي-والجوائز',
+      voiceCat: 'سهرات اللعب والصوت',
+      mainVoice: 'قاعة-الاحتفالات-الصوتية',
+      gamingVoice: 'غرفة-الألعاب-الحماسية',
+      supportCat: 'شباك الخدمة والأفكار',
+      tickets: 'فتح-تذكرة-مساعدة',
+      suggestions: 'بنك-الاقتراحات',
+      staffApply: 'التقديم-على-الإدارة',
+      adminCat: 'كواليس التنظيم (خاص)',
+      staffChat: 'غرفة-المشرفين',
+      logs: 'سجل-المهرجان-واللوق',
+    },
+  },
+];
+
+function cryptoShuffle<T>(arr: readonly T[]): T[] {
+  const copy = [...arr];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = randomInt(i + 1);
+    const tmp = copy[i];
+    copy[i] = copy[j];
+    copy[j] = tmp;
+  }
+  return copy;
+}
+
+function splitEmojiAndTitle(raw: string): { emoji: string; text: string } {
+  const clean = raw.trim();
+  const sepIdx = clean.indexOf('・');
+  if (sepIdx > 0 && sepIdx <= 8) {
+    return {
+      emoji: clean.slice(0, sepIdx).trim() || '✨',
+      text: clean.slice(sepIdx + 1).trim(),
+    };
+  }
+  const spaceIdx = clean.indexOf(' ');
+  if (spaceIdx > 0 && spaceIdx <= 6) {
+    return {
+      emoji: clean.slice(0, spaceIdx).trim() || '✨',
+      text: clean.slice(spaceIdx + 1).trim(),
+    };
+  }
+  return { emoji: '✨', text: clean };
+}
+
+function selectUniqueStylePreset(
+  themeDescription: string,
+  stylePreference?: string,
+  guildId?: string
+): ServerStylePreset {
+  const prefCombined = `${stylePreference || ''} ${themeDescription || ''}`.toLowerCase();
+  const recentGuildIds = guildId ? getRecentServerStyleIds(guildId, 5) : [];
+  const recentGlobalIds = getRecentServerStyleIds(undefined, 4);
+  const recentAvoid = new Set([...recentGuildIds, ...recentGlobalIds]);
+
+  // If caller explicitly named a style aesthetic, honor it first (while still shifting if exact repeat without explicit request)
+  if (stylePreference && stylePreference.trim()) {
+    const explicit = SERVER_STYLE_PRESETS.find((p) =>
+      p.id.toLowerCase() === stylePreference.trim().toLowerCase() ||
+      p.keywords.some((kw) => stylePreference.toLowerCase().includes(kw)) ||
+      p.arName.includes(stylePreference.trim())
+    );
+    if (explicit) return explicit;
+  }
+
+  // Soft keyword matches that are NOT recently used
+  const keywordMatches = SERVER_STYLE_PRESETS.filter(
+    (p) => !recentAvoid.has(p.id) && p.keywords.some((kw) => prefCombined.includes(kw))
+  );
+  if (keywordMatches.length > 0) {
+    return keywordMatches[randomInt(keywordMatches.length)];
+  }
+
+  // Prefer styles NOT in guild's recent history first, then not in global recent history
+  const freshForGuild = SERVER_STYLE_PRESETS.filter((p) => !recentGuildIds.includes(p.id));
+  const pool =
+    freshForGuild.filter((p) => !recentGlobalIds.includes(p.id)).length > 0
+      ? freshForGuild.filter((p) => !recentGlobalIds.includes(p.id))
+      : freshForGuild.length > 0
+        ? freshForGuild
+        : SERVER_STYLE_PRESETS;
+
+  return pool[randomInt(pool.length)];
+}
+
+// Generate even more unique real-world channel names via AI when user asks for 100-500 unique rooms
 async function fetchAiThemedCategories(
   themeDescription: string,
   needChannels: number,
   existingNames: Set<string>,
-  includeStaffApply = false
+  style: ServerStylePreset,
+  includeStaffApply = false,
+  batchSeed = 1
 ): Promise<ArchitectCategorySpec[]> {
   if (needChannels <= 0) return [];
   const categories: ArchitectCategorySpec[] = [];
-  const batchTarget = Math.min(needChannels, 90);
+  const batchTarget = Math.min(needChannels, 95);
   try {
+    const focusAngle =
+      batchSeed === 1
+        ? 'core theme experiences, discussions, sub-communities, and interactive lounges'
+        : batchSeed === 2
+          ? 'advanced specialty rooms, events, tournaments, creator showcases, and regional corners'
+          : 'rare niche hobbies, late-night clubs, archive clubs, and cozy audio hangouts';
+
     const prompt =
-      `Generate ${Math.max(1, Math.ceil(batchTarget / 8))} creative unique Discord categories with about 6-10 UNIQUE real Arabic channels each (total ~${batchTarget} channels) specifically tailored to the custom theme: "${themeDescription}".\n` +
+      `Generate ${Math.max(2, Math.ceil(batchTarget / 7))} creative unique Discord categories with about 6-9 UNIQUE real Arabic channels each (total ~${batchTarget} channels) tailored to: "${themeDescription}".\n` +
+      `Visual Style Theme: "${style.arName}" (Focus batch #${batchSeed}: ${focusAngle}).\n` +
       `Rules:\n` +
-      `- EVERY channel name MUST be unique, descriptive, real-sounding, with one fitting emoji prefix (NO numbers like room-1, روم-2, شات-3!).\n` +
-      `- Avoid duplicating these already-used names: ${Array.from(existingNames).slice(0, 60).join(', ')}.\n` +
+      `- EVERY channel name MUST be unique, descriptive, real-sounding, short clean Arabic words with ONE fitting emoji and NO numbers (NEVER room-1, روم-2, شات-3!).\n` +
+      `- Return clean base names formatted like "🎮 اسم-الغرفة" (the builder will apply the "${style.arName}" frame automatically).\n` +
+      `- Avoid duplicating these already-used names: ${Array.from(existingNames).slice(-80).join(', ')}.\n` +
       (includeStaffApply
         ? `- You may include staff application rooms if relevant.\n`
         : `- DO NOT create any staff application / recruitment room ("التقديم على الإدارة" / "staff-apply") unless explicitly asked.\n`) +
-      `- Focus on theme-specific discussion, media, voice, and activity rooms (foundational rules/welcome/tickets/logs are already created).\n` +
       `- Give EVERY channel a short meaningful Arabic topic explaining its exact purpose.\n` +
-      `- Mix text and voice channels naturally (~80% text, ~20% voice).`;
+      `- Mix text and voice channels naturally (~78% text, ~22% voice).`;
 
     const res = await runUnifiedAi({
       startGeminiModel: 'gemini-3.5-flash-lite',
@@ -690,21 +1215,27 @@ async function fetchAiThemedCategories(
     });
     const parsed = JSON.parse(res.output_text || '{}') as { categories?: ArchitectCategorySpec[] };
     for (const cat of parsed.categories || []) {
+      const catParts = splitEmojiAndTitle(cat.name || 'قسم');
       const cleanChannels: ArchitectChannelSpec[] = [];
       for (const ch of cat.channels || []) {
-        const key = ch.name.trim().toLowerCase();
-        if (!key || existingNames.has(key) || /\b(?:روم|قسم|room|chat)[-_ ]?\d+\b/i.test(ch.name)) continue;
+        if (!ch.name || /\b(?:روم|قسم|room|chat)[-_ ]?\d+\b/i.test(ch.name)) continue;
         if (!includeStaffApply && isStaffApplyRoom(ch.name)) continue;
+        const chParts = splitEmojiAndTitle(ch.name);
+        const slug = chParts.text.replace(/\s+/g, '-');
+        const styledName = style.formatChannel(chParts.emoji, slug).slice(0, 80);
+        const key = slug.toLowerCase();
+        if (!key || existingNames.has(key) || existingNames.has(styledName.toLowerCase())) continue;
         existingNames.add(key);
+        existingNames.add(styledName.toLowerCase());
         cleanChannels.push({
-          name: ch.name.trim().slice(0, 80),
+          name: styledName,
           type: ch.type === 'voice' ? 'voice' : 'text',
-          topic: (ch.topic || `مساحة مخصصة لـ ${ch.name}`).slice(0, 280),
+          topic: (ch.topic || `مساحة مخصصة لـ ${chParts.text}`).slice(0, 280),
         });
       }
       if (cleanChannels.length > 0) {
         categories.push({
-          name: cat.name.trim().slice(0, 80),
+          name: style.formatCategory(catParts.emoji, catParts.text).slice(0, 80),
           channels: cleanChannels,
         });
       }
@@ -719,6 +1250,7 @@ async function fetchAiThemedCategories(
 const DOMAIN_ADJECTIVES = [
   'الاحترافي', 'اليومي', 'الكلاسيكي', 'الموسمي', 'الإبداعي', 'التقني', 'المفتوح', 'النخبوي',
   'التنافسي', 'التعليمي', 'الاستكشافي', 'الثقافي', 'الهادئ', 'السريع', 'المتقدم', 'المشترك',
+  'الليلي', 'العالمي', 'العربي', 'المباشر', 'الحصري', 'الأسبوعي', 'الشهري', 'العملي',
 ];
 const DOMAIN_TOPICS: Array<{ emoji: string; base: string; purpose: string; type: 'text' | 'voice' }> = [
   { emoji: '🎯', base: 'تحديات-الذكاء', purpose: 'تحديات ذهنية ومسابقات تفكير', type: 'text' },
@@ -741,68 +1273,90 @@ const DOMAIN_TOPICS: Array<{ emoji: string; base: string; purpose: string; type:
   { emoji: '🧭', base: 'بوصلة-التطوير', purpose: 'نصائح النمو الشخصي والمهني', type: 'text' },
   { emoji: '🧪', base: 'تجارب-المجتمع', purpose: 'استعراض أفكار وتطبيقات الأعضاء', type: 'text' },
   { emoji: '🎙️', base: 'ندوة-الخبراء', purpose: 'حوار صوتي حول موضوع محدد', type: 'voice' },
+  { emoji: '🏅', base: 'قاعة-الأبطال', purpose: 'تكريم الأعضاء المميزين وإنجازاتهم', type: 'text' },
+  { emoji: '📡', base: 'رادار-الأخبار', purpose: 'متابعة سريعة لآخر المستجدات', type: 'text' },
+  { emoji: '📻', base: 'موجة-السوالف', purpose: 'غرفة صوتية عفوية طوال اليوم', type: 'voice' },
+  { emoji: '🕹️', base: 'منطقة-التحديات', purpose: 'بطولات مصغرة ومنافسات بين الأصدقاء', type: 'text' },
 ];
 
 export async function generateRichFullServerPlan(
   themeDescription: string,
   targetChannelCount = 28,
   targetRoleCount = 25,
-  options?: { includeStaffApply?: boolean }
+  options?: { includeStaffApply?: boolean; stylePreference?: string; guildId?: string }
 ): Promise<FullServerPlan> {
   const includeStaffApply = Boolean(options?.includeStaffApply);
   const desiredTotalChannels = Math.min(Math.max(10, Math.floor(targetChannelCount)), 495);
-  // Discord hard max = 250 roles total (leave ~5 buffer for @everyone / bot roles)
+  // Discord hard max = 250 roles total (leave buffer for @everyone / bot roles)
   const desiredRoles = Math.min(Math.max(10, Math.floor(targetRoleCount)), 240);
 
+  const style = selectUniqueStylePreset(themeDescription, options?.stylePreference, options?.guildId);
+  if (options?.guildId) {
+    recordUsedServerStyle(options.guildId, style.id, style.arName);
+  }
+
   const usedChannelNames = new Set<string>();
+  const usedBaseSlugs = new Set<string>();
   const categories: ArchitectCategorySpec[] = [];
   let totalCount = 0;
 
-  // 1) Reserve essential foundational skeleton FIRST so rules, announcements, welcome, general chat,
-  //    media, voice, tickets, suggestions, giveaways, and mod/logs always exist in their proper places!
-  const essentialClusters: CuratedCluster[] = [
+  // 1) Reserve essential foundational skeleton FIRST with style-specific frames & phrasing + explicit semanticRole!
+  const p = style.essentialPhrases;
+  const essentialClusters: Array<{
+    category: string;
+    staffOnly?: boolean;
+    readOnly?: boolean;
+    channels: Array<{
+      emoji: string;
+      slug: string;
+      type: 'text' | 'voice';
+      topic: string;
+      staffOnly?: boolean;
+      semanticRole: ChannelSemanticRole;
+    }>;
+  }> = [
     {
-      category: '📌・الاستقبال والمعلومات',
+      category: style.formatCategory('📌', p.reception),
       readOnly: true,
       channels: [
-        { name: '📜・القوانين-العامة', type: 'text', topic: 'دستور السيرفر والقواعد الأساسية للجميع' },
-        { name: '📢・الإعلانات-الرسمية', type: 'text', topic: 'أهم أخبار السيرفر والتحديثات الرسمية' },
-        { name: '👋・الترحيب-بالأعضاء', type: 'text', topic: 'استقبال الأعضاء الجدد والتعريف بالمجتمع' },
-        { name: '🎭・اختيار-الرتب', type: 'text', topic: 'اختر رتب الاهتمامات والألعاب والمنطقة' },
+        { emoji: '📜', slug: p.rules, type: 'text', topic: 'دستور السيرفر والقواعد الأساسية للجميع', semanticRole: 'rules' },
+        { emoji: '📢', slug: p.announcements, type: 'text', topic: 'أهم أخبار السيرفر والتحديثات الرسمية', semanticRole: 'announcements' },
+        { emoji: '👋', slug: p.welcome, type: 'text', topic: 'استقبال الأعضاء الجدد والتعريف بالمجتمع', semanticRole: 'welcome' },
+        { emoji: '🎭', slug: p.roles, type: 'text', topic: 'اختر رتب الاهتمامات والألعاب والمنطقة', semanticRole: 'roles' },
       ],
     },
     {
-      category: '💬・المجتمع والدردشة',
+      category: style.formatCategory('💬', p.community),
       channels: [
-        { name: '💭・الدردشة-العامة', type: 'text', topic: 'المجلس الرئيسي للسوالف اليومية' },
-        { name: '🖼️・الصور-والميديا', type: 'text', topic: 'مشاركة الصور والفيديوهات والميمز' },
-        { name: '🤖・أوامر-البوتات', type: 'text', topic: 'استخدم أوامر البوتات والذكاء الاصطناعي هنا' },
-        { name: '🎁・القيفواي-والهدايا', type: 'text', topic: 'سحوبات وجوائز السيرفر المستمرة' },
+        { emoji: '💭', slug: p.general, type: 'text', topic: 'المجلس الرئيسي للسوالف اليومية', semanticRole: 'general' },
+        { emoji: '🖼️', slug: p.media, type: 'text', topic: 'مشاركة الصور والفيديوهات والميمز', semanticRole: 'media' },
+        { emoji: '🤖', slug: p.bots, type: 'text', topic: 'استخدم أوامر البوتات والذكاء الاصطناعي هنا', semanticRole: 'bots' },
+        { emoji: '🎁', slug: p.giveaways, type: 'text', topic: 'سحوبات وجوائز السيرفر المستمرة', semanticRole: 'giveaways' },
       ],
     },
     {
-      category: '🎧・الرومات الصوتية والمجالس',
+      category: style.formatCategory('🎧', p.voiceCat),
       channels: [
-        { name: '🎙️・الديوانية-الرئيسية', type: 'voice', topic: 'الروم الصوتي المفتوح للجميع' },
-        { name: '🎮・غرفة-اللعب-الصوتية', type: 'voice', topic: 'تجمع الأعضاء للعب والتواصل الصوتي' },
+        { emoji: '🎙️', slug: p.mainVoice, type: 'voice', topic: 'الروم الصوتي المفتوح للجميع', semanticRole: 'voice' },
+        { emoji: '🎮', slug: p.gamingVoice, type: 'voice', topic: 'تجمع الأعضاء للعب والتواصل الصوتي', semanticRole: 'voice' },
       ],
     },
     {
-      category: '🆘・الدعم والتذاكر والاقتراحات',
+      category: style.formatCategory('🆘', p.supportCat),
       channels: [
-        { name: '🎫・فتح-تذكرة-دعم', type: 'text', topic: 'تواصل مع الإدارة لأي مساعدة أو شكوى' },
-        { name: '💡・صندوق-الاقتراحات', type: 'text', topic: 'أفكارك لتطوير السيرفر للأفضل' },
+        { emoji: '🎫', slug: p.tickets, type: 'text', topic: 'تواصل مع الإدارة لأي مساعدة أو شكوى', semanticRole: 'tickets' },
+        { emoji: '💡', slug: p.suggestions, type: 'text', topic: 'أفكارك لتطوير السيرفر للأفضل', semanticRole: 'suggestions' },
         ...(includeStaffApply
-          ? [{ name: '📝・التقديم-على-الإدارة', type: 'text' as const, topic: 'انضم لفريق الإشراف والمساعدة' }]
+          ? [{ emoji: '📝', slug: p.staffApply, type: 'text' as const, topic: 'انضم لفريق الإشراف والمساعدة', semanticRole: 'staff_apply' as const }]
           : []),
       ],
     },
     {
-      category: '🛡️・الإدارة والإشراف (خاص)',
+      category: style.formatCategory('🛡️', p.adminCat),
       staffOnly: true,
       channels: [
-        { name: '🛡️・شات-المشرفين', type: 'text', topic: 'التنسيق اليومي بين طاقم الإشراف', staffOnly: true },
-        { name: '📋・سجل-الرسائل-واللوق', type: 'text', topic: 'مراقبة السجلات والرسائل المحذوفة والعقوبات', staffOnly: true },
+        { emoji: '🛡️', slug: p.staffChat, type: 'text', topic: 'التنسيق اليومي بين طاقم الإشراف', staffOnly: true, semanticRole: 'staff_chat' },
+        { emoji: '📋', slug: p.logs, type: 'text', topic: 'مراقبة السجلات والرسائل المحذوفة والعقوبات', staffOnly: true, semanticRole: 'logs' },
       ],
     },
   ];
@@ -811,22 +1365,25 @@ export async function generateRichFullServerPlan(
     if (totalCount + 1 >= desiredTotalChannels) break;
     const fresh: ArchitectChannelSpec[] = [];
     for (const ch of cluster.channels) {
-      if (!includeStaffApply && isStaffApplyRoom(ch.name)) continue;
-      const k = ch.name.toLowerCase();
+      if (!includeStaffApply && ch.semanticRole === 'staff_apply') continue;
+      const styledName = style.formatChannel(ch.emoji, ch.slug).slice(0, 80);
+      const k = styledName.toLowerCase();
       if (usedChannelNames.has(k)) continue;
       if (totalCount + 1 + fresh.length >= desiredTotalChannels) break;
       usedChannelNames.add(k);
+      usedBaseSlugs.add(ch.slug.toLowerCase());
       fresh.push({
-        name: ch.name,
+        name: styledName,
         type: ch.type,
         topic: ch.topic,
         staffOnly: cluster.staffOnly || ch.staffOnly,
         readOnly: cluster.readOnly,
+        semanticRole: ch.semanticRole,
       });
     }
     if (fresh.length > 0) {
       categories.push({
-        name: cluster.category,
+        name: cluster.category.slice(0, 80),
         staffOnly: cluster.staffOnly,
         channels: fresh,
       });
@@ -834,36 +1391,50 @@ export async function generateRichFullServerPlan(
     }
   }
 
-  // 2) Add AI custom themed categories tailored specifically to the user's description
-  const remainingForAi = Math.max(0, desiredTotalChannels - totalCount);
-  const aiInitial = await fetchAiThemedCategories(
-    themeDescription,
-    Math.min(remainingForAi, 90),
-    usedChannelNames,
-    includeStaffApply
-  );
-  for (const cat of aiInitial) {
-    if (totalCount + 1 >= desiredTotalChannels) break;
-    const roomBudget = desiredTotalChannels - totalCount - 1;
-    const sliced = cat.channels.slice(0, roomBudget);
-    if (sliced.length > 0) {
-      categories.push({ ...cat, channels: sliced });
-      totalCount += 1 + sliced.length;
+  // 2) Add AI custom themed categories tailored to BOTH the theme & style (multiple batches for huge servers!)
+  const aiBatchCount = desiredTotalChannels >= 260 ? 2 : 1;
+  for (let b = 1; b <= aiBatchCount; b++) {
+    const remainingForAi = Math.max(0, desiredTotalChannels - totalCount);
+    if (remainingForAi <= 4) break;
+    const aiBatch = await fetchAiThemedCategories(
+      themeDescription,
+      Math.min(remainingForAi, 90),
+      usedChannelNames,
+      style,
+      includeStaffApply,
+      b
+    );
+    for (const cat of aiBatch) {
+      if (totalCount + 1 >= desiredTotalChannels) break;
+      const roomBudget = desiredTotalChannels - totalCount - 1;
+      const sliced = cat.channels.slice(0, roomBudget);
+      if (sliced.length > 0) {
+        categories.push({ ...cat, channels: sliced });
+        totalCount += 1 + sliced.length;
+      }
     }
   }
 
-  // 3) Fill remaining budget from curated thematic clusters & expansions (deduplicated, respects includeStaffApply)
-  for (const cluster of [...CURATED_CLUSTERS, ...EXTRA_THEMATIC_EXPANSIONS]) {
+  // 3) Fill remaining budget from SHUFFLED curated clusters & expansions formatted with the chosen style!
+  const shuffledPools = cryptoShuffle([...CURATED_CLUSTERS, ...EXTRA_THEMATIC_EXPANSIONS]);
+  for (const cluster of shuffledPools) {
     if (totalCount + 1 >= desiredTotalChannels) break;
+    const catParts = splitEmojiAndTitle(cluster.category);
+    const styledCatName = style.formatCategory(catParts.emoji, catParts.text).slice(0, 80);
     const fresh: ArchitectChannelSpec[] = [];
-    for (const ch of cluster.channels) {
+    for (const ch of cryptoShuffle(cluster.channels)) {
       if (!includeStaffApply && isStaffApplyRoom(ch.name)) continue;
-      const k = ch.name.toLowerCase();
+      const chParts = splitEmojiAndTitle(ch.name);
+      const slugKey = chParts.text.toLowerCase();
+      if (usedBaseSlugs.has(slugKey)) continue;
+      const styledChName = style.formatChannel(chParts.emoji, chParts.text).slice(0, 80);
+      const k = styledChName.toLowerCase();
       if (usedChannelNames.has(k)) continue;
       if (totalCount + 1 + fresh.length >= desiredTotalChannels) break;
       usedChannelNames.add(k);
+      usedBaseSlugs.add(slugKey);
       fresh.push({
-        name: ch.name,
+        name: styledChName,
         type: ch.type,
         topic: ch.topic,
         staffOnly: cluster.staffOnly || (ch as { staffOnly?: boolean }).staffOnly,
@@ -871,13 +1442,13 @@ export async function generateRichFullServerPlan(
       });
     }
     if (fresh.length > 0) {
-      const existingCat = categories.find((c) => c.name === cluster.category);
+      const existingCat = categories.find((c) => c.name === styledCatName);
       if (existingCat) {
         existingCat.channels.push(...fresh);
         totalCount += fresh.length;
       } else {
         categories.push({
-          name: cluster.category,
+          name: styledCatName,
           staffOnly: cluster.staffOnly,
           channels: fresh,
         });
@@ -886,58 +1457,75 @@ export async function generateRichFullServerPlan(
     }
   }
 
-  // 3) If still aiming for up to 500 channels, synthesize unique real descriptive names (NO bare numbers!)
+  // 4) If building up to 500 channels, synthesize unique real descriptive names using SHUFFLED adjectives & topics in the chosen style!
+  const shuffledAdjs = cryptoShuffle(DOMAIN_ADJECTIVES);
+  const shuffledTopics = cryptoShuffle(DOMAIN_TOPICS);
+  const extraCatMeta = cryptoShuffle([
+    { emoji: '🌐', title: 'مساحات-المجتمع-الواسعة' },
+    { emoji: '🚀', title: 'مبادرات-ومشاريع-الأعضاء' },
+    { emoji: '🧭', title: 'زوايا-الحوار-المتنوعة' },
+    { emoji: '🎭', title: 'ملتقى-الهوايات-والإبداع' },
+    { emoji: '🏆', title: 'ساحات-التنافس-والمرح' },
+    { emoji: '📚', title: 'أكاديمية-المعرفة-والنقاش' },
+    { emoji: '🌟', title: 'مجالس-النخبة-والإلهام' },
+    { emoji: '🎙️', title: 'قاعات-الاجتماعات-المفتوحة' },
+  ]);
+
   let adjIdx = 0;
   let extraCats = 0;
-  const extraCatTitles = [
-    '🌐・مساحات-المجتمع-الواسعة',
-    '🚀・مبادرات-ومشاريع-الأعضاء',
-    '🧭・زوايا-الحوار-المتنوعة',
-    '🎭・ملتقى-الهوايات-والإبداع',
-    '🏆・ساحات-التنافس-والمرح',
-    '📚・أكاديمية-المعرفة-والنقاش',
-    '🌟・مجالس-النخبة-والإلهام',
-    '🎙️・قاعات-الاجتماعات-المفتوحة',
-  ];
-  while (totalCount + 1 < desiredTotalChannels && adjIdx < DOMAIN_ADJECTIVES.length) {
-    const adj = DOMAIN_ADJECTIVES[adjIdx++];
-    const catName = extraCatTitles[extraCats++ % extraCatTitles.length] + `-${adj}`;
+  while (totalCount + 1 < desiredTotalChannels && adjIdx < shuffledAdjs.length) {
+    const adj = shuffledAdjs[adjIdx++];
+    const meta = extraCatMeta[extraCats++ % extraCatMeta.length];
+    const catName = style.formatCategory(meta.emoji, `${meta.title}-${adj}`).slice(0, 80);
     const fresh: ArchitectChannelSpec[] = [];
-    for (const tpl of DOMAIN_TOPICS) {
+    for (const tpl of cryptoShuffle(shuffledTopics)) {
       if (totalCount + 1 + fresh.length >= desiredTotalChannels) break;
-      const realName = `${tpl.emoji}・${tpl.base}-${adj}`;
+      const realName = style.formatChannel(tpl.emoji, `${tpl.base}-${adj}`).slice(0, 80);
       const k = realName.toLowerCase();
       if (usedChannelNames.has(k)) continue;
       usedChannelNames.add(k);
       fresh.push({
-        name: realName.slice(0, 80),
+        name: realName,
         type: tpl.type,
         topic: `${tpl.purpose} (${adj})`,
       });
     }
     if (fresh.length > 0) {
-      categories.push({ name: catName.slice(0, 80), channels: fresh });
+      categories.push({ name: catName, channels: fresh });
       totalCount += 1 + fresh.length;
     }
   }
 
-  // Build unique roles list with REAL Discord permissions
+  // 5) Build unique roles list styled & recolored to match this exact server aesthetic palette!
   const roles: ArchitectRoleSpec[] = [];
   const usedRoleNames = new Set<string>();
-  for (const r of CURATED_ROLES) {
-    if (roles.length >= desiredRoles) break;
-    usedRoleNames.add(r.name.toLowerCase());
-    roles.push(r);
-  }
-  for (const grp of EXTRA_ROLE_GROUPS) {
-    for (const baseName of grp.names) {
+  const palette = style.rolePalette;
+
+  CURATED_ROLES.forEach((r, idx) => {
+    if (roles.length >= desiredRoles) return;
+    const parts = splitEmojiAndTitle(r.name);
+    const styledRoleName = style.formatRole(parts.emoji, parts.text).slice(0, 80);
+    usedRoleNames.add(styledRoleName.toLowerCase());
+    const paletteColor = palette[idx % palette.length] || r.colorHex;
+    roles.push({
+      ...r,
+      name: styledRoleName,
+      colorHex: paletteColor,
+    });
+  });
+
+  const shuffledRoleGroups = cryptoShuffle(EXTRA_ROLE_GROUPS);
+  for (let gIdx = 0; gIdx < shuffledRoleGroups.length; gIdx++) {
+    const grp = shuffledRoleGroups[gIdx];
+    const grpColor = palette[(gIdx + 2) % palette.length] || grp.colorHex;
+    for (const baseName of cryptoShuffle(grp.names)) {
       if (roles.length >= desiredRoles) break;
-      const fullName = `${grp.prefix} ${baseName}`;
+      const fullName = style.formatRole(grp.prefix, baseName).slice(0, 80);
       if (usedRoleNames.has(fullName.toLowerCase())) continue;
       usedRoleNames.add(fullName.toLowerCase());
       roles.push({
-        name: fullName.slice(0, 80),
-        colorHex: grp.colorHex,
+        name: fullName,
+        colorHex: grpColor,
         hoist: false,
         mentionable: grp.prefix === '🔔',
         permissions:
@@ -950,15 +1538,16 @@ export async function generateRichFullServerPlan(
     }
   }
 
-  const randomizedTheme = themeDescription.trim() || 'مجتمع عربي متكامل';
-  const seedHash = Array.from(randomizedTheme).reduce((acc, c) => acc + c.charCodeAt(0), 0);
-  const selectedAdj = DOMAIN_ADJECTIVES[seedHash % DOMAIN_ADJECTIVES.length] || 'الرئيسي';
-  const finalTitle = `${randomizedTheme.slice(0, 50)} ✦ ${selectedAdj}`;
+  const cleanTheme = themeDescription.trim() || 'مجتمع عربي متكامل';
+  const selectedAdj = shuffledAdjs[0] || 'الفريد';
+  const finalTitle = style.titleDecorator(cleanTheme.slice(0, 48), selectedAdj);
 
   return {
     serverTitle: finalTitle,
+    styleId: style.id,
+    styleNameAr: style.arName,
     welcomeMessage:
-      `أهلاً بك في **${finalTitle}**! تم تصميم هذا السيرفر خصيصاً بنمط فريد ومتكامل، مع أقسام ورومات ورتب حقيقية ومخصصة بالكامل لخدمتكم.`,
+      `أهلاً بك في **${finalTitle}** (نمط **${style.arName}**)! تم تصميم هذا السيرفر بستايل فريد ومختلف كلياً مع أقسام ورومات ورتب حقيقية ومخصصة بالكامل لخدمتكم.`,
     roles,
     categories,
   };

@@ -28,6 +28,13 @@ import {
   trySurgicalLocalImageEdit,
 } from './discordImageEditor.ts';
 import { stripBottomWatermark } from './discordCharacterStudio.ts';
+import {
+  balanceLightingAndCompositeEyes,
+  ensureRealWorldEyeAndLightingStudy,
+  hasFaceOrCharacterSubject,
+  inspectRenderedEyesAndLighting,
+  type EyeAndLightingAudit,
+} from './discordEyeAndLightStudio.ts';
 
 // ==========================================
 // 1. PHOTOREALISTIC AI IMAGE STUDIO (OpenAI Images + Free Pollinations Flux + Self-Evolving Vision Critic)
@@ -990,6 +997,20 @@ export async function generateCustomImagePng(
     return null;
   };
 
+  const needsFaceTraining =
+    hasFaceOrCharacterSubject(prompt) ||
+    category === 'portrait' ||
+    category === 'anime' ||
+    category === 'gaming' ||
+    category === '3d';
+  if (needsFaceTraining) {
+    // Warm up real-world web eye & portrait lighting study quickly (non-blocking past 2.2s)
+    await Promise.race([
+      ensureRealWorldEyeAndLightingStudy(false),
+      new Promise<void>((r) => setTimeout(r, 2200)),
+    ]);
+  }
+
   // Step 1: ChatGPT-caliber Prompt Architect enriched by SQLite learned rules & top past examples
   const arced = await architectEliteImagePrompt(prompt, {
     transparent,
@@ -1017,9 +1038,13 @@ export async function generateCustomImagePng(
   let bestScore: number | undefined;
   let wasRefined = false;
 
+  // Step 2.5: Dedicated Vision Audit for Eyes Symmetry & Lighting Balance
+  let eyeLightAudit: EyeAndLightingAudit | null = null;
+  if (!skipCritique) {
+    eyeLightAudit = await inspectRenderedEyesAndLighting(bestBuffer, prompt);
+  }
+
   // Step 3: Self-Learning Vision Critique -> Auto-Refine v2 Loop (learns permanently in SQLite!)
-  // NOTE: On the rate-limited free Pollinations tier (1 img / 45s), still run Vision critique & save
-  // the lesson permanently to SQLite, but skip immediate v2 regeneration so we never trip 402!
   const canAutoRefineNow = hasUnthrottledImageEngine();
   if (!skipCritique) {
     const c1 = await critiqueAndLearnImage({
@@ -1030,57 +1055,94 @@ export async function generateCustomImagePng(
       category,
       aspect,
     });
-    bestScore = c1.score;
+    const severeEyeOrLightIssue = Boolean(
+      eyeLightAudit?.hasFacesOrEyes &&
+        (eyeLightAudit.eyesScore < 6.6 || eyeLightAudit.lightingScore < 6.4)
+    );
+    bestScore = eyeLightAudit?.hasFacesOrEyes
+      ? Number(((c1.score + eyeLightAudit.eyesScore + eyeLightAudit.lightingScore) / 3).toFixed(1))
+      : c1.score;
 
-    // If unthrottled engine active and score < 7.6, automatically regenerate a refined v2!
-    if (canAutoRefineNow && c1.score < 7.6 && (c1.improvedPrompt || c1.flaws)) {
-      const refinedPromptText = c1.improvedPrompt
-        ? applyTransparentGuide(c1.improvedPrompt)
-        : applyTransparentGuide(
-            (
-              await architectEliteImagePrompt(prompt, {
-                transparent,
-                aspect,
-                isEdit: Boolean(options?.referenceImageBuffer),
-                category,
-                critiqueToFix: c1.flaws || c1.critique,
-              })
-            ).prompt
-          );
+    // If unthrottled engine active and either overall score < 7.6 OR eyes/lighting flawed, regenerate refined v2!
+    if (
+      canAutoRefineNow &&
+      (c1.score < 7.6 || severeEyeOrLightIssue) &&
+      (eyeLightAudit?.fixPromptEn || c1.improvedPrompt || c1.flaws)
+    ) {
+      const fixDetails = [
+        eyeLightAudit?.eyeIssues ? `Eye fixes: ${eyeLightAudit.eyeIssues}` : '',
+        eyeLightAudit?.lightingIssues ? `Lighting fixes: ${eyeLightAudit.lightingIssues}` : '',
+        c1.flaws || c1.critique || '',
+      ]
+        .filter(Boolean)
+        .join(' | ');
+      const candidatePrompt =
+        severeEyeOrLightIssue && eyeLightAudit?.fixPromptEn
+          ? applyTransparentGuide(eyeLightAudit.fixPromptEn)
+          : c1.improvedPrompt
+            ? applyTransparentGuide(c1.improvedPrompt)
+            : applyTransparentGuide(
+                (
+                  await architectEliteImagePrompt(prompt, {
+                    transparent,
+                    aspect,
+                    isEdit: Boolean(options?.referenceImageBuffer),
+                    category,
+                    critiqueToFix: fixDetails,
+                  })
+                ).prompt
+              );
 
-      const v2 = await renderOnce(refinedPromptText, Boolean(options?.referenceImageBuffer));
+      const v2 = await renderOnce(candidatePrompt, Boolean(options?.referenceImageBuffer));
       if (v2 && v2.buffer.length > 4096) {
-        const c2 = await critiqueAndLearnImage({
-          buffer: v2.buffer,
-          rawPrompt: prompt,
-          engineeredPrompt: refinedPromptText,
-          provider: v2.provider,
-          category,
-          aspect,
-          refinedFromId: c1.recordId || undefined,
-        });
-        if (c2.score >= c1.score) {
+        const [c2, audit2] = await Promise.all([
+          critiqueAndLearnImage({
+            buffer: v2.buffer,
+            rawPrompt: prompt,
+            engineeredPrompt: candidatePrompt,
+            provider: v2.provider,
+            category,
+            aspect,
+            refinedFromId: c1.recordId || undefined,
+          }),
+          inspectRenderedEyesAndLighting(v2.buffer, prompt),
+        ]);
+        const v2Combined = audit2?.hasFacesOrEyes
+          ? (c2.score + audit2.eyesScore + audit2.lightingScore) / 3
+          : c2.score;
+        if (v2Combined >= (bestScore ?? c1.score)) {
           bestBuffer = v2.buffer;
-          bestProvider = `${v2.provider} (v2 refined)`;
-          bestScore = c2.score;
+          bestProvider = `${v2.provider} (v2 eye/light refined)`;
+          bestScore = Number(v2Combined.toFixed(1));
+          eyeLightAudit = audit2 ?? eyeLightAudit;
           wasRefined = true;
         }
       }
     }
   }
 
-  // Step 4: Studio post-processing (transparency cutout + exact size + crisp micro-contrast polish)
+  // Step 4: Optical Eye Compositing + Lighting Balance + Studio Post-Processing
   let finalBuffer = bestBuffer;
   let finalExt: 'png' | 'jpg' = 'png';
   try {
+    if (!transparent && !skipCritique && eyeLightAudit) {
+      const balanced = await balanceLightingAndCompositeEyes(finalBuffer, eyeLightAudit);
+      if (balanced.appliedLighting || balanced.compositedEyesCount > 0) {
+        finalBuffer = balanced.buffer;
+        if (balanced.compositedEyesCount > 0) {
+          bestProvider = `${bestProvider}+eyeLight`;
+        }
+      }
+    }
+
     if (transparent) {
       finalBuffer = await removeSolidBackgroundToTransparent(finalBuffer);
       finalBuffer = await resizeImageExact(finalBuffer, width, height, true);
     } else {
       finalBuffer = await sharp(finalBuffer)
         .resize(width, height, { fit: 'cover', position: 'centre', kernel: sharp.kernel.lanczos3 })
-        .modulate({ saturation: 1.12, brightness: 1.03 })
-        .linear(1.08, -6)
+        .modulate({ saturation: 1.07, brightness: 1.01 })
+        .linear(1.05, -4)
         .sharpen({ sigma: 0.85, m1: 0.75, m2: 1.9 })
         .png({ compressionLevel: 6 })
         .toBuffer();

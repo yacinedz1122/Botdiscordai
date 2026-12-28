@@ -2,6 +2,10 @@ import sharp from 'sharp';
 import { db } from './db.ts';
 import { runUnifiedAi } from './aiCascade.ts';
 import { getCharacterVisualAnchorPrompt } from './discordCharacterStudio.ts';
+import {
+  getCachedEyeAndLightingStudy,
+  hasFaceOrCharacterSubject,
+} from './discordEyeAndLightStudio.ts';
 
 // ── SQLite Persistent Self-Evolution Memory ──────────────────────────────────
 
@@ -232,22 +236,38 @@ export async function architectEliteImagePrompt(
     ? `\nMANDATORY ICONIC CHARACTER APPEARANCE (preserve exact outfit, hat, glasses, hair, colors & build verbatim): ${charAnchor}\n`
     : '';
 
+  const hasFaces =
+    hasFaceOrCharacterSubject(clean) ||
+    category === 'portrait' ||
+    category === 'anime' ||
+    category === 'gaming' ||
+    category === '3d';
+  const eyeStudy = hasFaces ? getCachedEyeAndLightingStudy() : null;
+  const eyeLightBlock = eyeStudy
+    ? `\nREAL-WORLD PHOTO EYE & LIGHTING TRAINING (MANDATORY whenever faces/eyes appear):\n` +
+      `- Eye Drawing Rule: ${eyeStudy.eyeAnatomyRule}\n` +
+      `- Lighting Balance Rule: ${eyeStudy.lightingBalanceRule}\n` +
+      `- Include concise positive descriptors naturally: "${eyeStudy.promptTokensEn}"\n`
+    : '';
+
   try {
     const res = await runUnifiedAi({
       startGeminiModel: 'gemini-helium',
       thinking_level: 'low',
       input:
         `You are a master diffusion prompt engineer trained to make BOTH flagship models (GPT-Image/FLUX) AND compact models (Sana) produce breathtaking, ultra-accurate art.\n` +
-        `Rewrite the user's request into ONE dense, crystal-clear, comma-separated English prompt (STRICTLY 35 to 60 words max, under 440 characters).\n` +
+        `Rewrite the user's request into ONE dense, crystal-clear, comma-separated English prompt (STRICTLY 40 to 65 words max, under 460 characters).\n` +
         `CRITICAL TRAINING RULES:\n` +
         `1. Put the EXACT art medium/style FIRST (e.g., if gaming/GTA -> "vibrant stylized 3D GTA San Andreas promotional game art"; if anime -> "theatrical anime key visual"; otherwise "ultra-sharp cinematic photograph").\n` +
         `2. Put ALL subjects, exact clothing COLORS, distinctive accessories (hat shape, glasses, beard, weapon, aura), and body build RIGHT AT THE FRONT so nothing is dropped.\n` +
         `3. If TWO characters are requested, write explicitly: "on the LEFT: <Char A exact build+outfit+color>, on the RIGHT: <Char B exact build+outfit+color>" in ONE wide frame.\n` +
-        `4. End with concise setting, lighting direction, and crispness tokens (e.g., "sunny Grove Street palm trees, golden rim lighting, crisp sharp details, rich color contrast").\n` +
-        `5. NEVER write negative phrases ("no text", "no blurry", "avoid watermark", "without", "zero glitches") — compact models mistakenly draw negated words!\n` +
-        `6. Composition: ${aspectHint}. ${bgHint}\n` +
-        `7. Output ONLY the raw English prompt string with zero markdown, zero labels, and zero quotes.` +
+        `4. If ANY person/character has eyes/face, ALWAYS include crisp symmetrical eyes aligned on the horizontal head axis, detailed iris with dark limbal ring, matching corneal catchlights, and balanced 45-degree 3-point lighting with clean soft fill so eye sockets never turn muddy or mismatched.\n` +
+        `5. End with concise setting, lighting direction, and crispness tokens (e.g., "sunny Grove Street palm trees, golden rim lighting, crisp sharp details, rich color contrast").\n` +
+        `6. NEVER write negative phrases ("no text", "no blurry", "avoid watermark", "without", "zero glitches") — compact models mistakenly draw negated words!\n` +
+        `7. Composition: ${aspectHint}. ${bgHint}\n` +
+        `8. Output ONLY the raw English prompt string with zero markdown, zero labels, and zero quotes.` +
         charBlock +
+        eyeLightBlock +
         evoBlock +
         exBlock +
         critiqueBlock +
@@ -408,8 +428,8 @@ export async function critiqueAndLearnImage(params: {
             `Category: ${params.category}\n` +
             `Score honestly from 1.0 to 10.0 across:\n` +
             `1. Prompt accuracy (did it include every requested detail?)\n` +
-            `2. Lighting, composition & visual polish\n` +
-            `3. Sharpness, anatomy, clean hands/faces/text (zero glitches/artifacts)\n` +
+            `2. Lighting balance, key/fill/rim exposure harmony & composition (check if face vs background lighting is balanced with no blown highlights or black eye sockets)\n` +
+            `3. Sharpness, anatomy, and ESPECIALLY EYE QUALITY: inspect left vs right eye pupil alignment, symmetrical iris clarity, upper-eyelid occlusion, and synced corneal catchlights (penalize heavily if eyes are crossed, melted, blank, or asymmetrical!)\n` +
             `Return STRICT JSON:\n` +
             `- score: numeric 1..10 (be strict: average=6.5, very good=8.0, studio masterpiece=9.2+)\n` +
             `- critique: brief 1-sentence assessment\n` +

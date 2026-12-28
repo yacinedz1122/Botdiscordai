@@ -250,6 +250,16 @@ import {
   updateBoostThankConfig,
 } from './discordBoosts.ts';
 import {
+  captureGuildSnapshot,
+  ensureInitialGuildSnapshot,
+  formatGuildSnapshotsHint,
+  formatKnownDirectoryContext,
+  listGuildSnapshots,
+  recordKnownGuild,
+  restoreGuildSnapshot,
+  searchKnownPeopleAndServers,
+} from './discordServerHistory.ts';
+import {
   buildDownloadableArtifact,
   editForgedGameOrFile,
   findTargetForgedProject,
@@ -314,6 +324,7 @@ import {
   type BotPresenceStatus,
 } from './discordGlobalProfile.ts';
 import {
+  blockUserByCreator,
   canUserCustomizeTone,
   checkRelationshipToolGate,
   classifyUserTone,
@@ -321,7 +332,15 @@ import {
   forgiveUser,
   getHiddenRelationshipPrompt,
   getUserRelationship,
+  listBlockedUsers,
+  unblockUserByCreator,
 } from './discordRelationship.ts';
+import {
+  deleteCreatorProject,
+  formatCreatorProjectsContext,
+  listCreatorProjects,
+  upsertCreatorProject,
+} from './discordCreatorProjects.ts';
 import {
   cancelGiveaway,
   createGuildGiveaway,
@@ -436,6 +455,10 @@ import {
   findEvidenceMessagesForScreenshot,
   renderDiscordMessagesScreenshotPng,
 } from './discordScreenshots.ts';
+import {
+  ensureRealWorldEyeAndLightingStudy,
+  getEyeAndLightingArtMasteryPrompt,
+} from './discordEyeAndLightStudio.ts';
 
 const lastEmailListCache = new Map<
   string,
@@ -1969,26 +1992,28 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'update_user_persona',
     description:
-      'Permanently save or update a person preferred Arabic name (e.g. "أحمد"), communication style/dialect notes, personality traits/how Tiro should treat them, or add a permanent long-term fact that must be remembered forever.',
+      'Permanently save or update a person preferred Arabic name (e.g. "أحمد"), communication style/dialect notes, personality traits/how Tiro should treat them, OR save any likes, favorites, hobbies, dislikes, or long-term facts (e.g. "يحب القهوة والأنمي", "ما يحب الألعاب البطيئة") shared in DM or server chat so Tiro remembers forever.',
     parameters: {
       type: 'object',
       properties: {
         targetUserId: { type: 'string', description: 'Optional user ID/mention (defaults to caller).' },
+        targetUserName: { type: 'string', description: 'Optional person name/username if no @mention or ID was given.' },
         preferredName: { type: 'string', description: 'Preferred display/Arabic name (e.g. أحمد).' },
         styleNotes: { type: 'string', description: 'How this person talks (dialect, tone, emojis, length).' },
         personalityTraits: { type: 'string', description: 'How Tiro should treat them (e.g. chill, witty, formal, supportive).' },
-        addFact: { type: 'string', description: 'Permanent fact to remember forever about them.' },
+        addFact: { type: 'string', description: 'Permanent fact, like, favorite, hobby, or dislike to remember forever about them.' },
       },
     },
   },
   {
     type: 'function' as const,
     name: 'get_user_persona',
-    description: 'Read everything Tiro remembers permanently about the caller or a mentioned user (preferred name, style, personality, facts, interaction count).',
+    description: 'Read everything Tiro remembers permanently about the caller or any target user (preferred name, likes/favorites, dislikes, style, personality, facts, interaction count). Works by ID, mention, or person name.',
     parameters: {
       type: 'object',
       properties: {
         targetUserId: { type: 'string', description: 'Optional user ID/mention (defaults to caller).' },
+        targetUserName: { type: 'string', description: 'Optional person name/username to look up across servers/DMs.' },
       },
     },
   },
@@ -2387,11 +2412,15 @@ const BOT_TOOLS = [
     type: 'function' as const,
     name: 'build_full_server',
     description:
-      'Design and build a complete Discord server with REAL unique descriptive names, purposes/topics, and full role permissions (NO dummy numbered rooms!). Does NOT create staff-application rooms unless caller explicitly requested staff applications (includeStaffApply: true). Returns keyChannels IDs (rulesChannelId, welcomeChannelId, announcementsChannelId, generalChannelId, rolesChannelId, mediaChannelId, giveawaysChannelId, suggestionsChannelId, ticketsChannelId, logChannelId, staffApplyChannelId, voiceLoungeId) so you can immediately wire requested systems into their EXACT dedicated rooms. Supports up to 500 channels & 240 uniquely named roles.',
+      'Design and build a complete Discord server with a FRESH UNIQUE visual style on every build (never repeating the same style!) with REAL unique descriptive names, purposes/topics, and full role permissions (NO dummy numbered rooms!). Automatically snapshots the previous server state first so the owner can rollback anytime. Does NOT create staff-application rooms unless caller explicitly requested staff applications (includeStaffApply: true). Returns keyChannels IDs + styleName. Supports up to 500 channels & 240 uniquely named roles.',
     parameters: {
       type: 'object',
       properties: {
         serverThemeDescription: { type: 'string' },
+        styleTheme: {
+          type: 'string',
+          description: 'Optional requested aesthetic style (e.g. "ملكي ذهبي", "سايبر نيون", "هادئ", "فضائي", "قرمزي", "تكتيكي"). Omit to automatically rotate to a completely fresh unused style!',
+        },
         targetChannelCount: {
           type: 'number',
           description: 'Requested total channels with real unique names & topics (up to Discord max 500; defaults to ~28 if not specified).',
@@ -2882,6 +2911,31 @@ const BOT_TOOLS = [
           description: 'Set true to forgive and unblock all users back to normal friendly state.',
         },
       },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'manage_tiro_block',
+    description:
+      'CREATOR-ONLY (ياسين / 0u2w.): Block a specific user so Tiro stops talking/replying to them completely everywhere (servers, DMs, voice, commands), unblock them, or list currently blocked users. Never blocks creator ياسين.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['block', 'unblock', 'list'],
+          description: '"block" to stop Tiro talking to targetUser, "unblock" to allow again, "list" to show blocked users.',
+        },
+        targetUser: {
+          type: 'string',
+          description: 'Target user mention (@user), Discord user ID, or name/username across known people.',
+        },
+        reason: {
+          type: 'string',
+          description: 'Optional short reason note for blocking.',
+        },
+      },
+      required: ['action'],
     },
   },
   {
@@ -4496,6 +4550,75 @@ const BOT_TOOLS = [
       required: ['action'],
     },
   },
+  {
+    type: 'function' as const,
+    name: 'manage_server_snapshots',
+    description:
+      'List saved server structure/name/role snapshots, save a manual checkpoint, OR restore the server back to how it was before: the FIRST original version ("first" / "السيرفر الأول"), the IMMEDIATELY PREVIOUS version ("previous" / "السيرفر اللي قبل هذا"), or a specific version number ("1", "2", ...).',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'save', 'restore'],
+          description: '"list" to view saved server versions, "save" to store current layout, "restore" to roll back the server.',
+        },
+        targetVersion: {
+          type: 'string',
+          description: 'For restore: "first" (الأول الأصلي), "previous" (اللي قبل هذا), or a version number like "2".',
+        },
+        reason: {
+          type: 'string',
+          description: 'Optional short reason note when saving manually.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'recall_known_people_and_servers',
+    description:
+      'Search Tiro universal persistent memory of ALL people (current usernames, display names, server nicknames, AND historical past names/aliases across every server/DM) and ALL servers (current names AND historical past server names).',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Optional person name, nickname, past name, server name, or ID to look up (omit to list recent known people & servers).',
+        },
+        scope: {
+          type: 'string',
+          enum: ['all', 'people', 'servers'],
+          description: 'Filter results to people, servers, or both (default "all").',
+        },
+      },
+    },
+  },
+  {
+    type: 'function' as const,
+    name: 'manage_creator_projects',
+    description:
+      'Read or update creator ياسين (0u2w.) future projects, startup ideas, status updates, and priorities (such as Toka / توكا social platform currently paused while focusing on Tiro). Only creator ياسين can upsert/delete projects; anyone can list/read.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['list', 'upsert', 'delete'],
+          description: '"list" to read all projects, "upsert" (creator-only) to add/update a project or plan, "delete" (creator-only) to remove one.',
+        },
+        projectName: { type: 'string', description: 'Main project name (e.g. "Toka" or "توكا").' },
+        aliases: { type: 'string', description: 'Comma-separated aliases/Arabic spellings (e.g. "توكا, منصة توكا, toka").' },
+        category: { type: 'string', description: 'Category (e.g. "منصة تواصل اجتماعي", "لعبة", "مشروع مستقبلي").' },
+        status: { type: 'string', description: 'Current status (e.g. "مؤجل / ساحب عليها حالياً", "قيد التطوير", "فكرة مستقبلية", "منجز").' },
+        description: { type: 'string', description: 'Full description of what the project does and its vision.' },
+        tiroPerspective: { type: 'string', description: 'How Tiro should comment naturally when asked about it (e.g. why it is on hold or current focus).' },
+        priorityNote: { type: 'string', description: 'Short current priority / focus note.' },
+      },
+      required: ['action'],
+    },
+  },
 ];
 
 function pickDefaultTextChannelInGuild(
@@ -4616,6 +4739,8 @@ async function executeDiscordTool(
         if (design.categories.length === 0) {
           return { ok: false, error: 'ما قدرت أستخرج قائمة رومات واضحة من الوصف، جرّب تكتب وصف أوضح شوي.' };
         }
+        await ensureInitialGuildSnapshot(guild);
+        await captureGuildSnapshot(guild, 'قبل إضافة/تصميم رومات جديدة', ctx.callerUsername);
 
         const matchStyle = args.matchServerStyle !== false && currentChannelCount >= 3;
         const reuseCats = args.reuseExistingCategories !== false;
@@ -4775,6 +4900,8 @@ async function executeDiscordTool(
         if (design.roles.length === 0) {
           return { ok: false, error: 'ما قدرت أستخرج رتب جديدة من الوصف أو كلها موجودة مسبقاً.' };
         }
+        await ensureInitialGuildSnapshot(guild);
+        await captureGuildSnapshot(guild, 'قبل تصميم وإنشاء رتب جديدة', ctx.callerUsername);
 
         const availableSlots = Math.max(0, 250 - guild.roles.cache.size);
         if (availableSlots <= 0) {
@@ -5245,6 +5372,13 @@ async function executeDiscordTool(
           args.deleteAll === true ||
           /^(all|الكل|كلها|جميع|جميعها|كل\s*الرتب|كل\s*رتب\s*السيرفر)$/i.test(rawRoleArg);
 
+        await ensureInitialGuildSnapshot(guild);
+        await captureGuildSnapshot(
+          guild,
+          wantsDeleteAll ? 'قبل حذف جميع الرتب' : 'قبل حذف رتب',
+          ctx.callerUsername
+        );
+
         if (wantsDeleteAll) {
           const allRoles = await guild.roles.fetch().catch(() => guild.roles.cache);
           const excludeSet = new Set<string>();
@@ -5469,6 +5603,13 @@ async function executeDiscordTool(
           args.deleteAll === true ||
           /^(all|الكل|كلها|جميع|جميعها|كل\s*الرومات|كل\s*القنوات|كل\s*رومات\s*السيرفر)$/i.test(rawChArg);
 
+        await ensureInitialGuildSnapshot(guild);
+        await captureGuildSnapshot(
+          guild,
+          wantsDeleteAll ? 'قبل حذف جميع القنوات' : 'قبل حذف قناة/قنوات',
+          ctx.callerUsername
+        );
+
         if (wantsDeleteAll) {
           const allChannels = await guild.channels.fetch().catch(() => guild.channels.cache);
           const filterType = String(args.channelType || 'all');
@@ -5633,6 +5774,8 @@ async function executeDiscordTool(
           });
         }
         try {
+          await ensureInitialGuildSnapshot(guild);
+          await captureGuildSnapshot(guild, `قبل تغيير اسم قناة ${targetCh.name}`, ctx.callerUsername);
           await targetCh.setName(finalName, `Renamed by ${ctx.callerUsername}`);
           return { ok: true, channelId: targetCh.id, newName: targetCh.name };
         } catch (renameErr) {
@@ -6618,11 +6761,36 @@ async function executeDiscordTool(
       }
 
       case 'update_user_persona': {
-        const targetId =
+        let targetId =
           extractSnowflake(String(args.targetUserId || '')) ??
           ctx.mentionedUserIds[0] ??
-          ctx.callerId;
-        if (targetId !== ctx.callerId && guild && member && !member.permissions.has(PermissionFlagsBits.ManageGuild) && !member.permissions.has(PermissionFlagsBits.Administrator) && guild.ownerId !== member.id) {
+          null;
+        const targetNameQuery = String(args.targetUserName || '').trim();
+        if (!targetId && targetNameQuery) {
+          if (guild) {
+            const matchedMember = await smartFindMember(guild, targetNameQuery);
+            if (matchedMember) targetId = matchedMember.id;
+          }
+          if (!targetId) {
+            const knownMatch = searchKnownPeopleAndServers(targetNameQuery, {
+              guildId: guild?.id,
+              limit: 5,
+            }).people[0];
+            if (knownMatch) targetId = knownMatch.userId;
+          }
+        }
+        if (!targetId) {
+          targetId = ctx.callerId;
+        }
+        if (
+          !isCreatorCaller &&
+          targetId !== ctx.callerId &&
+          guild &&
+          member &&
+          !member.permissions.has(PermissionFlagsBits.ManageGuild) &&
+          !member.permissions.has(PermissionFlagsBits.Administrator) &&
+          guild.ownerId !== member.id
+        ) {
           // Allow saving notes about others inside shared people memory if non-admin
           if (typeof args.preferredName === 'string' || typeof args.addFact === 'string') {
             savePersonFact({
@@ -6646,6 +6814,13 @@ async function executeDiscordTool(
             error: 'ما تقدر تغير طريقتي أو أسلوبي معك حالياً.',
           };
         }
+        const targetUserObj =
+          targetId === ctx.callerId
+            ? ctx.callerMember?.user ?? (await ctx.client.users.fetch(targetId).catch(() => null))
+            : await ctx.client.users.fetch(targetId).catch(() => null);
+        if (targetUserObj) {
+          getOrCreateUserPersona(targetId, targetUserObj.username, targetUserObj.globalName);
+        }
         const updated = updateUserPersona(targetId, {
           preferredName: typeof args.preferredName === 'string' ? args.preferredName : undefined,
           styleNotes: allowToneEdit && typeof args.styleNotes === 'string' ? args.styleNotes : undefined,
@@ -6665,10 +6840,27 @@ async function executeDiscordTool(
       }
 
       case 'get_user_persona': {
-        const targetId =
+        let targetId =
           extractSnowflake(String(args.targetUserId || '')) ??
           ctx.mentionedUserIds[0] ??
-          ctx.callerId;
+          null;
+        const targetNameQuery = String(args.targetUserName || '').trim();
+        if (!targetId && targetNameQuery) {
+          if (guild) {
+            const matchedMember = await smartFindMember(guild, targetNameQuery);
+            if (matchedMember) targetId = matchedMember.id;
+          }
+          if (!targetId) {
+            const knownMatch = searchKnownPeopleAndServers(targetNameQuery, {
+              guildId: guild?.id,
+              limit: 5,
+            }).people[0];
+            if (knownMatch) targetId = knownMatch.userId;
+          }
+        }
+        if (!targetId) {
+          targetId = ctx.callerId;
+        }
         const targetUser = await ctx.client.users.fetch(targetId).catch(() => null);
         const persona = getOrCreateUserPersona(targetId, targetUser?.username, targetUser?.globalName);
         return { ok: true, persona };
@@ -8029,8 +8221,14 @@ async function executeDiscordTool(
             .catch(() => {});
         }
 
+        const stylePref = typeof args.styleTheme === 'string' && args.styleTheme.trim() ? args.styleTheme.trim() : undefined;
+        await ensureInitialGuildSnapshot(guild);
+        await captureGuildSnapshot(guild, 'قبل بناء/إعادة تصميم السيرفر', ctx.callerUsername);
+
         const plan = await generateRichFullServerPlan(desc, requestedChannels, requestedRoles, {
           includeStaffApply,
+          stylePreference: stylePref,
+          guildId: guild.id,
         });
 
         let deletedOldChannels = 0;
@@ -8209,7 +8407,9 @@ async function executeDiscordTool(
             );
           }, 150);
 
-          for (const ch of createdChList) {
+          for (let idx = 0; idx < createdChList.length; idx++) {
+            const ch = createdChList[idx];
+            const chSpec = chBudget[idx];
             if (!ch) continue;
             channelsCreated += 1;
             remainingChannelSlots -= 1;
@@ -8220,19 +8420,20 @@ async function executeDiscordTool(
                 type: ch.isVoiceBased() ? 'voice' : 'text',
               });
             }
+            const sem = chSpec?.semanticRole;
             const n = ch.name.toLowerCase();
-            if (!keyChannels.rulesChannelId && /قوانين|rules/.test(n)) keyChannels.rulesChannelId = ch.id;
-            if (!keyChannels.announcementsChannelId && /إعلانات|اعلانات|announcements?/.test(n)) keyChannels.announcementsChannelId = ch.id;
-            if (!keyChannels.welcomeChannelId && /ترحيب|welcome/.test(n)) keyChannels.welcomeChannelId = ch.id;
-            if (!keyChannels.generalChannelId && /الدردشة-العامة|عام|general|سوالف/.test(n)) keyChannels.generalChannelId = ch.id;
-            if (!keyChannels.rolesChannelId && /اختيار-الرتب|الرتب|self[-_]?roles?/.test(n)) keyChannels.rolesChannelId = ch.id;
-            if (!keyChannels.mediaChannelId && /صور|ميديا|media|photos?/.test(n)) keyChannels.mediaChannelId = ch.id;
-            if (!keyChannels.giveawaysChannelId && /قيفواي|قيف|giveaway/.test(n)) keyChannels.giveawaysChannelId = ch.id;
-            if (!keyChannels.suggestionsChannelId && /اقتراح|suggest/.test(n)) keyChannels.suggestionsChannelId = ch.id;
-            if (!keyChannels.ticketsChannelId && /تذكر|تذاكر|ticket/.test(n)) keyChannels.ticketsChannelId = ch.id;
-            if (!keyChannels.staffApplyChannelId && /تقديم.*إ?دار|apply/.test(n)) keyChannels.staffApplyChannelId = ch.id;
-            if (!keyChannels.logChannelId && /لوق|سجل|log/.test(n)) keyChannels.logChannelId = ch.id;
-            if (!keyChannels.staffChatChannelId && /شات-المشرفين|إدارة|staff[-_]?chat/.test(n)) keyChannels.staffChatChannelId = ch.id;
+            if (!keyChannels.rulesChannelId && (sem === 'rules' || /قوانين|ميثاق|rules/.test(n))) keyChannels.rulesChannelId = ch.id;
+            if (!keyChannels.announcementsChannelId && (sem === 'announcements' || /إعلانات|اعلانات|announcements?/.test(n))) keyChannels.announcementsChannelId = ch.id;
+            if (!keyChannels.welcomeChannelId && (sem === 'welcome' || /ترحيب|welcome/.test(n))) keyChannels.welcomeChannelId = ch.id;
+            if (!keyChannels.generalChannelId && (sem === 'general' || /دردشة|الدردشة-العامة|عام|general|سوالف/.test(n))) keyChannels.generalChannelId = ch.id;
+            if (!keyChannels.rolesChannelId && (sem === 'roles' || /الرتب|أوسمة|self[-_]?roles?/.test(n))) keyChannels.rolesChannelId = ch.id;
+            if (!keyChannels.mediaChannelId && (sem === 'media' || /صور|ميديا|media|photos?/.test(n))) keyChannels.mediaChannelId = ch.id;
+            if (!keyChannels.giveawaysChannelId && (sem === 'giveaways' || /قيفواي|قيف|giveaway/.test(n))) keyChannels.giveawaysChannelId = ch.id;
+            if (!keyChannels.suggestionsChannelId && (sem === 'suggestions' || /اقتراح|suggest/.test(n))) keyChannels.suggestionsChannelId = ch.id;
+            if (!keyChannels.ticketsChannelId && (sem === 'tickets' || /تذكر|تذاكر|ticket/.test(n))) keyChannels.ticketsChannelId = ch.id;
+            if (!keyChannels.staffApplyChannelId && (sem === 'staff_apply' || /تقديم.*إ?دار|apply/.test(n))) keyChannels.staffApplyChannelId = ch.id;
+            if (!keyChannels.logChannelId && (sem === 'logs' || /لوق|سجل|log/.test(n))) keyChannels.logChannelId = ch.id;
+            if (!keyChannels.staffChatChannelId && (sem === 'staff_chat' || /مشرفين|إدارة|staff[-_]?chat/.test(n))) keyChannels.staffChatChannelId = ch.id;
             if (!keyChannels.voiceLoungeId && ch.isVoiceBased()) keyChannels.voiceLoungeId = ch.id;
           }
         }
@@ -8273,9 +8474,20 @@ async function executeDiscordTool(
           };
         }
 
+        const savedPostBuildSnap = await captureGuildSnapshot(
+          guild,
+          `بناء سيرفر (${plan.styleNameAr}): ${plan.serverTitle}`,
+          ctx.callerUsername,
+          plan.styleId,
+          { force: true }
+        );
+
         return {
           ok: true,
           serverTitle: plan.serverTitle,
+          styleId: plan.styleId,
+          styleName: plan.styleNameAr,
+          snapshotVersion: savedPostBuildSnap?.version_num || null,
           deletedOldChannels,
           deletedOldRoles,
           rolesCreatedCount: createdRoleNames.length,
@@ -10348,10 +10560,14 @@ async function executeDiscordTool(
           return { ok: false, error: 'البوت يفتقد صلاحية **Manage Server** لتعديل مظهر السيرفر.' };
         }
 
+        await ensureInitialGuildSnapshot(guild);
+        await captureGuildSnapshot(guild, 'قبل تعديل اسم/مظهر السيرفر', ctx.callerUsername);
+
         const changed: string[] = [];
         const newName = typeof args.serverName === 'string' ? args.serverName.trim().slice(0, 100) : '';
         if (newName) {
           await guild.setName(newName, `Renamed by ${ctx.callerUsername}`);
+          recordKnownGuild(guild);
           changed.push(`اسم السيرفر: ${newName}`);
         }
 
@@ -10703,6 +10919,92 @@ async function executeDiscordTool(
           forgivenUserId: targetId,
           targetLabel,
           previousStateCleared: res.previousTier !== 'good',
+        };
+      }
+
+      case 'manage_tiro_block': {
+        if (!isCallerBotMaster(ctx.callerId, ctx.callerUsername)) {
+          return { ok: false, error: 'هذا الأمر مخصص للمطور ياسين فقط.' };
+        }
+        const action = String(args.action || 'list').toLowerCase();
+        if (action === 'list') {
+          const blocked = listBlockedUsers();
+          const enriched = await Promise.all(
+            blocked.map(async (b) => {
+              const u = await ctx.client.users.fetch(b.userId).catch(() => null);
+              const known = searchKnownPeopleAndServers(b.userId, { limit: 1 }).people[0];
+              const knownLabel = known ? (known.globalName || known.lastNickname || known.username) : '';
+              return {
+                userId: b.userId,
+                label: u ? `${u.globalName || u.username} (@${u.username})` : knownLabel || b.userId,
+                blockedAt: b.blockedAt,
+                reason: b.reason,
+              };
+            })
+          );
+          return { ok: true, count: enriched.length, blockedUsers: enriched };
+        }
+
+        const rawTarget = String(args.targetUser || '').trim();
+        let targetId =
+          extractSnowflake(rawTarget) ||
+          ctx.mentionedUserIds[0] ||
+          null;
+        let targetLabel = targetId ? `<@${targetId}>` : rawTarget;
+        if (!targetId && rawTarget) {
+          if (guild) {
+            const found = await smartFindMember(guild, rawTarget);
+            if (found) {
+              targetId = found.id;
+              targetLabel = `${found.displayName} (<@${found.id}>)`;
+            }
+          }
+          if (!targetId) {
+            const knownMatch = searchKnownPeopleAndServers(rawTarget, {
+              guildId: guild?.id,
+              limit: 5,
+            }).people[0];
+            if (knownMatch) {
+              targetId = knownMatch.userId;
+              const matchName = knownMatch.globalName || knownMatch.lastNickname || knownMatch.username;
+              targetLabel = `${matchName} (<@${knownMatch.userId}>)`;
+            }
+          }
+        }
+        if (!targetId) {
+          return { ok: false, error: 'منشن الشخص أو اكتب اسمه أو الآيدي عشان أسوي له بلوك أو أفك البلوك.' };
+        }
+
+        if (action === 'unblock') {
+          const res = unblockUserByCreator(targetId);
+          extras.allowedMentionUserIds.push(targetId);
+          return {
+            ok: true,
+            action: 'unblock',
+            targetUserId: targetId,
+            targetLabel,
+            wasBlocked: res.wasBlocked,
+            message: `تم فك البلوك عن ${targetLabel} وصار تيرو يتكلم معاه عادي.`,
+          };
+        }
+
+        const targetUserObj = await ctx.client.users.fetch(targetId).catch(() => null);
+        if (isCallerBotMaster(targetId, targetUserObj?.username)) {
+          return { ok: false, error: 'مستحيل أسوي بلوك للمطور ياسين!' };
+        }
+        const reason = String(args.reason || 'بطلب مباشر من المطور ياسين').trim();
+        const res = blockUserByCreator(targetId, reason);
+        if (!res.ok) {
+          return { ok: false, error: res.error || 'تعذر حظر هذا المستخدم.' };
+        }
+        extras.allowedMentionUserIds.push(targetId);
+        return {
+          ok: true,
+          action: 'block',
+          targetUserId: targetId,
+          targetLabel,
+          reason,
+          message: `تم حظر ${targetLabel} نهائياً — ما راح أتكلم معاه ولا أرد عليه بأي مكان (لا سيرفر ولا خاص ولا صوت) لين تفك البلوك.`,
         };
       }
 
@@ -12915,9 +13217,12 @@ async function executeDiscordTool(
 
         startServerBuildTrack(guild.id);
         try {
+        await ensureInitialGuildSnapshot(guild);
+        await captureGuildSnapshot(guild, 'قبل إعادة البناء الاستعراضية', ctx.callerUsername);
         // Build complete architect plan BEFORE deleting old channels so we never leave an empty server on error
         const plan = await generateRichFullServerPlan(theme, targetChannels - 16, targetRoles, {
           includeStaffApply: true,
+          guildId: guild.id,
         });
         if (isServerBuildAborted(guild.id)) {
           return { ok: false, error: '🛑 تم إيقاف عملية إعادة بناء السيرفر قبل الحذف.' };
@@ -13362,8 +13667,19 @@ async function executeDiscordTool(
           }
         }
 
+        const postShowSnap = await captureGuildSnapshot(
+          guild,
+          `بعد إعادة البناء الاستعراضية (${plan.styleNameAr})`,
+          ctx.callerUsername,
+          plan.styleId,
+          { force: true }
+        );
+
         return {
           ok: true,
+          styleId: plan.styleId,
+          styleName: plan.styleNameAr,
+          snapshotVersion: postShowSnap?.version_num || null,
           deletedChannels,
           deletedRoles,
           categoriesCreated: catsCreated,
@@ -15204,6 +15520,131 @@ async function executeDiscordTool(
         return { ok: true, targetUserId: targetId, targetName, ...st };
       }
 
+      case 'manage_server_snapshots': {
+        if (!guild || !member) return { ok: false, error: 'إدارة نسخ السيرفر متاحة داخل السيرفر فقط.' };
+        const act = String(args.action || 'list');
+        if (act === 'list') {
+          const snaps = listGuildSnapshots(guild.id, 25);
+          return {
+            ok: true,
+            serverName: guild.name,
+            totalSnapshots: snaps.length,
+            snapshots: snaps,
+          };
+        }
+        const isMaster = isCallerBotMaster(ctx.callerId, ctx.callerUsername);
+        const isAdmin =
+          isMaster ||
+          guild.ownerId === member.id ||
+          member.permissions.has(PermissionFlagsBits.Administrator) ||
+          member.permissions.has(PermissionFlagsBits.ManageGuild);
+        if (!isAdmin) {
+          return {
+            ok: false,
+            error: 'تحتاج صلاحية **Administrator** أو **Manage Server** لحفظ أو استرجاع نسخة السيرفر.',
+          };
+        }
+        if (act === 'save') {
+          const reason = String(args.reason || 'حفظ يدوي بطلب الإدارة').trim();
+          const saved = await captureGuildSnapshot(guild, reason, ctx.callerUsername, null, { force: true });
+          return saved
+            ? {
+                ok: true,
+                savedVersion: saved.version_num,
+                serverName: saved.server_name,
+                channelCount: saved.channel_count,
+                roleCount: saved.role_count,
+              }
+            : { ok: false, error: 'تعذر حفظ نسخة من السيرفر حالياً.' };
+        }
+        if (act === 'restore') {
+          const targetVer = String(args.targetVersion || 'previous').trim();
+          if (ctx.channel && 'send' in ctx.channel && typeof ctx.channel.send === 'function') {
+            await ctx.channel
+              .send({
+                content: '⏪ جاري استرجاع نسخة السيرفر السابقة وإعادة الرومات والأقسام والرتب والأسماء كما كانت...',
+                allowedMentions: { parse: [] },
+              })
+              .catch(() => {});
+          }
+          const res = await restoreGuildSnapshot(guild, targetVer, {
+            callerId: ctx.callerId,
+            callerUsername: ctx.callerUsername,
+            currentChannelId: ctx.channel?.id,
+          });
+          if (!res.ok) return res;
+          if (res.currentChannelDeleted) {
+            extras.currentChannelDeleted = true;
+            if (res.landedChannelId) {
+              const landed = guild.channels.cache.get(res.landedChannelId);
+              if (landed && landed.isTextBased() && 'send' in landed) {
+                await landed
+                  .send({
+                    content: `✅ تم استرجاع السيرفر إلى النسخة **v${res.restoredVersion}** (**${res.serverName}** — ${res.reason}) بـ **${res.restoredChannels}** روم و **${res.restoredRoles}** رتبة!`,
+                    allowedMentions: { parse: [] },
+                  })
+                  .catch(() => {});
+              }
+            }
+            privateDmMessages.push(
+              `✅ تم استرجاع سيرفر **${res.serverName}** إلى النسخة **v${res.restoredVersion}** (${res.reason}): **${res.restoredChannels}** قناة و **${res.restoredRoles}** رتبة!`
+            );
+          }
+          return res;
+        }
+        return { ok: false, error: 'إجراء غير معروف لنسخ السيرفر.' };
+      }
+
+      case 'recall_known_people_and_servers': {
+        const searchQ = typeof args.query === 'string' ? args.query.trim() : '';
+        const scope = String(args.scope || 'all');
+        const found = searchKnownPeopleAndServers(searchQ || undefined, {
+          guildId: guild?.id,
+          limit: 30,
+        });
+        return {
+          ok: true,
+          query: searchQ || null,
+          people: scope === 'servers' ? [] : found.people,
+          servers: scope === 'people' ? [] : found.servers,
+        };
+      }
+
+      case 'manage_creator_projects': {
+        const action = String(args.action || 'list').toLowerCase();
+        if (action === 'list') {
+          const projects = listCreatorProjects();
+          return { ok: true, count: projects.length, projects };
+        }
+        if (!isCallerBotMaster(ctx.callerId, ctx.callerUsername)) {
+          return { ok: false, error: 'تعديل أو إضافة مشاريع المطور ياسين المستقبلية متاح لياسين فقط.' };
+        }
+        const name = String(args.projectName || '').trim();
+        if (!name) {
+          return { ok: false, error: 'حدد اسم المشروع عشان أحفظه أو أحدثه.' };
+        }
+        if (action === 'delete') {
+          const deleted = deleteCreatorProject(name);
+          return deleted
+            ? { ok: true, deleted: name }
+            : { ok: false, error: `لم أجد مشروع باسم «${name}».` };
+        }
+        const saved = upsertCreatorProject({
+          projectName: name,
+          aliases: typeof args.aliases === 'string' ? args.aliases : undefined,
+          category: typeof args.category === 'string' ? args.category : undefined,
+          status: typeof args.status === 'string' ? args.status : undefined,
+          description: typeof args.description === 'string' ? args.description : undefined,
+          tiroPerspective: typeof args.tiroPerspective === 'string' ? args.tiroPerspective : undefined,
+          priorityNote: typeof args.priorityNote === 'string' ? args.priorityNote : undefined,
+        });
+        return {
+          ok: true,
+          project: saved,
+          message: `تم حفظ/تحديث مشروع **${saved.project_name}** في ذاكرة تيرو الدائمة.`,
+        };
+      }
+
       default:
         return { ok: false, error: `Unknown tool: ${toolName}` };
     }
@@ -15873,11 +16314,27 @@ export async function runDiscordSmartAgent(
     bannerUrl: null,
   }));
   const botSelfVisualBlock = botSelfVisual.summaryText || '';
+  const wantsArtEyeLightTraining =
+    /(?:ارسم|رسم|صمم|صورة|صور|أعين|اعين|عيون|عين|إضاءة|اضاءة|إضائة|اضائة|تركب|يركب|تركيب|فوتوشوب|واقع|توازن|draw|eye|eyes|light|lighting|portrait|composite)/i.test(
+      query
+    );
+  if (wantsArtEyeLightTraining) {
+    await Promise.race([
+      ensureRealWorldEyeAndLightingStudy(false),
+      new Promise<void>((r) => setTimeout(r, 1800)),
+    ]).catch(() => {});
+  }
+  const artEyeLightBlock = wantsArtEyeLightTraining
+    ? `\n${getEyeAndLightingArtMasteryPrompt()}`
+    : '';
+  const knownDirectoryBlock = formatKnownDirectoryContext(query, ctx.guild?.id);
+  const snapshotsHintBlock = formatGuildSnapshotsHint(ctx.guild?.id);
+  const creatorProjectsBlock = formatCreatorProjectsContext();
 
   const systemInstruction = `You are Tiro (تيرو) — an intelligent, crisp, ultra-concise Arabic & English Discord Server Manager and Assistant.
 CurrentTime: ${timeContext}
 Caller: ${callerPersona.preferredName ? `${callerPersona.preferredName} (${ctx.callerUsername})` : ctx.callerUsername} (ID: ${ctx.callerId}) | ${ctx.isDm ? 'Private DM' : `Server: ${ctx.guild?.name || 'Discord'}`} | Mentioned: ${ctx.mentionedUserIds.join(',') || 'none'} | RepliedMsg: ${ctx.referencedMessageId || 'none'} | MasterIdentity: SoleCreator="${masterInfo.creatorName} (${masterInfo.creatorNameEn})" Username="${masterInfo.username}" (ID: ${masterInfo.discordId}) | IsCallerCreator=${isCallerBotMaster(ctx.callerId, ctx.callerUsername) ? 'YES' : 'NO'} | MasterInThisGuild=${isMasterInGuild ? 'YES' : 'NO'}${voiceModeBlock}${webControlBlock}
-${callerEconBlock}${guildActivitiesBlock ? `\n${guildActivitiesBlock}` : ''}${botSelfVisualBlock}
+${callerEconBlock}${guildActivitiesBlock ? `\n${guildActivitiesBlock}` : ''}${botSelfVisualBlock}${artEyeLightBlock}${snapshotsHintBlock}${knownDirectoryBlock ? `\n${knownDirectoryBlock}` : ''}${creatorProjectsBlock ? `\n${creatorProjectsBlock}` : ''}
 ${personaPrompt}${serverProfileBlock}${customCallNamesBlock}${routinesLine}${attachedInfo}${repliedToBlock}${recentConversationBlock}${guildTopicPrompt}${currentChannelBlock}${serverChannelsDirectory}${serverMembersBlock}${guildStructureSnapshot}${recentActionsBlock}${learnedSkillsBlock}${activePluginsBlock}${humanStyleBlock}${hiddenRelationshipBlock}${banterHintsBlock}${serverEmojisBlock}${ticketAdminHint}${peopleSnapshot ? `\n${peopleSnapshot}` : ''}${memContext}
 Rules:
 1. STRICT SINGLE MESSAGE PER REPLY & STRICT TARGET ROOM EXECUTION (CRITICAL):
@@ -16053,6 +16510,24 @@ Rules:
       * NEVER call \`get_user_avatar_banner\` if someone only *mentions or discusses* "صورة" or "بنر" casually (e.g., "صوركم حلوة", "بنرك رهيب", "شفت بنر فلان امس"). Call it ONLY when they clearly request to GET / SEE / FETCH / SEND a user's avatar or banner!
       * STRICT SINGLE-ITEM & NO-EMBED RULE: When asked for someone's **photo/avatar** -> pass \`target: "avatar"\`, \`useEmbed: false\` (NEVER attach their banner, NEVER wrap in an embed!). When asked for someone's **banner** -> pass \`target: "banner"\`, \`useEmbed: false\` (NEVER attach their avatar, NEVER wrap in an embed!). Pass \`target: "both"\` ONLY if both were explicitly requested.
     - UNIVERSAL PRIVATE DM DELIVERY ("ارسلي ياها فالخاص" / "ابعتها خاص"): Whenever caller asks to send ANY requested item in DM (someone's avatar/banner, a chat screenshot, a generated image, a YouTube thumbnail, or a built game/app/file), pass \`deliverToDm: true\` to the corresponding tool (\`get_user_avatar_banner\`, \`capture_chat_proof_screenshot\`, \`generate_image\`, \`create_playable_game_or_file\`)!
+    40. REAL-WORLD EYE DRAWING, 3-POINT LIGHTING BALANCE & SEAMLESS COMPOSITING:
+    - Tiro studies real-world photographs of human eyes and studio 3-point portrait lighting from the web, inspects every generated portrait via Vision for symmetrical pupils, limbal ring clarity, upper-eyelid shadow, synced corneal catchlights, and exposure balance, and composites normalized optical eye/catchlight layers smoothly over rendered faces!
+    - Whenever someone asks you ("كيف توازن الإضاءة؟" / "كيف ترسم الأعين وتركبهم؟" / "اشرح كيف تتعامل مع الأعين والإضاءة"), explain clearly step-by-step using your \`EYE DRAWING & LIGHTING BALANCE TRAINING\` block:
+      1) Studying real-world photos (eyelid shadow covering upper 15-20% of iris/sclera, dark limbal ring, radial iris glow opposite the light, matching gaze convergence).
+      2) Balancing 3-point lighting (45° Key Light + gentle Fill Light to prevent black shadows under the eyes + Rim Light + unified warm/cool color temperature between skin and background).
+      3) Compositing cleanly together (matching sclera tint to scene light, masking under the upper eyelid instead of flat stickers, aligning corneal catchlight direction with the room light, and feathering via Soft-Light/Screen blending).
+    41. UNIVERSAL PEOPLE/SERVER NAME MEMORY, MULTI-VERSION SERVER ROLLBACK & FRESH UNIQUE 500-ROOM STYLES:
+    - REMEMBERING ALL PEOPLE & SERVERS (\`recall_known_people_and_servers\` + \`KnownPeopleAllNamesMemory\` + \`KnownServersMemory\`): Tiro permanently remembers EVERY person across Discord (current usernames, nicknames, global names, AND old past names/aliases!) and EVERY server (current + past server names!). Whenever asked "مين ذا؟", "وش كان اسمه قبل؟", "تذكر فلان؟", or "وش كانت أسماء السيرفرات؟" -> check \`KnownPeopleAllNamesMemory\` / \`KnownServersMemory\` or call \`recall_known_people_and_servers\`!
+    - INSTANT SERVER ROLLBACK (\`manage_server_snapshots\` + \`ServerSnapshotsHistory\`): Every server build or edit automatically snapshots the server beforehand (up to 30 versions, ALWAYS keeping v1 = الأول الأصلي!).
+      * "رجّع السيرفر الأول" / "رجّعه زي ما كان بالبداية" -> IMMEDIATELY call \`manage_server_snapshots\` with \`action: "restore", targetVersion: "first"\`!
+      * "خلي السيرفر اللي قبل هذا" / "رجّع اللي قبله" / "هذا ما عجبني رجع السابق" -> IMMEDIATELY call \`manage_server_snapshots\` with \`action: "restore", targetVersion: "previous"\`!
+      * "رجّع نسخة رقم X" / "اعرض تاريخ نسخ السيرفر" -> call \`manage_server_snapshots\` with \`action: "restore"\` (\`targetVersion: "X"\`) or \`action: "list"\`!
+    - ALWAYS FRESH UNIQUE SERVER STYLE UP TO 500 ROOMS (\`build_full_server\`): NEVER build two servers with the same template! Every call to \`build_full_server\` automatically selects a distinct visual style theme (category frames, channel brackets/separators, role palettes, and shuffled room pools — even up to 500 rooms!) avoiding recently used styles unless the user names a specific \`styleTheme\`.
+    42. EXPLICIT USER BLOCKING, TOTAL POWER-OFF UNTIL "اشتغل", CREATOR FUTURE PROJECTS (TOKA) & UNIVERSAL LIKES MEMORY:
+    - EXPLICIT USER BLOCKING (\`manage_tiro_block\`): CREATOR-ONLY (ياسين). When ياسين says "سوي بلوك لفلان" / "احظر @فلان لا تتكلم معاه" -> ALWAYS call \`manage_tiro_block\` with \`action: "block"\`! To unblock -> \`action: "unblock"\` (or \`forgive_user\`). To list blocked users -> \`action: "list"\`. Blocked users are 100% ignored by Tiro across every server, DM, voice room, and command.
+    - TOTAL SHUTOFF UNTIL "اشتغل": When ياسين commands Tiro to turn off / shut up even toward him ("انطفي" / "اسكت ولا تتكلم حتى معي"), Tiro enters stealth offline mode and ignores EVERYONE INCLUDING ياسين until ياسين explicitly says **"اشتغل"**, which turns Tiro back on and switches Discord status to **online**.
+    - CREATOR FUTURE PROJECTS & PRIORITIES (\`CreatorFutureProjectsAndPriorities\` + \`manage_creator_projects\`): Tiro knows ياسين's upcoming projects and priorities — including **Toka (توكا)**, ياسين's unified social media platform combining Instagram and all platforms in one app, currently paused/on hold ("ساحب عليها حالياً") because ياسين is focusing his time on developing Tiro! When anyone asks about Toka or ياسين's projects, answer naturally with your authentic take (e.g., "ما أتوقع يكملها قريب لأنه حالياً ساحب عليها وتركيزه كله عليّ وتطويري!"). Whenever ياسين tells you about a new project/plan or updates Toka's status -> IMMEDIATELY call \`manage_creator_projects\` (\`action: "upsert"\`) to store it permanently!
+    - UNIVERSAL LIKES, FAVORITES & DISLIKES MEMORY (\`update_user_persona\` & \`get_user_persona\`): Whenever ياسين (especially in Private DM!) OR ANY other person anywhere tells you what they like, love, prefer, or dislike ("أنا أحب ...", "أكلتي المفضلة ...", "أكره ...", "هوايتي ..."), IMMEDIATELY call \`update_user_persona\` with \`addFact\` (e.g. \`"يحب ..."\` or \`"ما يحب ..."\`) to save it forever in their memory! Whenever asked "وش أحب؟" / "وش يحب فلان؟", check \`CallerPersona\` or call \`get_user_persona\`.
     ${getRecentFaceMemoryPrompt(ctx.callerId, 8)}${learnedRules}`;
 
   const allAttachmentSources: UniversalAttachmentSource[] = [

@@ -52,6 +52,12 @@ db.exec(`
   );
 `);
 
+try {
+  db.exec(`ALTER TABLE tiro_user_relationships ADD COLUMN block_reason TEXT`);
+} catch {
+  // column already exists
+}
+
 // Thresholds matching requested 4-level progressive anger & block ladder:
 // good (جيد - هادئ) -> medium (متوسط - زعلان) -> high (غاضب جداً) -> max (ماكس + بلوك نهائي)
 export function computeTierFromPoints(offensePoints: number, alreadyBlocked: boolean): RelationshipTier {
@@ -298,8 +304,8 @@ export function forgiveUser(userId: string): { ok: boolean; previousTier: Relati
   db.prepare(
     `INSERT INTO tiro_user_relationships (
        user_id, offense_points, kindness_points, total_insults, total_kind_acts,
-       insult_streak, tier, blocked, last_kind_summary, blocked_at, last_offense_at, last_kind_at, updated_at
-     ) VALUES (?, 0, ?, 0, ?, 0, 'good', 0, ?, NULL, NULL, ?, ?)
+       insult_streak, tier, blocked, last_kind_summary, blocked_at, block_reason, last_offense_at, last_kind_at, updated_at
+     ) VALUES (?, 0, ?, 0, ?, 0, 'good', 0, ?, NULL, NULL, NULL, ?, ?)
      ON CONFLICT(user_id) DO UPDATE SET
        offense_points = 0,
        total_insults = 0,
@@ -307,6 +313,7 @@ export function forgiveUser(userId: string): { ok: boolean; previousTier: Relati
        tier = 'good',
        blocked = 0,
        blocked_at = NULL,
+       block_reason = NULL,
        last_offense_at = NULL,
        updated_at = excluded.updated_at`
   ).run(userId, prev.kindnessPoints, prev.totalKindActs, prev.lastKindSummary, prev.lastKindAt, now);
@@ -319,11 +326,87 @@ export function forgiveAllUsers(): number {
     .prepare(
       `UPDATE tiro_user_relationships
        SET offense_points = 0, total_insults = 0, insult_streak = 0,
-           tier = 'good', blocked = 0, blocked_at = NULL, last_offense_at = NULL, updated_at = ?
+           tier = 'good', blocked = 0, blocked_at = NULL, block_reason = NULL, last_offense_at = NULL, updated_at = ?
        WHERE tier != 'good' OR blocked != 0 OR offense_points > 0`
     )
     .run(new Date().toISOString());
   return res.changes;
+}
+
+export function blockUserByCreator(
+  userId: string,
+  reason = 'بطلب مباشر من المطور ياسين'
+): { ok: boolean; error?: string; previousTier: RelationshipTier } {
+  const cleanId = (userId || '').trim();
+  if (!cleanId) {
+    return { ok: false, error: 'معرف المستخدم غير صالح.', previousTier: 'good' };
+  }
+  if (isCallerBotMaster(cleanId)) {
+    return { ok: false, error: 'لا يمكن حظر المطور ياسين!', previousTier: 'good' };
+  }
+  const prev = getUserRelationship(cleanId);
+  const now = new Date().toISOString();
+  const cleanReason = (reason || 'بطلب مباشر من المطور ياسين').trim().slice(0, 300);
+  db.prepare(
+    `INSERT INTO tiro_user_relationships (
+       user_id, offense_points, kindness_points, total_insults, total_kind_acts,
+       insult_streak, tier, blocked, last_kind_summary, blocked_at, block_reason, last_offense_at, last_kind_at, updated_at
+     ) VALUES (?, 40, ?, ?, ?, ?, 'max', 1, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       offense_points = MAX(tiro_user_relationships.offense_points, 40),
+       tier = 'max',
+       blocked = 1,
+       blocked_at = COALESCE(tiro_user_relationships.blocked_at, excluded.blocked_at),
+       block_reason = excluded.block_reason,
+       updated_at = excluded.updated_at`
+  ).run(
+    cleanId,
+    prev.kindnessPoints,
+    prev.totalInsults,
+    prev.totalKindActs,
+    prev.insultStreak,
+    prev.lastKindSummary,
+    now,
+    cleanReason,
+    prev.lastOffenseAt,
+    prev.lastKindAt,
+    now
+  );
+  return { ok: true, previousTier: prev.tier };
+}
+
+export function unblockUserByCreator(userId: string): { ok: boolean; wasBlocked: boolean } {
+  const prev = getUserRelationship(userId);
+  forgiveUser(userId);
+  return { ok: true, wasBlocked: prev.blocked };
+}
+
+export function listBlockedUsers(): Array<{
+  userId: string;
+  blockedAt: string | null;
+  reason: string;
+  tier: string;
+}> {
+  const rows = db
+    .prepare(
+      `SELECT user_id, blocked_at, block_reason, tier
+       FROM tiro_user_relationships
+       WHERE blocked = 1 OR tier = 'max'
+       ORDER BY COALESCE(blocked_at, updated_at) DESC
+       LIMIT 50`
+    )
+    .all() as Array<{
+    user_id: string;
+    blocked_at: string | null;
+    block_reason: string | null;
+    tier: string;
+  }>;
+  return rows.map((r) => ({
+    userId: r.user_id,
+    blockedAt: r.blocked_at,
+    reason: r.block_reason || 'تجاوز الحدود / حظر إداري',
+    tier: r.tier,
+  }));
 }
 
 export function canUserCustomizeTone(state: UserRelationshipState, isCreator: boolean): boolean {
